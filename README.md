@@ -35,3 +35,5 @@ python second_bot.py
 ```
 
 AutoPay payments are verified through the shared provider API. Manual UPI payments use the same UTR-to-admin approval path. After a verified payment, the shared `referral_data` balance is credited exactly once and the user receives the Second Bot link.
+
+The Main Bot no longer hosts or requires the device-verification web app, and it no longer checks required-channel/group membership before showing the menu. After the existing Access Bot purchase authorization allows a user through, `/start` opens the Main Bot menu directly. Automatic Firebase scans are disabled by default; manual scan controls remain available.

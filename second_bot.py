@@ -5,11 +5,9 @@
 import logging
 import re
 import aiohttp
-from aiohttp import web
 import asyncio
 import copy
 import hashlib
-import hmac
 import heapq
 import json
 import os
@@ -26,7 +24,7 @@ import unicodedata
 import itertools
 from io import BytesIO
 import qrcode
-from urllib.parse import parse_qsl, quote, urlencode, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from typing import Dict, Any, List, Optional, Tuple
@@ -116,8 +114,6 @@ from telegram.ext import (
     CommandHandler,
     ContextTypes,
     MessageHandler,
-    ChatJoinRequestHandler,
-    ChatMemberHandler,
     TypeHandler,
     filters,
 )
@@ -209,7 +205,6 @@ col_servers = db["servers"]
 col_settings = db["settings"]
 col_channels = db["channels"]
 col_groups = db["groups"]
-col_join_requests = db["join_requests"]
 col_gift_codes = db["gift_codes"]
 col_blocked_sms = db["blocked_sms"]
 col_blocked_senders = db["blocked_senders"]
@@ -228,12 +223,6 @@ col_user_pinned_apps = db["user_pinned_apps"]
 
 ALERT_GROUP_USERNAME = os.getenv("ALERT_GROUP_USERNAME", "@KrishnaaAlerts")
 BOT_USERNAME = os.getenv("BOT_USERNAME", "KrishnnnaaOtpBot")
-# Public HTTPS URL of this service, used as the Telegram WebApp URL.
-VERIFICATION_WEBAPP_URL = os.getenv("VERIFICATION_WEBAPP_URL", os.getenv("WEBAPP_URL", "")).strip().rstrip("/")
-VERIFICATION_PORT = _bounded_env_int("VERIFICATION_PORT", _bounded_env_int("PORT", 8080, 1, 65535), 1, 65535)
-verification_web_runner = None
-verification_web_site = None
-verification_application = None
 OTP_RECONCILIATION_VERSION = "otp_number_charge_v1"
 NUMBER_ALERT_CHANNEL_ID = -1004335927455
 
@@ -593,8 +582,7 @@ async def event_loop_lag_probe_scheduler_job(context: Any) -> None:
 
 
 json_lock = asyncio.Lock()
-# Keep membership checks bounded so a /start burst cannot consume Telegram's
-# whole HTTP pool or trigger a burst of rate-limit failures.
+# Keep Telegram channel-admin status checks bounded.
 channel_check_semaphore = asyncio.Semaphore(32)
 sms_checker_lock = asyncio.Lock()
 # Share Firebase capacity across simultaneous admin lookups; three /lookup
@@ -1423,7 +1411,6 @@ premium_users: List[int] = []
 referral_data: Dict[str, Any] = {"users": {}}
 required_channels: List[Dict[str, Any]] = []
 required_groups: List[Dict[str, Any]] = []
-join_requests_cache: Dict[str, List[int]] = {}
 gift_codes_data: Dict[str, Any] = {}
 blocked_sms_patterns: List[str] = []
 blocked_senders: List[str] = []
@@ -1442,8 +1429,6 @@ payment_lock = asyncio.Lock()
 active_payment_poll_requests: set[str] = set()
 manual_payment_processing: set[str] = set()
 referral_lock = asyncio.Lock()
-verification_lock = asyncio.Lock()
-VERIFICATION_DB_TIMEOUT = 8
 referral_completion_tasks: Dict[int, asyncio.Task] = {}
 balance_transfer_lock = asyncio.Lock()
 payment_recovery_attempts: Dict[int, float] = {}
@@ -2017,7 +2002,7 @@ def is_payment_flow_callback(data: str) -> bool:
 
 async def load_all_from_mongodb():
     global servers_data, admin_users, premium_users, referral_data, bot_settings
-    global required_channels, required_groups, join_requests_cache, gift_codes_data
+    global required_channels, required_groups, gift_codes_data
     global blocked_sms_patterns, blocked_senders, blocked_sms_keywords, ignored_sms_keywords, number_extraction_keywords, blocked_firebase_urls, support_tickets, upi_settings, deposit_requests
     global custom_apps_data, app_requests_data, user_otps_count, blocked_phone_numbers
     global blocked_user_ids
@@ -2026,7 +2011,7 @@ async def load_all_from_mongodb():
     global scan_recovery_pending, scan_recovery_attempts, scan_recovery_exhausted
 
     (servers_data, admin_users, premium_users, referral_data, bot_settings,
-     required_channels, required_groups, join_requests_cache, gift_codes_data,
+     required_channels, required_groups, gift_codes_data,
      blocked_sms_patterns, support_tickets, upi_settings, deposit_requests,
      custom_apps_data, app_requests_data, raw_otps, saved_official_pins,
      blocked_senders, blocked_sms_keywords, ignored_sms_keywords, number_extraction_keywords,
@@ -2036,10 +2021,9 @@ async def load_all_from_mongodb():
         db_load_doc(col_settings, "admin_users", [OWNER_ID]),
         db_load_doc(col_settings, "premium_users", []),
         db_load_required_user_state(),
-        db_load_doc(col_settings, "bot_settings", {"otp_cost": 2, "search_cost": 1, "free_mode": False, "maintenance_mode": False, "old_users_skip_enabled": False, "old_users_skip_user_ids": [], "verification_exempt_user_ids": [], "ref_bonus_balance": 10, "ref_bonus_time_hours": 1, "daily_referral_limit": 0, "time_topup_package_hours": 24, "time_topup_package_price": 100, "leaderboard_rewards": {"weekly": [0, 0, 0], "monthly": [0, 0, 0]}, "leaderboard_started_at": None, "minimum_deposit_amount": 50, "deposit_preset_amounts": [50, 100, 500]}),
+        db_load_doc(col_settings, "bot_settings", {"otp_cost": 2, "search_cost": 1, "free_mode": False, "maintenance_mode": False, "old_users_skip_enabled": False, "old_users_skip_user_ids": [], "ref_bonus_balance": 10, "ref_bonus_time_hours": 1, "daily_referral_limit": 0, "time_topup_package_hours": 24, "time_topup_package_price": 100, "leaderboard_rewards": {"weekly": [0, 0, 0], "monthly": [0, 0, 0]}, "leaderboard_started_at": None, "minimum_deposit_amount": 50, "deposit_preset_amounts": [50, 100, 500]}),
         db_load_doc(col_channels, "required_channels", []),
         db_load_doc(col_groups, "required_groups", []),
-        db_load_doc(col_join_requests, "join_requests", {}),
         db_load_doc(col_gift_codes, "gift_codes", {}),
         db_load_doc(col_blocked_sms, "blocked_sms", []),
         db_load_doc(col_support, "support_tickets", {}),
@@ -2096,12 +2080,6 @@ async def load_all_from_mongodb():
         str(user_id) for user_id in bot_settings["old_users_skip_user_ids"]
         if str(user_id).lstrip("-").isdigit()
     ]
-    if not isinstance(bot_settings.get("verification_exempt_user_ids"), list):
-        bot_settings["verification_exempt_user_ids"] = []
-    bot_settings["verification_exempt_user_ids"] = list(dict.fromkeys(
-        str(user_id) for user_id in bot_settings["verification_exempt_user_ids"]
-        if str(user_id).isdigit() and int(user_id) > 0
-    ))
     bot_settings.setdefault("repeated_non_otp_spam_filter_enabled", True)
     bot_settings["minimum_deposit_amount"] = normalize_minimum_deposit_amount(
         bot_settings.get("minimum_deposit_amount", DEFAULT_MINIMUM_DEPOSIT))
@@ -2324,21 +2302,11 @@ session_otp_deduction_lock = asyncio.Lock()
 otp_balance_charge_locks: Dict[int, asyncio.Lock] = {}
 user_seen_devices: Dict[int, set] = {}
 
-MEMBERSHIP_CACHE_TTL_SECONDS = 600.0
-MEMBERSHIP_ERROR_CACHE_TTL_SECONDS = 2.0
-MEMBERSHIP_STALE_GRACE_SECONDS = 900.0
 MEMBERSHIP_API_TIMEOUT_SECONDS = _bounded_env_float(
     "MEMBERSHIP_API_TIMEOUT_SECONDS", 5.0, 1.0, 8.0)
-FORCE_JOIN_BATCH_TIMEOUT_SECONDS = _bounded_env_float(
-    "FORCE_JOIN_BATCH_TIMEOUT_SECONDS", 4.0, 0.75, 6.0)
 BOT_ADMIN_CACHE_TTL_SECONDS = 900.0
 BOT_ADMIN_ERROR_CACHE_TTL_SECONDS = 5.0
-membership_cache: Dict[str, tuple] = {}
-membership_inflight: Dict[str, asyncio.Task] = {}
-# Avoid rebuilding the full force-join UI on every ordinary button click.
 # Explicit Check Join Status still bypasses this shortcut.
-full_membership_cache: Dict[int, float] = {}
-membership_cache_last_cleanup = 0.0
 bot_admin_status_cache: Dict[str, tuple] = {}
 bot_admin_status_inflight: Dict[str, asyncio.Task] = {}
 notified_non_admin_channels = set()
@@ -3033,10 +3001,6 @@ def is_old_user_skip_active(user_id: int) -> bool:
     return str(user_id) in {str(saved_id) for saved_id in saved_ids}
 
 
-def is_verification_exempt(user_id: int) -> bool:
-    """Return whether an admin explicitly exempted this user from device verification."""
-    saved_ids = bot_settings.get("verification_exempt_user_ids", [])
-    return str(user_id) in {str(saved_id) for saved_id in saved_ids}
 
 
 BLOCKED_PHONE_NUMBERS = frozenset({"8777787777"})
@@ -5019,23 +4983,18 @@ def build_referral_link(user_id: int, reward_mode: str) -> str:
     return f"https://t.me/{BOT_USERNAME}?start={payload_type}_{int(user_id)}"
 
 
-def _verification_record(user_id: int) -> dict:
+def _cached_referral_user(user_id: int) -> dict:
     record = referral_data.get("users", {}).get(str(user_id), {})
     return record if isinstance(record, dict) else {}
 
 
-def is_user_verified(user_id: int) -> bool:
-    "Return cached verification state; admins and explicitly exempt users remain exempt."
-    if is_admin(user_id) or is_verification_exempt(user_id):
-        return True
-    return _verification_record(user_id).get("verification_status") == "verified"
 
 
 async def refresh_referral_user_from_mongo(user_id: int) -> Dict[str, Any]:
     """Refresh one referral user so completion is not limited to this process cache."""
     global referral_data
     user_key = str(user_id)
-    cached = _verification_record(user_id)
+    cached = _cached_referral_user(user_id)
     try:
         latest_doc = await col_users.find_one(
             {"_id": "referral_data"}, {f"data.users.{user_key}": 1})
@@ -5073,323 +5032,27 @@ async def refresh_referral_user_from_mongo(user_id: int) -> Dict[str, Any]:
     return cached if isinstance(cached, dict) else {}
 
 
-def is_verification_failed(user_id: int) -> bool:
-    "Return whether this user may use the basic menu but has failed verification."
-    if is_admin(user_id):
-        return False
-    return _verification_record(user_id).get("verification_status") == "failed"
 
 
-def build_verification_prompt() -> tuple[str, InlineKeyboardMarkup]:
-    text = (
-        '<tg-emoji emoji-id="5296369303661067030">🔒</tg-emoji> '
-        '<b>𝐅ɪʀꜱᴛ 𝐕ᴇʀɪꜰʏ 𝐘ᴏᴜʀ 𝐃ᴇᴠɪᴄᴇ 𝐓ᴏ 𝐂ᴏɴᴛɪɴᴜᴇ</b> '
-        '<tg-emoji emoji-id="5798653857638654693">🪪</tg-emoji>\n\n'
-        '<tg-emoji emoji-id="5116113383128564448">🔥</tg-emoji> '
-        '<b>𝐓ᴀᴘ 𝐎ɴ 𝐕ᴇʀɪꜰɪᴄᴀᴛɪᴏɴ 𝐓ᴏ 𝐕ᴇʀɪꜰʏ</b> '
-        '<tg-emoji emoji-id="5116512467194741904">👾</tg-emoji>'
-    )
-    rows = []
-    if VERIFICATION_WEBAPP_URL.startswith("https://"):
-        rows.append([InlineKeyboardButton(
-            "𝐕ᴇʀɪꜰɪᴄᴀᴛɪᴏɴ",
-            api_kwargs={"icon_custom_emoji_id": "5118590136149345664"},
-            web_app={"url": VERIFICATION_WEBAPP_URL})])
-    else:
-        text += "\n\n⚠️ Verification URL is not configured yet."
-    return text, InlineKeyboardMarkup(rows)
 
 
-def verification_failed_text() -> str:
-    return (
-        '<tg-emoji emoji-id="6224185666704511761">❌</tg-emoji> '
-        "<b>𝐒ᴀᴍᴇ 𝐃ᴇᴠɪᴄᴇ 𝐃ᴇᴛᴇᴄᴛᴇᴅ!</b>\n\n"
-        '<tg-emoji emoji-id="5116151848855667552">🚫</tg-emoji> '
-        "<b>𝐕ᴇʀɪꜰɪᴄᴀᴛɪᴏɴ 𝐅ᴀɪʟᴇᴅ</b>\n\n"
-        '<tg-emoji emoji-id="6222095018358740369">⚠️</tg-emoji> '
-        "<b>𝐘ᴏᴜ 𝐂ᴀɴɴᴏᴛ 𝐂ʟᴀɪᴍ 𝐑ᴇꜰᴇʀʀᴀʟ 𝐁ᴏɴᴜѕ 𝐎ʀ 𝐆ɪꜰᴛ 𝐂ᴏᴅᴇѕ</b> "
-        '<tg-emoji emoji-id="6222095018358740369">⚠️</tg-emoji>'
-    )
-
-def verification_success_text() -> str:
-    return (
-        '<tg-emoji emoji-id="6224430136243000396">✅</tg-emoji> '
-        "<b>𝐕ᴇʀɪꜰɪᴄᴀᴛɪᴏɴ 𝐒ᴜᴄᴄᴇssꜰᴜʟ!</b>\n\n"
-        '<tg-emoji emoji-id="5798772759513276696">🏦</tg-emoji> '
-        "<b>𝐓ᴀᴘ 𝐓ʜᴇ 𝐒ᴛᴀʀᴛ 𝐁ᴜᴛᴛᴏɴ 𝐓ᴏ 𝐂ᴏɴᴛɪɴᴜᴇ.</b>"
-    )
 
 
-def verification_page() -> str:
-    return r'''<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#070b12"><title>Krishna Security | Device Verification</title>
-<script src="https://telegram.org/js/telegram-web-app.js"></script>
-<style>
-:root{color-scheme:dark;--bg:#070b12;--panel:#0d1522;--line:#1d3444;--green:#49f5a2;--cyan:#43d9f5;--muted:#91a6b7;--red:#ff647c}
-*{box-sizing:border-box}body{margin:0;min-height:100vh;padding:10px 12px;display:grid;place-items:center;background:radial-gradient(ellipse at 50% 0%,#12302b 0%,#0a1420 38%,var(--bg) 76%);font:15px/1.5 Inter,ui-sans-serif,system-ui,-apple-system,Segoe UI,sans-serif;color:#e8f5f4}
-body:before{content:"";position:fixed;inset:0;pointer-events:none;opacity:.16;background-image:linear-gradient(#244052 1px,transparent 1px),linear-gradient(90deg,#244052 1px,transparent 1px);background-size:32px 32px;mask-image:linear-gradient(to bottom,black,transparent 85%)}
-.wrap{width:min(100%,460px);position:relative}.wrap:after{content:"";position:absolute;inset:-18px;border:1px solid #43d9f51c;border-radius:28px;pointer-events:none;box-shadow:inset 0 0 40px #43d9f50d,0 0 35px #49f5a20b}.brand{display:flex;align-items:center;justify-content:center;gap:10px;margin:0 0 16px;color:#b6d2d5;font-size:11px;font-weight:800;letter-spacing:3px;text-shadow:0 0 12px #43d9f577}.brand-mark{position:relative;width:42px;height:36px;border:1px solid #37c99a;border-radius:11px 11px 15px 15px;display:grid;place-items:center;color:var(--green);background:linear-gradient(145deg,#102e32,#07161f);box-shadow:0 0 12px #49f5a288,inset 0 0 15px #43d9f522;animation:robotPulse 1.8s ease-in-out infinite}.brand-mark:before{content:"";position:absolute;top:-9px;left:19px;width:2px;height:8px;background:var(--cyan);box-shadow:0 0 8px var(--cyan)}.antenna{position:absolute;top:-18px;left:14px;color:var(--cyan);font-size:19px;transform:rotate(-18deg);text-shadow:0 0 8px var(--cyan)}.robot-face{display:flex;align-items:center;gap:7px;margin-top:6px}.robot-face i{width:6px;height:6px;border-radius:50%;background:var(--red);box-shadow:0 0 8px var(--red);animation:eyeBlink 2.8s infinite}.robot-face i:nth-child(2){animation-delay:.12s}.robot-face b{position:absolute;bottom:6px;left:13px;width:16px;height:3px;border-bottom:2px solid var(--green);border-radius:50%}@keyframes robotPulse{50%{box-shadow:0 0 24px #49f5a2bb,inset 0 0 20px #43d9f544;transform:translateY(-1px)}}@keyframes eyeBlink{0%,92%,100%{opacity:1}94%{opacity:.1}}
-.card{background:linear-gradient(145deg,#101c2aee,#0a121dee);border:1px solid #244454;border-radius:22px;padding:17px 15px 14px;box-shadow:0 22px 70px #0009,0 0 35px #39e7a00d;backdrop-filter:blur(12px)}
-.eyebrow{text-align:center;color:var(--green);font-size:10px;font-weight:800;letter-spacing:2.4px}.shield{width:68px;height:68px;margin:14px auto 13px;border:1px solid #286d5a;border-radius:20px;display:grid;place-items:center;background:#0b2a25;color:var(--green);font-size:31px;box-shadow:0 0 30px #49f5a21a}
-h1{margin:0;text-align:center;font-size:22px;line-height:1.25;letter-spacing:.2px} .sub{margin:10px auto 16px;max-width:330px;text-align:center;color:var(--muted);font-size:13px}.identity{position:relative;display:flex;align-items:center;gap:10px;margin:0 0 12px;padding:11px 12px;border:1px solid #245264;border-radius:14px;background:linear-gradient(100deg,#081820,#0b1b2a);box-shadow:inset 0 0 18px #43d9f511,0 0 18px #43d9f50b;overflow:hidden}.identity:before{content:"TELEGRAM // SECURE IDENTITY";position:absolute;right:10px;top:4px;color:#43d9f566;font:7px ui-monospace,monospace;letter-spacing:1px}.avatar-wrap{position:relative;width:52px;height:52px;flex:0 0 52px}.avatar-wrap img{width:52px;height:52px;display:block;border-radius:50%;object-fit:cover;background:radial-gradient(circle,#1b5660,#07131d);border:1px solid #49f5a2aa}.avatar-ring{position:absolute;inset:-4px;border:1px dashed #43d9f577;border-radius:50%;animation:avatarSpin 5s linear infinite}.identity-copy{min-width:0;display:flex;flex-direction:column;gap:2px;padding-top:6px}.identity-copy strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#d9fff0;font-size:12px;letter-spacing:.3px}.identity-copy span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#61c8d0;font:10px ui-monospace,monospace}.identity-copy small{color:#7795a4;font:9px ui-monospace,monospace}.identity-copy small b{color:#49f5a2;font-weight:500}.identity-lock{margin-left:auto;color:#49f5a2;font-size:21px;text-shadow:0 0 13px #49f5a2;animation:lockPulse 1.6s infinite}@keyframes avatarSpin{to{transform:rotate(360deg)}}@keyframes lockPulse{50%{opacity:.45;transform:scale(.9)}}
-.terminal{border:1px solid #203c4b;border-radius:13px;background:#071019;padding:11px 12px}.terminal-head{display:flex;align-items:center;justify-content:space-between;padding-bottom:11px;margin-bottom:10px;border-bottom:1px solid #1a2e3b;color:#9bb3c0;font-size:10px;font-weight:800;letter-spacing:1.5px}.live{color:var(--green);display:flex;align-items:center;gap:6px}.dot{width:6px;height:6px;border-radius:50%;background:var(--green);box-shadow:0 0 10px var(--green)}
-.step{display:flex;align-items:center;gap:10px;padding:8px 0;color:#8299a8;font-size:12px}.step .mark{width:20px;height:20px;border:1px solid #294453;border-radius:6px;display:grid;place-items:center;font-size:10px;color:#7f9eaa}.step.active{color:#d9f9ee}.step.active .mark{border-color:#348d71;color:var(--green);box-shadow:0 0 12px #49f5a21b}.step.done{color:#a7e8cb}.step.done .mark{background:#12392d;border-color:#267c5c;color:var(--green)}
-.step b{margin-left:auto;color:#37d7a0;letter-spacing:2px;font-size:10px}.scanline{height:2px;background:linear-gradient(90deg,transparent,var(--green),transparent);opacity:.75;box-shadow:0 0 14px var(--green);animation:scan 2.4s ease-in-out infinite}@keyframes scan{0%,100%{transform:translateY(-2px);opacity:.2}50%{transform:translateY(62px);opacity:1}}.console{position:relative;margin-top:8px;min-height:67px;border-top:1px solid #173441;padding:9px 8px 3px;color:#6e9eaa;font:10px/1.75 ui-monospace,SFMono-Regular,monospace;background:linear-gradient(90deg,#06121a,#071019,#06121a);overflow:hidden}.console:before{content:">_";position:absolute;right:8px;top:7px;color:#49f5a255;font-size:13px;animation:cursorBlink .8s infinite}.console em{color:#43d9f5;font-style:normal}.console div:last-child{color:#49f5a2}.console div:after{content:" ▌";color:#49f5a277;animation:cursorBlink .8s infinite}@keyframes cursorBlink{50%{opacity:.15}}.shield{animation:glitch 3s infinite}@keyframes glitch{0%,88%,100%{transform:none;filter:none}90%{transform:skew(-5deg);filter:hue-rotate(55deg)}92%{transform:translate(2px,-1px);filter:drop-shadow(2px 0 var(--red))}}
-.status{min-height:46px;margin-top:13px;padding:12px;border:1px solid #254353;border-radius:10px;background:#0a1721;color:#a9c0ca;text-align:center;font-size:12px}.status.ok{border-color:#267c5c;color:var(--green)}.status.bad{border-color:#8d3447;color:#ff9aaa}
-.spinner{display:inline-block;width:12px;height:12px;border:2px solid #335568;border-top-color:var(--green);border-radius:50%;vertical-align:-2px;margin-right:8px;animation:spin .8s linear infinite}@keyframes spin{to{transform:rotate(360deg)}}
-button{width:100%;margin-top:14px;padding:13px 16px;border:1px solid #37b985;border-radius:11px;background:linear-gradient(100deg,#123b31,#102c39);color:#c9ffe8;font-size:13px;font-weight:800;letter-spacing:.6px;cursor:pointer}button:active{transform:scale(.99)}button[hidden]{display:none}
-.privacy{margin:15px 5px 0;text-align:center;color:#708896;font-size:10px;line-height:1.6}.foot{text-align:center;margin-top:13px;color:#5f7787;font-size:9px;letter-spacing:1.6px}
-</style></head>
-<body><main class="wrap"><div class="brand"><span class="brand-mark"><span class="antenna">⌁</span><span class="robot-face"><i></i><i></i><b></b></span></span><span>KRISHNA SECURITY</span></div>
-<section class="card"><div class="eyebrow">SECURE ACCESS GATEWAY</div><div class="shield">⌑</div>
-<h1>Device Verification</h1><p class="sub">Verify your Telegram session to continue securely. This check starts automatically.</p>
-<div class="identity" id="identity"><div class="avatar-wrap"><img id="avatar" alt="Telegram profile photo"><span class="avatar-ring"></span></div><div class="identity-copy"><strong id="displayName">IDENTITY LINK: WAITING</strong><span id="displayUsername">Telegram profile loading...</span><small>USER ID <b id="displayId">—</b></small></div><span class="identity-lock">◈</span></div>
-<div class="terminal"><div class="terminal-head"><span>ROOT://DEVICE_GATEWAY</span><span class="live"><i class="dot"></i> LIVE</span></div>
-<div class="scanline"></div>
-<div class="console" id="console"><div>[00:00:01] <em>SYS</em> secure tunnel initialized</div><div>[00:00:02] <em>NET</em> checking IP reputation...</div></div>
-</div><div class="status" id="status"><span class="spinner"></span>Waiting for Telegram Mini App…</div>
-<button id="retry" hidden type="button">RETRY VERIFICATION</button>
-<p class="privacy">A random ID stored in this browser is used to prevent duplicate account verification. No camera or location access is requested.</p>
-</section><div class="foot">KRISHNA OTP • DEVICE CHECK</div></main>
-<script>
-let tg=window.Telegram&&window.Telegram.WebApp;
-const el=document.getElementById('status'),retry=document.getElementById('retry');
-const identity=document.getElementById('identity'),avatar=document.getElementById('avatar'),displayName=document.getElementById('displayName'),displayUsername=document.getElementById('displayUsername'),displayId=document.getElementById('displayId');
-let audioContext=null,soundOn=true;
-function robotTone(freq=440,duration=.08){if(!soundOn)return;if(!audioContext){const AudioCtor=window.AudioContext||window.webkitAudioContext;if(!AudioCtor)return;audioContext=new AudioCtor()}if(audioContext.state==='suspended')audioContext.resume();const o=audioContext.createOscillator(),g=audioContext.createGain();o.type='square';o.frequency.setValueAtTime(freq,audioContext.currentTime);o.frequency.exponentialRampToValueAtTime(Math.max(80,freq*.58),audioContext.currentTime+duration);g.gain.setValueAtTime(.0001,audioContext.currentTime);g.gain.exponentialRampToValueAtTime(.045,audioContext.currentTime+.008);g.gain.exponentialRampToValueAtTime(.0001,audioContext.currentTime+duration);o.connect(g).connect(audioContext.destination);o.start();o.stop(audioContext.currentTime+duration+.02)}
-async function waitForTelegramWebApp(){for(let attempt=0;attempt<60;attempt++){tg=window.Telegram&&window.Telegram.WebApp;if(tg){try{tg.ready();tg.expand()}catch(_){ }if(tg.initData)return tg}await new Promise(r=>setTimeout(r,250))}return tg}
-function getTelegramInitData(){if(tg&&tg.initData)return tg.initData;for(const params of [new URLSearchParams(location.search),new URLSearchParams(location.hash.replace(/^#/,''))]){const value=params.get('tgWebAppData');if(value)return value}return ''}
-function renderTelegramIdentity(){const u=tg&&tg.initDataUnsafe&&tg.initDataUnsafe.user;if(!u){if(location.protocol==='file:'){displayName.textContent='PREVIEW OPERATOR';displayUsername.textContent='@robot_preview';displayId.textContent='PREVIEW-0001'}return}const full=[u.first_name,u.last_name].filter(Boolean).join(' ')||'Telegram User';displayName.textContent=full;displayUsername.textContent=u.username?'@'+u.username:'Telegram account';displayId.textContent=String(u.id||'—');if(u.photo_url){avatar.src=u.photo_url;avatar.onerror=()=>{avatar.removeAttribute('src')}}}
-function armRobotAudio(){try{if(!audioContext){const AudioCtor=window.AudioContext||window.webkitAudioContext;if(AudioCtor)audioContext=new AudioCtor()}if(audioContext&&audioContext.state==='suspended')audioContext.resume();robotTone(170,.07)}catch(_){/* mobile autoplay policy may defer audio */}}
-const consoleEl=document.getElementById('console');
-const logLines=['[00:00:03] AUTH telegram initData received','[00:00:04] FIREWALL session challenge passed','[00:00:05] CORE device lock prepared','[00:00:06] WPS verification channel ready']; let logIndex=0;
-setInterval(()=>{if(consoleEl&&logIndex<logLines.length){const line=document.createElement('div');line.innerHTML=logLines[logIndex++].replace('AUTH','<em>AUTH</em>').replace('FIREWALL','<em>FIREWALL</em>').replace('CORE','<em>CORE</em>').replace('WPS','<em>WPS</em>');consoleEl.appendChild(line);robotTone(300+logIndex*55,.055);while(consoleEl.children.length>3)consoleEl.removeChild(consoleEl.firstChild)}},900);
-function setStep(n){document.body.dataset.stage=String(n);robotTone(220+n*95,.09)}
-function deviceId(){let id=localStorage.getItem('krishna_device_session_v2');if(!id){id=(crypto.randomUUID?crypto.randomUUID():Date.now().toString(36)+'-'+Math.random().toString(36).slice(2))+'-'+Math.random().toString(36).slice(2);localStorage.setItem('krishna_device_session_v2',id)}return id}
-function show(ok,msg){el.className='status '+(ok?'ok':'bad');el.textContent=msg;retry.hidden=ok;if(ok){robotTone(740,.14);setTimeout(()=>robotTone(980,.18),150);if(tg&&tg.HapticFeedback)tg.HapticFeedback.notificationOccurred('success')}else{robotTone(120,.22);setTimeout(()=>robotTone(85,.28),170);if(tg&&tg.HapticFeedback)tg.HapticFeedback.notificationOccurred('error')}}
-async function verify(){retry.hidden=true;setStep(0);armRobotAudio();el.className='status';renderTelegramIdentity();el.innerHTML='<span class="spinner"></span>Validating Telegram session…';
- if(new URLSearchParams(location.search).has('preview')||location.protocol==='file:'){for(let n=1;n<=4;n++){await new Promise(r=>setTimeout(r,650));setStep(n)}show(true,'PREVIEW: device verification successful.');return}
- el.innerHTML='<span class="spinner"></span>Connecting secure Telegram session…';tg=await waitForTelegramWebApp();renderTelegramIdentity();const initData=getTelegramInitData();
- if(!initData){show(false,'Telegram session data nahi mila. Is page ko bot ke 💜 Verification button se dobara open karein.');retry.hidden=false;return}
- try{if(tg){tg.ready();tg.expand()}renderTelegramIdentity();setStep(1);el.innerHTML='<span class="spinner"></span>Checking browser session…';const id=deviceId();setStep(2);el.innerHTML='<span class="spinner"></span>Confirming verification status…';
- const response=await Promise.race([fetch('/api/verify',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({init_data:initData,device_id:id})}),new Promise((_,reject)=>setTimeout(()=>reject(new Error('Verification request timed out')),15000))]);const data=await response.json();
- if(!response.ok||!data.ok){show(false,data.message||'Verification unsuccessful. Please contact support if this continues.');return}
- setStep(4);show(true,data.status==='ALREADY_VERIFIED'?'Already verified. Return to the bot and tap Start.':'Verification successful. Return to Telegram and tap Start.');
- }catch(err){show(false,err&&err.message==='Verification request timed out'?'Verification server timed out. Please retry.':'Verification service unavailable. Check your connection and retry.')}
-}
-retry.addEventListener('click',verify);window.addEventListener('load',()=>{renderTelegramIdentity();armRobotAudio();setTimeout(verify,300)});
-</script></body></html>'''
 
 
-async def handle_verification_webapp_data(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Open the normal bot menu immediately after the WebApp reports success."""
-    message = update.effective_message
-    user = update.effective_user
-    if not message or not user or not getattr(message, "web_app_data", None):
-        return
-    try:
-        payload = json.loads(message.web_app_data.data or "{}")
-    except Exception:
-        payload = {}
-    signal = payload.get("type") if isinstance(payload, dict) else None
-    if signal == "verification_success":
-        await message.reply_text(
-            verification_success_text(),
-            parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup([[
-                InlineKeyboardButton("𝐒ᴛᴀʀᴛ", api_kwargs={"icon_custom_emoji_id": "5798772759513276696"}, callback_data="start_after_verification")
-            ]]),
-        )
-    elif signal == "verification_failed":
-        await message.reply_text(
-            verification_failed_text(),
-            parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup([[
-                InlineKeyboardButton("𝐒ᴛᴀʀᴛ", api_kwargs={"icon_custom_emoji_id": "5798772759513276696"}, callback_data="start_after_failed_verification")
-            ]]),
-        )
-    elif signal == "verification_already":
-        await message.reply_text("✅ Access Verified\n\n/start Again For Continue")
 
 
-async def verification_web_home(request):
-    return web.Response(text=verification_page(), content_type="text/html")
 
 
-async def verification_health(request):
-    return web.json_response({"ok": True, "service": "verification"})
 
 
-def verify_webapp_init_data(init_data: str):
-    if not BOT_TOKEN or not isinstance(init_data, str) or not init_data:
-        logger.warning("Verification auth rejected: missing bot token or init data")
-        return None
-    try:
-        values = dict(parse_qsl(init_data, keep_blank_values=True, strict_parsing=True))
-        received = values.pop("hash", "")
-        auth_date = int(values.get("auth_date", "0"))
-        now = int(time.time())
-        if len(received) != 64:
-            logger.warning("Verification auth rejected: invalid hash length")
-            return None
-        if auth_date > now + 60:
-            logger.warning("Verification auth rejected: auth date is in the future")
-            return None
-        if now - auth_date > 86400:
-            logger.warning("Verification auth rejected: auth data expired")
-            return None
-        check = "\n".join(f"{key}={value}" for key, value in sorted(values.items()))
-        secret = hmac.new(b"WebAppData", BOT_TOKEN.encode(), hashlib.sha256).digest()
-        expected = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(expected, received):
-            logger.warning("Verification auth rejected: HMAC mismatch")
-            return None
-        user = json.loads(values.get("user", "{}"))
-        if not user.get("id"):
-            logger.warning("Verification auth rejected: Telegram user missing")
-            return None
-        return user
-    except (TypeError, ValueError, json.JSONDecodeError):
-        logger.warning("Verification auth rejected: malformed init data")
-        return None
 
 
-async def send_verification_result_message(user_id: int, success: bool) -> None:
-    """Send the result directly from the backend; Mini App sendData is not reliable for inline WebApps."""
-    if success:
-        text = verification_success_text()
-        fallback_text = "✅ VERIFICATION SUCCESSFUL!\n\n🚀 Tap the Start button to continue."
-        callback_data = "start_after_verification"
-        button_text = "𝐒ᴛᴀʀᴛ"
-    else:
-        text = verification_failed_text()
-        fallback_text = (
-            "❌ 𝐒ᴀᴍᴇ 𝐃ᴇᴠɪᴄᴇ 𝐃ᴇᴛᴇᴄᴛᴇᴅ!\n\n"
-            "🚫 𝐕ᴇʀɪꜰɪᴄᴀᴛɪᴏɴ 𝐅ᴀɪʟᴇᴅ\n\n"
-            "⚠️ 𝐘ᴏᴜ 𝐂ᴀɴɴᴏᴛ 𝐂ʟᴀɪᴍ 𝐑ᴇꜰᴇʀʀᴀʟ 𝐁ᴏɴᴜѕ 𝐎ʀ 𝐆ɪꜰᴛ 𝐂ᴏᴅᴇѕ ⚠️"
-        )
-        callback_data = "start_after_failed_verification"
-        button_text = "𝐒ᴛᴀʀᴛ"
-    base_payload = {
-        "chat_id": int(user_id),
-        "reply_markup": {"inline_keyboard": [[
-            {"text": button_text, "callback_data": callback_data,
-             "icon_custom_emoji_id": "5798772759513276696"}
-        ]]},
-    }
-    try:
-        timeout = aiohttp.ClientTimeout(total=12)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            payload = {**base_payload, "text": text, "parse_mode": "HTML"}
-            async with session.post(
-                f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-                json=payload,
-            ) as response:
-                response_body = await response.text()
-                if response.status < 400:
-                    return
-                logger.warning(
-                    "Direct verification HTML message failed for %s (HTTP %s): %s",
-                    user_id, response.status, response_body[:500])
-            fallback_payload = {**base_payload, "text": fallback_text}
-            async with session.post(
-                f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-                json=fallback_payload,
-            ) as fallback_response:
-                fallback_body = await fallback_response.text()
-                if fallback_response.status >= 400:
-                    logger.warning(
-                        "Direct verification plain-text message failed for %s (HTTP %s): %s",
-                        user_id, fallback_response.status, fallback_body[:500])
-    except Exception as exc:
-        logger.warning(
-            "Direct verification result message error for %s (%s)",
-            user_id, type(exc).__name__)
 
 
-async def persist_verification_record(uid: int, status: str, device_hash: str = "", verified_at: float = 0) -> None:
-    """Persist verification without blocking the Mini App response."""
-    fields = {f"data.users.{uid}.verification_status": status}
-    if device_hash:
-        fields[f"data.users.{uid}.verification_device_hash"] = device_hash
-    if verified_at:
-        fields[f"data.users.{uid}.verification_at"] = verified_at
-    try:
-        await asyncio.wait_for(
-            col_users.update_one(
-                {"_id": "referral_data"},
-                {"$setOnInsert": {"data": {"users": {}}}},
-                upsert=True,
-            ),
-            timeout=VERIFICATION_DB_TIMEOUT,
-        )
-        await asyncio.wait_for(
-            col_users.update_one(
-                {"_id": "referral_data"},
-                {"$set": fields},
-            ),
-            timeout=VERIFICATION_DB_TIMEOUT,
-        )
-    except asyncio.TimeoutError:
-        logger.error("Verification persistence timed out for user %s", uid)
-    except Exception:
-        logger.exception("Verification persistence failed for user %s", uid)
 
 
-async def schedule_referral_after_verification(
-    user_id: int, user: Dict[str, Any]) -> None:
-    """Complete a pending referral as part of the verification success event.
 
-    The pending referral may have been durably written by /start on another
-    worker while this process has a stale cache. Read only this user's record
-    with a short bounded retry, then await the idempotent atomic grant so the
-    API cannot report verification success while the reward is still pending.
-    """
-    if verification_application is None:
-        logger.warning("Referral completion skipped: bot application unavailable for %s", user_id)
-        return
-    user_key = str(user_id)
-    record = _verification_record(user_id)
-    pending_referrer = pending_referrals.get(user_id) or record.get("pending_referrer_id")
-    for attempt in range(4):
-        if pending_referrer:
-            break
-        try:
-            latest_doc = await col_users.find_one(
-                {"_id": "referral_data", f"data.users.{user_key}": {"$exists": True}},
-                {f"data.users.{user_key}": 1},
-            )
-            latest_data = latest_doc.get("data", {}) if isinstance(latest_doc, dict) else {}
-            latest_users = latest_data.get("users", {}) if isinstance(latest_data, dict) else {}
-            latest_record = latest_users.get(user_key, {}) if isinstance(latest_users, dict) else {}
-            if isinstance(latest_record, dict):
-                referral_data.setdefault("users", {})[user_key] = {
-                    **(record if isinstance(record, dict) else {}), **latest_record,
-                }
-                record = referral_data["users"][user_key]
-                pending_referrer = record.get("pending_referrer_id")
-        except Exception as exc:
-            logger.warning("Pending referral lookup failed for %s (%s)", user_id, type(exc).__name__)
-        if not pending_referrer and attempt < 3:
-            await asyncio.sleep(0.15 * (attempt + 1))
-    if not pending_referrer:
-        logger.info("No pending referral found at verification success for user %s", user_id)
-        return
-    for attempt in range(3):
-        await process_successful_referral(
-            verification_application.bot,
-            user_id,
-            str(user.get("first_name", "User") or "User"),
-            str(user.get("username", "") or "") or None,
-        )
-        current_record = _verification_record(user_id)
-        if current_record.get("referral_rewarded") or not current_record.get("pending_referrer_id"):
-            break
-        if attempt < 2:
-            await asyncio.sleep(0.25 * (attempt + 1))
 
 
 def enqueue_referral_completion(
@@ -5409,7 +5072,7 @@ def enqueue_referral_completion(
             for attempt in range(3):
                 await process_successful_referral(
                     bot, user_id, user_first_name, user_username)
-                record = _verification_record(user_id)
+                record = _cached_referral_user(user_id)
                 if (record.get("referral_rewarded")
                         or not record.get("pending_referrer_id")):
                     break
@@ -5431,82 +5094,10 @@ def enqueue_referral_completion(
     return task
 
 
-async def verification_api(request):
-    try:
-        data = await request.json()
-    except Exception:
-        data = {}
-    user = verify_webapp_init_data(data.get("init_data", ""))
-    if not user:
-        return web.json_response({"ok": False, "status": "AUTH_FAILED", "message": "Telegram authentication failed. Reopen the page from the bot."}, status=401)
-    device_id = data.get("device_id", "")
-    if not isinstance(device_id, str) or not 20 <= len(device_id) <= 120 or not re.fullmatch(r"[A-Za-z0-9-]+", device_id):
-        return web.json_response({"ok": False, "status": "INVALID_SESSION", "message": "Invalid browser session."}, status=400)
-    uid = int(user["id"])
-    device_hash = hashlib.sha256(device_id.encode()).hexdigest()
-    now = time.time()
-    try:
-        # Use the startup cache for the decision. Reading the entire shared
-        # referral_data Mongo document here made the Mini App time out.
-        already_verified = False
-        async with verification_lock:
-            users = referral_data.setdefault("users", {})
-            current = users.get(str(uid), {}) if isinstance(users.get(str(uid), {}), dict) else {}
-            if current.get("verification_status") == "verified":
-                already_verified = True
-            elif current.get("verification_status") == "failed":
-                return web.json_response({
-                    "ok": False,
-                    "status": "SESSION_IN_USE",
-                    "message": "This device verification has already been completed. Send /start to open the bot menu.",
-                }, status=409)
-            else:
-                for other_uid, record in users.items():
-                    if (str(other_uid) != str(uid) and isinstance(record, dict)
-                            and record.get("verification_device_hash") == device_hash):
-                        current["verification_status"] = "failed"
-                        users[str(uid)] = current
-                        asyncio.create_task(persist_verification_record(uid, "failed"))
-                        asyncio.create_task(send_verification_result_message(uid, False))
-                        return web.json_response({"ok": False, "status": "SESSION_IN_USE", "message": "Verification unsuccessful because this is the same device/browser already used by another account."})
-                current.update({"verification_status": "verified", "verification_device_hash": device_hash, "verification_at": now})
-                users[str(uid)] = current
-                asyncio.create_task(persist_verification_record(uid, "verified", device_hash, now))
-
-        # Reward completion is deliberately outside verification_lock: MongoDB
-        # can be slow, and one user's referral must not serialize other users'
-        # verification requests. It is idempotent and awaited before success.
-        await schedule_referral_after_verification(uid, user)
-        asyncio.create_task(send_verification_result_message(uid, True))
-        if already_verified:
-            return web.json_response({"ok": True, "status": "ALREADY_VERIFIED", "message": "Access verified. Send /start again to continue."})
-        return web.json_response({"ok": True, "status": "VERIFIED", "message": "Verification success."})
-    except Exception:
-        logger.exception("Verification API failed for user %s", uid)
-        return web.json_response({"ok": False, "status": "SERVER_ERROR", "message": "Verification service error. Please retry."}, status=500)
 
 
-async def start_verification_web_server() -> None:
-    global verification_web_runner, verification_web_site
-    if verification_web_runner is not None:
-        return
-    app = web.Application()
-    app.router.add_get("/", verification_web_home)
-    app.router.add_get("/health", verification_health)
-    app.router.add_post("/api/verify", verification_api)
-    verification_web_runner = web.AppRunner(app)
-    await verification_web_runner.setup()
-    verification_web_site = web.TCPSite(verification_web_runner, "0.0.0.0", VERIFICATION_PORT)
-    await verification_web_site.start()
-    logger.info("Verification web app listening on port %s", VERIFICATION_PORT)
 
 
-async def stop_verification_web_server() -> None:
-    global verification_web_runner, verification_web_site
-    if verification_web_runner is not None:
-        await verification_web_runner.cleanup()
-    verification_web_runner = None
-    verification_web_site = None
 
 def parse_referral_payload(payload: str) -> Optional[tuple[str, str]]:
     match = re.fullmatch(r"(ref|refp|reft)_(\d+)", str(payload or ""))
@@ -6536,23 +6127,6 @@ async def deduct_multiple_number_otp_once_async(user_id: int, number_key: str) -
         user_id, f"multiple_{user_id}_{number_key}")
 
 
-async def chat_join_request_handler(
-    update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    req = update.chat_join_request
-    if req:
-        user_id = req.from_user.id
-        chat_id = req.chat.id
-        chat_id_str = str(chat_id)
-        if chat_id_str not in join_requests_cache:
-            join_requests_cache[chat_id_str] = []
-        if user_id not in join_requests_cache[chat_id_str]:
-            join_requests_cache[chat_id_str].append(user_id)
-            async with json_lock:
-                await db_save_doc(col_join_requests, "join_requests", join_requests_cache)
-        keys_to_del = [k for k in membership_cache if k.startswith(f"{user_id}_")]
-        for k in keys_to_del:
-            membership_cache.pop(k, None)
-        full_membership_cache.pop(user_id, None)
 
 
 async def check_bot_is_admin_in_channel(
@@ -6697,420 +6271,13 @@ async def show_manage_channels_ui(query: Any, bot: Any) -> None:
     await safe_edit_message_html(query, text, markup, parse_mode="HTML")
 
 
-async def check_single_channel(
-    bot: Any, chat_identifier: Any, user_id: int,
-    force_recheck: bool = False) -> Optional[bool]:
-    cache_key = f"{user_id}_{chat_identifier}"
-    now = time.time()
-    global membership_cache_last_cleanup
-
-    if now - membership_cache_last_cleanup >= 60:
-        expired_before = now - max(
-            MEMBERSHIP_CACHE_TTL_SECONDS * 2,
-            MEMBERSHIP_STALE_GRACE_SECONDS,
-        )
-        for key, entry in list(membership_cache.items()):
-            if len(entry) < 2 or entry[1] < expired_before:
-                membership_cache.pop(key, None)
-        for key, task in list(membership_inflight.items()):
-            if task.done():
-                membership_inflight.pop(key, None)
-        membership_cache_last_cleanup = now
-
-    cached_entry = membership_cache.get(cache_key)
-    # A manual "check again" must bypass the normal TTL, but a transient
-    # Telegram timeout should not turn a recently verified member into an
-    # unverified user. Keep the prior verified answer only as a bounded fallback.
-    stale_verified_entry = (
-        cached_entry if cached_entry and len(cached_entry) >= 3
-        and cached_entry[2] else None
-    )
-    if force_recheck:
-        membership_cache.pop(cache_key, None)
-        cached_entry = None
-
-    if not force_recheck and cached_entry:
-        entry = cached_entry
-        status, timestamp = entry[0], entry[1]
-        verified = len(entry) < 3 or bool(entry[2])
-        cache_ttl = (MEMBERSHIP_CACHE_TTL_SECONDS
-                     if verified else MEMBERSHIP_ERROR_CACHE_TTL_SECONDS)
-        if now - timestamp < cache_ttl:
-            return status if verified else None
-
-    if force_recheck:
-        cached_entry = None
-
-    chat_id_str = str(chat_identifier)
-    if chat_id_str in join_requests_cache and user_id in join_requests_cache[chat_id_str]:
-        membership_cache[cache_key] = (True, now, True)
-        membership_inflight.pop(cache_key, None)
-        return True
-
-    task = membership_inflight.get(cache_key)
-    if task is None or task.done():
-        task = asyncio.create_task(_fetch_channel_membership(
-            bot, chat_identifier, user_id))
-        membership_inflight[cache_key] = task
-    try:
-        is_joined, verified = await asyncio.shield(task)
-        if membership_inflight.get(cache_key) is task:
-            membership_cache[cache_key] = (is_joined, time.time(), verified)
-        if verified:
-            return is_joined
-        # During a Telegram/API burst, use a recently verified answer rather
-        # than incorrectly blocking a user whose previous check was valid.
-        if stale_verified_entry and (
-                time.time() - stale_verified_entry[1]
-                < MEMBERSHIP_STALE_GRACE_SECONDS):
-            return stale_verified_entry[0]
-        return None
-    finally:
-        if task.done() and membership_inflight.get(cache_key) is task:
-            membership_inflight.pop(cache_key, None)
 
 
-async def _fetch_channel_membership(bot: Any, chat_identifier: Any,
-                                    user_id: int) -> tuple[bool, bool]:
-    member, verified = await _get_chat_member_with_deadline(
-        bot, chat_identifier, user_id, "user-membership")
-    if not verified:
-        return False, False
-    return (member.status in {'member', 'creator', 'administrator', 'restricted'},
-            True)
 
 
-async def track_channel_leave_handler(
-    update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Charge the inviter when a rewarded referred member leaves a penalized channel.
-
-    ChatMemberUpdated.from_user is the actor who caused the change, not always the
-    member whose status changed. The affected account is new_chat_member.user.
-    Reloading referral_data also avoids stale in-memory state after a multi-worker
-    update or a recent referral reward.
-    """
-    global referral_data
-    result = update.chat_member
-    if not result:
-        return
-
-    changed_member = getattr(result, "new_chat_member", None)
-    user = getattr(changed_member, "user", None) or result.from_user
-    if not user or user.is_bot:
-        return
-
-    def status_value(member: Any) -> str:
-        return str(getattr(member, "status", "")).strip().lower()
-
-    old_status = status_value(result.old_chat_member)
-    new_status = status_value(result.new_chat_member)
-    member_statuses = {"member", "creator", "administrator", "restricted"}
-    membership_key = f"{user.id}_{result.chat.id}"
-    membership_cache[membership_key] = (new_status in member_statuses, time.time(), True)
-    membership_inflight.pop(membership_key, None)
-    if new_status not in member_statuses:
-        full_membership_cache.pop(user.id, None)
-    was_member = old_status in member_statuses
-    is_now_member = new_status in member_statuses
-    if not (was_member and not is_now_member):
-        return
-
-    chat_id_str = str(result.chat.id)
-    # Required groups use the same referral penalty rule as channels. Older
-    # group records without the flag remain OFF until enabled in the panel.
-    target_list = required_channels + required_groups
-    channel = next((item for item in target_list
-                    if str(item.get("chat_id")) == chat_id_str), None)
-    if not channel or not bool(channel.get("leave_penalty_enabled", False)):
-        return
-
-    user_id = user.id
-    user_str = str(user_id)
-    # MongoDB is authoritative. This also handles a referral completed shortly
-    # before the leave event while this process still has an older cache.
-    fresh_user_info: Dict[str, Any] = {}
-    latest_data: Dict[str, Any] = referral_data if isinstance(referral_data, dict) else {}
-    try:
-        latest_doc = await col_users.find_one({"_id": "referral_data"})
-        latest_data = latest_doc.get("data", {}) if isinstance(latest_doc, dict) else {}
-        if isinstance(latest_data, dict):
-            referral_data = latest_data
-            candidate = latest_data.get("users", {}).get(user_str, {})
-            if isinstance(candidate, dict):
-                fresh_user_info = candidate
-    except Exception as exc:
-        logger.warning("Could not refresh referral state for leave event %s (%s)",
-                       user_id, type(exc).__name__)
-        candidate = referral_data.get("users", {}).get(user_str, {})
-        if isinstance(candidate, dict):
-            fresh_user_info = candidate
-
-    referrer_value = fresh_user_info.get("referrer_id")
-    if referrer_value in (None, "", 0, "0"):
-        logger.info("Leave penalty skipped: no referrer for user %s in %s",
-                    user_id, chat_id_str)
-        return
-    # A referred user can leave several mandatory chats and Telegram can send
-    # several updates. Apply one reward-mode-aware clawback per referred user,
-    # not one penalty per channel or per leave event. Respect older records too.
-    previous_penalties = latest_data.get("referral_penalty_ledger", {}) if isinstance(latest_data, dict) else {}
-    if isinstance(previous_penalties, dict) and any(
-        isinstance(item, dict) and str(item.get("referred_user_id")) == user_str
-        for item in previous_penalties.values()
-    ):
-        logger.info("Leave penalty already charged previously for referred user %s", user_id)
-        return
-    try:
-        referrer_id = int(referrer_value)
-    except (TypeError, ValueError):
-        logger.warning("Leave penalty skipped: invalid referrer %r for user %s",
-                       referrer_value, user_id)
-        return
-
-    penalty_details = get_referral_penalty_details(fresh_user_info)
-    reward_mode = penalty_details["reward_mode"]
-    penalty = max(0, int(penalty_details.get("points", 0) or 0))
-    time_penalty_minutes = int(penalty_details["time_minutes"])
-    if reward_mode == "points" and penalty <= 0:
-        logger.info("Referral point clawback amount is zero; skipped for user %s", user_id)
-        return
-    penalty_time = time.time()
-    # Keep the event key for audit history, while penalty_user_key enforces the
-    # product rule: one penalty for this referred user across all chats forever.
-    update_id = getattr(update, "update_id", None)
-    event_source = str(update_id) if update_id is not None else (
-        f"{chat_id_str}:{user_id}:{int(time.time() * 1000)}")
-    event_key = hashlib.sha256(
-        f"referral-channel-leave:{event_source}:{chat_id_str}:{user_id}".encode()
-    ).hexdigest()
-    penalty_user_key = user_str
-    referrer_str = str(referrer_id)
-    balance_path = f"$data.users.{referrer_str}.balance"
-    access_time_path = f"$data.users.{referrer_str}.referral_access_until"
-    if reward_mode == "time":
-        current_access_expr = {"$convert": {
-            "input": {"$ifNull": [access_time_path, 0]},
-            "to": "double", "onError": 0, "onNull": 0,
-        }}
-        access_after_expr = {"$cond": [
-            {"$gt": [current_access_expr, penalty_time]},
-            {"$max": [penalty_time, {
-                "$subtract": [current_access_expr, time_penalty_minutes * 60]
-            }]},
-            0,
-        ]}
-        penalty_update_fields = {
-            f"data.users.{referrer_str}.referral_access_until": access_after_expr,
-        }
-        penalty_result_field = "access_until_after"
-        penalty_result_path = access_time_path
-    else:
-        balance_after_expr = {"$max": [0, {"$subtract": [{"$convert": {
-            "input": {"$ifNull": [balance_path, 0]},
-            "to": "long", "onError": 0, "onNull": 0,
-        }}, penalty]}]}
-        penalty_update_fields = {
-            f"data.users.{referrer_str}.balance": balance_after_expr,
-        }
-        penalty_result_field = "balance_after"
-        penalty_result_path = balance_path
-    penalty_record = {
-        "event_key": event_key,
-        "telegram_update_id": update_id,
-        "chat_id": result.chat.id,
-        "channel_name": str(channel.get("name", chat_id_str)),
-        "referred_user_id": user_id,
-        "referrer_id": referrer_id,
-        "reward_mode": reward_mode,
-        "amount": -penalty if reward_mode == "points" else 0,
-        "time_minutes": -time_penalty_minutes if reward_mode == "time" else 0,
-        "occurred_at": penalty_time,
-    }
-    penalty_ledger_entry = {"$mergeObjects": [
-        {"$literal": penalty_record},
-        {penalty_result_field: penalty_result_path},
-    ]}
-
-    try:
-        async with referral_lock:
-            debit_result = await col_users.update_one(
-                {"_id": "referral_data",
-                 f"data.users.{user_str}.referrer_id": {"$in": [referrer_str, referrer_id]},
-                 f"data.referral_penalty_users.{penalty_user_key}": {"$exists": False}},
-                [
-                    {"$set": penalty_update_fields},
-                    {"$set": {
-                        f"data.referral_penalty_ledger.{event_key}": penalty_ledger_entry,
-                        f"data.referral_penalty_users.{penalty_user_key}": penalty_ledger_entry,
-                    }},
-                ],
-            )
-            if (getattr(debit_result, "acknowledged", True) is False
-                    or getattr(debit_result, "matched_count", 0) == 0):
-                logger.info("Leave penalty already processed or state changed: %s", event_key)
-                return
-
-            penalty_result = None
-            latest_doc = await col_users.find_one({"_id": "referral_data"})
-            latest_data = latest_doc.get("data", {}) if isinstance(latest_doc, dict) else {}
-            if isinstance(latest_data, dict):
-                referral_data = latest_data
-                stored_penalties = latest_data.get("referral_penalty_users", {})
-                stored_penalty = (stored_penalties.get(penalty_user_key, {})
-                                  if isinstance(stored_penalties, dict) else {})
-                penalty_result = stored_penalty.get(penalty_result_field)
-    except Exception as exc:
-        logger.exception("Referral leave penalty failed for user %s in %s",
-                         user_id, chat_id_str)
-        return
-
-    user_name = html.escape(str(user.first_name or "Telegram user"))
-    user_mention = f"<a href=\"tg://user?id={user_id}\">{fancy(user_name)}</a>"
-    if reward_mode == "time":
-        if penalty_result is None:
-            expiry_text = "Readback unavailable; refresh Main Menu"
-            remaining_text = "Verify in Main Menu"
-        else:
-            try:
-                new_access_until = max(0.0, float(penalty_result or 0))
-            except (TypeError, ValueError, OverflowError):
-                new_access_until = 0.0
-            if new_access_until > time.time():
-                expiry_text = datetime.fromtimestamp(
-                    new_access_until, tz=LEADERBOARD_IST
-                ).strftime("%d-%m-%Y %H:%M IST")
-                remaining_text = format_referral_access_remaining(referrer_id) or "less than 1m"
-            else:
-                expiry_text = "Expired / no active Access Time"
-                remaining_text = "0m"
-        penalty_detail_text = (
-            '<tg-emoji emoji-id="6170260720215662224">➡️</tg-emoji> '
-            f"<b>{fancy('Access Time Deducted:')}</b> "
-            f"<b>-{format_time_duration_minutes(time_penalty_minutes)}</b> "
-            f"<i>({fancy('full referral time reward')})</i>\n"
-            '<tg-emoji emoji-id="6170260720215662224">➡️</tg-emoji> '
-            f"<b>{fancy('Remaining Access Time:')}</b> <b>{remaining_text}</b>\n"
-            '<tg-emoji emoji-id="6170260720215662224">➡️</tg-emoji> '
-            f"<b>{fancy('Access Valid Until:')}</b> <b>{expiry_text}</b>\n"
-        )
-    else:
-        shown_balance = int(penalty_result) if penalty_result is not None else "N/A"
-        penalty_detail_text = (
-            '<tg-emoji emoji-id="6170260720215662224">➡️</tg-emoji> '
-            f"<b>{fancy('Points Deducted:')}</b> <b>-{penalty} {fancy('Points')}</b>\n"
-            '<tg-emoji emoji-id="6170260720215662224">➡️</tg-emoji> '
-            f"<b>{fancy('New Balance:')}</b> <b>{shown_balance} {fancy('Points')}</b>\n"
-        )
-    notification = (
-        '<tg-emoji emoji-id="6167760778666452445">⚠️</tg-emoji> '
-        f"<b>{fancy('Referral Penalty Notification')}......</b>\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        '<tg-emoji emoji-id="6165492812595863388">➡️</tg-emoji> '
-        f"<b>{fancy('Referrer:')}</b> <code>{referrer_id}</code>\n"
-        '<tg-emoji emoji-id="6165492812595863388">➡️</tg-emoji> '
-        f"<b>{fancy('Referred User:')}</b> {user_mention} (<code>{user_id}</code>)\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        '<tg-emoji emoji-id="6170260720215662224">➡️</tg-emoji> '
-        f"<b>{fancy('Penalty Details')}</b>\n"
-        f"{penalty_detail_text}"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        '<tg-emoji emoji-id="6168067632604913994">🛜</tg-emoji> '
-        f"<b>{fancy('Reason:')}</b> {fancy('Referred user left the mandatory referral channel.')}"
-    )
-    referrer_message = notification
-    alert_message = notification
-    notifications = await asyncio.gather(
-        context.bot.send_message(chat_id=referrer_id, text=referrer_message, parse_mode="HTML"),
-        context.bot.send_message(chat_id=ALERT_GROUP_USERNAME, text=alert_message, parse_mode="HTML"),
-        return_exceptions=True,
-    )
-    for label, result_value in zip(("referrer DM", "alert channel"), notifications):
-        if isinstance(result_value, BaseException):
-            logger.warning("Referral leave penalty %s notification failed for event %s (%s)",
-                           label, event_key, type(result_value).__name__)
-
-async def get_valid_force_join_channels(
-    bot: Any, user_id: int, force_recheck: bool = False) -> List[Dict[str, Any]]:
-    combined_items = required_channels + required_groups
-    if not combined_items:
-        return []
-
-    async def verify_item(item):
-        chat_id = item["chat_id"]
-        is_admin_status, is_joined = await asyncio.gather(
-            check_bot_is_admin_in_channel(bot, item),
-            check_single_channel(
-                bot, chat_id, user_id, force_recheck=force_recheck),
-        )
-        if is_admin_status is not True:
-            return {**item, "_membership_unverified": True}
-        if is_joined is None:
-            return {**item, "_membership_unverified": True}
-        if not is_joined:
-            return item
-        return None
-
-    tasks = [asyncio.create_task(verify_item(item)) for item in combined_items]
-    done, pending = await asyncio.wait(
-        tasks, timeout=FORCE_JOIN_BATCH_TIMEOUT_SECONDS)
-    if pending:
-        metrics_telemetry["force_join_deadline_hits"] += 1
-        pending_set = set(pending)
-
-        def consume_cancelled_task_exception(task: asyncio.Task) -> None:
-            try:
-                task.exception()
-            except BaseException:
-                pass
-
-        for task in pending:
-            task.cancel()
-            task.add_done_callback(consume_cancelled_task_exception)
-    else:
-        pending_set = set()
-
-    results = []
-    for item, task in zip(combined_items, tasks):
-        if task in pending_set:
-            results.append({**item, "_membership_unverified": True})
-            continue
-        try:
-            result = task.result()
-        except asyncio.CancelledError:
-            results.append({**item, "_membership_unverified": True})
-        except Exception:
-            results.append({**item, "_membership_unverified": True})
-        else:
-            if isinstance(result, dict):
-                results.append(result)
-    return results
 
 
-async def get_dynamic_force_join_markup(
-    bot: Any, user_id: int, force_recheck: bool = False
-) -> tuple[InlineKeyboardMarkup, Optional[bool]]:
-    unjoined = await get_valid_force_join_channels(bot, user_id, force_recheck=force_recheck)
-    buttons = []
-    row = []
-    has_unverified = any(item.get("_membership_unverified") for item in unjoined)
-    joinable_items = [
-        item for item in unjoined
-        if isinstance(item.get("url"), str)
-        and item["url"].startswith("https://")
-    ]
-    for idx, item in enumerate(joinable_items, 1):
-        btn_text = btn_fancy(title_case(f"Join {idx}"))
-        row.append(InlineKeyboardButton(btn_text, url=item["url"]))
-        if len(row) == 2:
-            buttons.append(row)
-            row = []
-    if row:
-        buttons.append(row)
-    check_btn_text = btn_fancy(title_case("Check Join Status"))
-    buttons.append([InlineKeyboardButton(
-        check_btn_text, callback_data="check_join_status")])
-    fully_joined = None if has_unverified else len(unjoined) == 0
-    return InlineKeyboardMarkup(buttons), fully_joined
+
 
 
 def get_remaining_session_time(user_id: int) -> str:
@@ -7192,12 +6359,7 @@ async def send_start_recovery_message(
 async def process_successful_referral(
     bot: Any, user_id: int, user_first_name: str, user_username: Optional[str] = None) -> None:
     global referral_data
-    user_record = _verification_record(user_id)
-    if not is_user_verified(user_id):
-        user_record = await refresh_referral_user_from_mongo(user_id)
-    if not (is_admin(user_id) or is_verification_exempt(user_id)) and user_record.get("verification_status") != "verified":
-        logger.info("Referral reward held: user %s has not passed device verification", user_id)
-        return
+    user_record = _cached_referral_user(user_id)
     user_str = str(user_id)
     referrer_id_str = pending_referrals.get(user_id)
     if not referrer_id_str:
@@ -7586,62 +6748,10 @@ async def show_main_menu(update_or_query: Any, context: ContextTypes.DEFAULT_TYP
                 update_or_query.message, f"🛠 <b>{m_text}</b>", parse_mode="HTML")
             return sent is not None
 
-    # Verify required channels/groups before showing paid bot features. The
-    # check is bounded so a Telegram/API timeout shows a retry screen instead
-    # of leaving the user stuck without any response.
-    force_join_started = time.monotonic()
-    if is_admin(user_id):
-        markup, is_fully_joined = InlineKeyboardMarkup([]), True
-    else:
-        try:
-            markup, is_fully_joined = await asyncio.wait_for(
-                get_dynamic_force_join_markup(
-                    context.bot, user_id, force_recheck=force_recheck),
-                timeout=FORCE_JOIN_BATCH_TIMEOUT_SECONDS + 1.0,
-            )
-        except Exception as exc:
-            logger.warning("Membership check failed for /start user %s (%s)",
-                           user_id, type(exc).__name__)
-            markup = InlineKeyboardMarkup([[
-                InlineKeyboardButton(
-                    btn_fancy(title_case("Check Join Status")),
-                    callback_data="check_join_status")]])
-            is_fully_joined = None
-    force_join_samples = metrics_telemetry["force_join_latency_ms"]
-    force_join_samples.append(round((time.monotonic() - force_join_started) * 1000, 1))
-    if len(force_join_samples) > 200:
-        del force_join_samples[:-200]
-    if is_fully_joined is not True:
-        if is_fully_joined is None:
-            text_err = (
-                f"⚠️ <b>{fancy('Membership status abhi verify nahi ho saka.')}</b>\n\n"
-                f"{fancy('Agar Join buttons dikh rahe hain to un channels ko join karein; phir Check Join Status dabayein. Agar sab join hain, kuch seconds baad dobara check karein.')}"
-            )
-        else:
-            text_err = (
-                f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> <b>{fancy('Must Join All Channels & Groups !')}</b>\n\n"
-                f"<tg-emoji emoji-id=\"6242226535097438968\">➡️</tg-emoji> <b>{fancy('Pehle Sabhi Channels Aur Groups Join Karein')} <tg-emoji emoji-id=\"6242358532327347450\">👇</tg-emoji></b>"
-            )
-        if is_callback:
-            await safe_edit_message_html(update_or_query, text_err, reply_markup=markup)
-            return True
-        else:
-            sent = await reply_start_message_with_retry(
-                update_or_query.message, text_err,
-                reply_markup=markup, parse_mode="HTML")
-            return sent is not None
-
-    if not is_user_verified(user_id) and not is_verification_failed(user_id):
-        verification_text, verification_markup = build_verification_prompt()
-        if is_callback:
-            await safe_edit_message_html(update_or_query, verification_text, reply_markup=verification_markup)
-            return True
-        sent = await reply_start_message_with_retry(update_or_query.message, verification_text, reply_markup=verification_markup, parse_mode="HTML")
-        return sent is not None
-
-    # Failed same-device users may open the basic menu, but never receive referral credit.
-    referral_pending_for_user = user_id in pending_referrals if is_user_verified(user_id) else False
-    if is_user_verified(user_id) and not referral_pending_for_user:
+    # Device verification and channel membership are no longer required.
+    # Process pending referrals normally before rendering the menu.
+    referral_pending_for_user = user_id in pending_referrals
+    if not referral_pending_for_user:
         saved_user = referral_data.get("users", {}).get(str(user_id), {})
         if isinstance(saved_user, dict) and saved_user.get("pending_referrer_id"):
             pending_referrals[user_id] = str(saved_user["pending_referrer_id"])
@@ -7988,7 +7098,6 @@ async def render_admin_panel_ui(query: Any, user_id: int) -> None:
         f"🟢 ON ({old_users_skip_count} old users)"
         if old_users_skip_enabled else "🔴 OFF"
     )
-    verification_exempt_count = len(bot_settings.get("verification_exempt_user_ids", []))
     m_status = "🟢 OFF (Normal)" if not is_maintenance_active() else "🔴 ON (Maintenance)"
     pending_count = len([t for t, info in support_tickets.items() if info.get("status") == "pending"])
 
@@ -8010,7 +7119,6 @@ async def render_admin_panel_ui(query: Any, user_id: int) -> None:
         f"🔎 <b>{fancy('Search Cost:')}</b> <code>{get_search_cost()} points</code>\n"
         f"💰 <b>{fancy('Automatic Point Deductions:')}</b> <code>-{get_otp_cost()} points on first OTP/session</code>\n"
         f"⏭️ <b>{fancy('Old Users Skip:')}</b> <code>{old_users_skip_status}</code>\n"
-        f"🛡️ <b>{fancy('Verification Exempt IDs:')}</b> <code>{verification_exempt_count}</code>\n"
         f"🎁 <b>{fancy('Active Gift Codes:')}</b> <code>{len(gift_codes_data)}</code>\n"
         f"🚫 <b>{fancy('Blocked SMS Patterns:')}</b> <code>{len(blocked_sms_patterns)}</code>\n"
         f"🚫 <b>{fancy('Blocked Senders:')}</b> <code>{len(blocked_senders)}</code>\n"
@@ -8043,7 +7151,6 @@ async def render_admin_panel_ui(query: Any, user_id: int) -> None:
             btn_fancy(title_case(
                 f"Old Users Skip: {'ON' if old_users_skip_enabled else 'OFF'}")),
             callback_data="admin_toggle_old_users_skip")],
-        [InlineKeyboardButton(btn_fancy(title_case("Verification Exempt IDs")), callback_data="admin_manage_verification_exempt")],
         [InlineKeyboardButton(btn_fancy(title_case("Payment Analytics")), callback_data="admin_payment_analytics")],
         [InlineKeyboardButton(btn_fancy(title_case("Recover Payments")), callback_data="admin_recover_payments")],
         [InlineKeyboardButton(btn_fancy(title_case("Firebase Stats")), callback_data="admin_firebase_stats")],
@@ -8102,26 +7209,6 @@ async def render_admin_panel_ui(query: Any, user_id: int) -> None:
     keyboard = [ordered_buttons[index:index + 2]
                 for index in range(0, len(ordered_buttons), 2)]
     await safe_edit_message_html(query, admin_text, InlineKeyboardMarkup(keyboard))
-
-
-async def render_admin_verification_exempt_ui(query: Any) -> None:
-    exempt_ids = sorted({str(uid) for uid in bot_settings.get("verification_exempt_user_ids", [])}, key=lambda value: int(value))
-    text = (
-        f"🛡️ <b>{fancy('Verification Exempt Users')}</b>\n\n"
-        "In IDs ko force-join ke baad device verification nahi dikhaya jayega; "
-        "ye directly main menu use kar sakte hain.\n"
-        f"Current exempt users: <b>{len(exempt_ids)}</b>\n"
-    )
-    if exempt_ids:
-        text += "\n".join(f"• <code>{html.escape(uid)}</code>" for uid in exempt_ids[-50:])
-    else:
-        text += "\nKoi exempt user configured nahi hai."
-    keyboard = [[InlineKeyboardButton(btn_fancy(title_case("Add User ID")), callback_data="admin_add_verification_exempt")]]
-    for exempt_id in exempt_ids[-40:]:
-        keyboard.append([InlineKeyboardButton(
-            btn_fancy(f"Remove {exempt_id}"), callback_data=f"admin_remove_verification_exempt_{exempt_id}")])
-    keyboard.append([InlineKeyboardButton(btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")])
-    await safe_edit_message_html(query, text, InlineKeyboardMarkup(keyboard), parse_mode="HTML")
 
 
 async def render_admin_block_users_ui(query: Any) -> None:
@@ -11965,39 +11052,6 @@ async def handle_incoming_text_or_file(
     if user_id in user_search_state and update.message:
         state = user_search_state.get(user_id)
 
-        if state == "waiting_verification_exempt_user_id" and update.message.text:
-            if not is_admin(user_id):
-                user_search_state[user_id] = None
-                await update.message.reply_text("❌ Admin-only action.")
-                return
-            raw_target = (update.message.text or "").strip()
-            if not re.fullmatch(r"\d{1,20}", raw_target) or int(raw_target) <= 0:
-                await update.message.reply_text("❌ Positive numeric Telegram User ID bhejein.")
-                return
-            target_id = int(raw_target)
-            current_ids = [str(uid) for uid in bot_settings.get("verification_exempt_user_ids", [])]
-            if str(target_id) in current_ids:
-                user_search_state[user_id] = None
-                await update.message.reply_text(
-                    f"ℹ️ User <code>{target_id}</code> pehle se verification-exempt hai.", parse_mode="HTML")
-                return
-            current_ids.append(str(target_id))
-            bot_settings["verification_exempt_user_ids"] = list(dict.fromkeys(current_ids))
-            async with json_lock:
-                saved = await db_save_doc(col_settings, "bot_settings", bot_settings)
-            if not saved:
-                bot_settings["verification_exempt_user_ids"] = current_ids[:-1]
-                user_search_state[user_id] = None
-                await update.message.reply_text("❌ Save fail hua; verification exemption add nahi hui.")
-                return
-            user_search_state[user_id] = None
-            await update.message.reply_text(
-                f"✅ User <code>{target_id}</code> verification-exempt kar diya. Ab force-join ke baad direct main menu milega.",
-                parse_mode="HTML",
-                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
-                    btn_fancy("Verification Exempt IDs"), callback_data="admin_manage_verification_exempt")]]))
-            return
-
         if state in {
             "processing_deposit_custom_amount", "processing_manual_custom_amount",
         } and update.message.text:
@@ -12983,19 +12037,6 @@ async def handle_incoming_text_or_file(
             return
 
         elif state == "waiting_claim_gift_code" and update.message.text:
-            if not is_user_verified(user_id):
-                user_search_state[user_id] = None
-                if is_verification_failed(user_id):
-                    await update.message.reply_text(
-                        '<tg-emoji emoji-id="6224185666704511761">❌</tg-emoji> '
-                        '<b>You Are Unable To Claim Gift Code</b>\n\n'
-                        '<tg-emoji emoji-id="5116151848855667552">🚫</tg-emoji> '
-                        '<b>Same Device Detected</b>', parse_mode="HTML")
-                else:
-                    pending_text, pending_markup = build_verification_prompt()
-                    await update.message.reply_text(
-                        pending_text, parse_mode="HTML", reply_markup=pending_markup)
-                return
             code = update.message.text.strip().upper()
             user_search_state[user_id] = None
 
@@ -14047,41 +13088,6 @@ async def handle_incoming_text_or_file(
             pass
         return
 
-    # Protect text-driven paid flows with the same bounded membership checker.
-    if is_admin(user_id):
-        markup, is_fully_joined = InlineKeyboardMarkup([]), True
-    else:
-        try:
-            markup, is_fully_joined = await asyncio.wait_for(
-                get_dynamic_force_join_markup(context.bot, user_id),
-                timeout=FORCE_JOIN_BATCH_TIMEOUT_SECONDS + 1.0,
-            )
-        except Exception as exc:
-            logger.warning("Membership text check failed for user %s (%s)",
-                           user_id, type(exc).__name__)
-            markup = InlineKeyboardMarkup([[
-                InlineKeyboardButton(
-                    btn_fancy(title_case("Check Join Status")),
-                    callback_data="check_join_status")]])
-            is_fully_joined = None
-    if is_fully_joined is not True:
-        if is_fully_joined is None:
-            text_err = (
-                "⚠️ <b>" + fancy("Membership verify nahi ho saka; dobara Check Join Status dabayein.") + "</b>"
-            )
-        else:
-            text_err = (
-                "➡️ <b>" + fancy("Must Join All Channels & Groups !") + "</b>\n\n"
-                "➡️ <b>" + fancy("Pehle Sabhi Channels Aur Groups Join Karein") + " 👇</b>"
-            )
-        try:
-            await update.message.reply_text(text_err, reply_markup=markup, parse_mode="HTML")
-        except Forbidden:
-            pass
-        except Exception:
-            pass
-        return
-
     state = user_search_state.get(user_id)
     if state in {"waiting_support_deposit_evidence", "waiting_support_deposit_text",
                   "waiting_support_refer_screenshot", "waiting_support_refer_text",
@@ -14303,26 +13309,6 @@ async def search_and_connect_device(
         logger.warning("Search update has no effective message for user %s", user_id)
         return
     user_full_names[user_id] = update.effective_user.first_name
-
-    # Search is public now; do not re-apply the legacy force-join gate here.
-    markup, is_fully_joined = InlineKeyboardMarkup([]), True
-    if is_fully_joined is not True:
-        if is_fully_joined is None:
-            text_err = "⚠️ <b>" + fancy(
-                "Membership verify nahi ho saka; kuch seconds baad dobara try karein.") + "</b>"
-        else:
-            text_err = (
-                "<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> <b>" +
-                fancy("Must Join All Channels & Groups !") + "</b>\n\n"
-                "<tg-emoji emoji-id=\"6242226535097438968\">➡️</tg-emoji> <b>" +
-                fancy("Pehle Sabhi Channels Aur Groups Join Karein") +
-                " <tg-emoji emoji-id=\"6242358532327347450\">👇</tg-emoji></b>"
-            )
-        try:
-            await reply_target.reply_text(text_err, reply_markup=markup, parse_mode="HTML")
-        except Exception:
-            pass
-        return
 
     current_bal = get_user_balance(user_id)
     if not can_use_paid_service(user_id):
@@ -18961,89 +17947,12 @@ async def button_handler(
             pass
         return
 
-    # Enforce required channel/group membership for regular users while
-    # keeping the check bounded and giving an explicit retry action on timeout.
-    if data in {"start_after_verification", "start_after_failed_verification"}:
+    # Legacy verification and join-check buttons now open the menu directly.
+    if data in {
+        "start_after_verification", "start_after_failed_verification",
+        "check_join_status",
+    }:
         await show_main_menu(query, context, user_id, user_first_name, is_callback=True, force_recheck=False)
-        return
-
-    force_recheck = data == "check_join_status"
-    membership_unverified = False
-    if is_admin(user_id):
-        is_fully_joined = True
-        membership_markup = InlineKeyboardMarkup([])
-    elif (not force_recheck
-          and full_membership_cache.get(user_id, 0.0) > time.time()):
-        # Normal navigation must not wait for repeated Telegram membership calls.
-        is_fully_joined = True
-        membership_markup = InlineKeyboardMarkup([])
-    else:
-        try:
-            membership_markup, is_fully_joined = await asyncio.wait_for(
-                get_dynamic_force_join_markup(
-                    context.bot, user_id, force_recheck=force_recheck),
-                timeout=FORCE_JOIN_BATCH_TIMEOUT_SECONDS + 1.0,
-            )
-            membership_unverified = is_fully_joined is None
-        except Exception as exc:
-            logger.warning("Membership callback check failed for user %s (%s)",
-                           user_id, type(exc).__name__)
-            membership_markup = InlineKeyboardMarkup([[
-                InlineKeyboardButton(
-                    btn_fancy(title_case("Check Join Status")),
-                    callback_data="check_join_status")]])
-            is_fully_joined = None
-            membership_unverified = True
-
-        if is_fully_joined is True:
-            full_membership_cache[user_id] = (
-                time.time() + MEMBERSHIP_CACHE_TTL_SECONDS)
-        else:
-            full_membership_cache.pop(user_id, None)
-
-    if data == "check_join_status":
-        if is_fully_joined:
-            # After joining, always show the device gate before exposing the bot menu.
-            if not is_user_verified(user_id) and not is_verification_failed(user_id):
-                verification_text, verification_markup = build_verification_prompt()
-                await safe_edit_message_html(query, verification_text, reply_markup=verification_markup)
-            else:
-                await show_main_menu(query, context, user_id, user_first_name, is_callback=True, force_recheck=False)
-            try:
-                await safe_query_answer(query, fancy(title_case("membership verified successfully!")), show_alert=True)
-            except Exception:
-                pass
-            return
-        else:
-            try:
-                if membership_unverified:
-                    alert_text = fancy(title_case(
-                        "membership verify nahi hua; kuch seconds baad check join status dobara dabayein."))
-                else:
-                    alert_text = fancy(title_case(
-                        "must join all channels & groups! kripya pehle sabhi join karein."))
-                await safe_query_answer(query, f"❌ {alert_text}", show_alert=True)
-            except Exception:
-                pass
-            return
-
-    if (is_fully_joined and not is_user_verified(user_id)
-            and not is_verification_failed(user_id)):
-        verification_text, verification_markup = build_verification_prompt()
-        await safe_edit_message_html(query, verification_text, reply_markup=verification_markup)
-        return
-
-    if not is_fully_joined:
-        try:
-            if membership_unverified:
-                alert_text = fancy(title_case(
-                    "membership verify nahi hua; kuch seconds baad dobara try karein."))
-            else:
-                alert_text = fancy(title_case(
-                    "must join all channels & groups! kripya pehle sabhi join karein."))
-            await safe_query_answer(query, f"❌ {alert_text}", show_alert=True)
-        except Exception:
-            pass
         return
 
     if data == "owner_scan_numbers":
@@ -20418,22 +19327,6 @@ async def button_handler(
             ]]))
 
     elif data == "claim_gift_prompt":
-        if not is_user_verified(user_id):
-            if is_verification_failed(user_id):
-                await safe_edit_message_html(
-                    query,
-                    '<tg-emoji emoji-id="6224185666704511761">❌</tg-emoji> '
-                    '<b>You Are Unable To Claim Gift Code</b>\n\n'
-                    '<tg-emoji emoji-id="5116151848855667552">🚫</tg-emoji> '
-                    '<b>Same Device Detected</b>',
-                    InlineKeyboardMarkup([[
-                        InlineKeyboardButton("𝐒ᴛᴀʀᴛ", api_kwargs={"icon_custom_emoji_id": "5798772759513276696"}, callback_data="start_after_failed_verification")
-                    ]]),
-                )
-            else:
-                pending_text, pending_markup = build_verification_prompt()
-                await safe_edit_message_html(query, pending_text, reply_markup=pending_markup)
-            return
         user_current_screen[user_id] = "other"
         user_search_state[user_id] = "waiting_claim_gift_code"
         keyboard = [[InlineKeyboardButton(btn_fancy(title_case("Main Menu")), callback_data="main_menu")]]
@@ -21242,45 +20135,6 @@ async def button_handler(
             pass
 
         await render_admin_panel_ui(query, user_id)
-        return
-
-    elif data == "admin_manage_verification_exempt":
-        if not is_admin(user_id):
-            return
-        await render_admin_verification_exempt_ui(query)
-        return
-
-    elif data == "admin_add_verification_exempt":
-        if not is_admin(user_id):
-            return
-        user_search_state[user_id] = "waiting_verification_exempt_user_id"
-        await safe_edit_message_html(
-            query,
-            "🛡️ <b>Verification Exempt User</b>\n\nTelegram User ID bhejein. "
-            "Is user ko device verification nahi dikhaya jayega aur force-join ke baad direct main menu milega.",
-            InlineKeyboardMarkup([[InlineKeyboardButton(
-                btn_fancy(title_case("Cancel")), callback_data="admin_manage_verification_exempt")]]),
-            parse_mode="HTML")
-        return
-
-    elif data.startswith("admin_remove_verification_exempt_"):
-        if not is_admin(user_id):
-            return
-        raw_target = data.removeprefix("admin_remove_verification_exempt_")
-        if not raw_target.isdigit():
-            return
-        previous_ids = list(bot_settings.get("verification_exempt_user_ids", []))
-        bot_settings["verification_exempt_user_ids"] = [
-            str(uid) for uid in previous_ids if str(uid) != raw_target
-        ]
-        async with json_lock:
-            saved = await db_save_doc(col_settings, "bot_settings", bot_settings)
-        if not saved:
-            bot_settings["verification_exempt_user_ids"] = previous_ids
-            await safe_query_answer(query, "Save fail hua; exemption remove nahi hui.", show_alert=True)
-            return
-        await safe_query_answer(query, f"User {raw_target} verification list se remove ho gaya.", show_alert=True)
-        await render_admin_verification_exempt_ui(query)
         return
 
     elif data == "admin_toggle_old_users_skip":
@@ -23087,7 +21941,7 @@ async def startup_bootstrap_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         name="cached_node_health_loop",
         job_kwargs={"max_instances": 1, "coalesce": True, "misfire_grace_time": 30})
 async def post_init(application: ApplicationBuilder) -> None:
-    global automatic_scan_job_queue, application_stopping, verification_application
+    global automatic_scan_job_queue, application_stopping
     job_queue = application.job_queue
     if job_queue is None:
         logger.critical(
@@ -23095,7 +21949,6 @@ async def post_init(application: ApplicationBuilder) -> None:
             "install requirements.txt including python-telegram-bot[job-queue]")
         raise RuntimeError(
             "JobQueue is required for SMS polling and live session timers")
-    verification_application = application
     application_stopping = False
     startup_started = time.monotonic()
     try:
@@ -23159,7 +22012,6 @@ async def post_init(application: ApplicationBuilder) -> None:
     logger.info("Startup readiness: deferred legacy balance normalization to background maintenance")
     logger.info("Startup readiness: post-init completed in %.1fs",
                 time.monotonic() - startup_started)
-    await start_verification_web_server()
 
     automatic_scan_job_queue = job_queue
     # Arm the two session-critical loops independently of bootstrap scans and
@@ -23190,8 +22042,7 @@ async def post_init(application: ApplicationBuilder) -> None:
 
 
 async def post_stop(application: ApplicationBuilder) -> None:
-    global application_stopping, automatic_scan_job_queue, verification_application
-    verification_application = None
+    global application_stopping, automatic_scan_job_queue
     global historical_reconciliation_task
     application_stopping = True
     automatic_scan_job_queue = None
@@ -23208,7 +22059,6 @@ async def post_stop(application: ApplicationBuilder) -> None:
         except asyncio.CancelledError:
             pass
     await close_http_session()
-    await stop_verification_web_server()
     # Keep the process-level MongoClient open: main() restarts PTB in the same
     # Python process after a transport/runtime failure. Closing this client here
     # makes the next run fail with "Cannot use MongoClient after close" while
@@ -23670,7 +22520,6 @@ def run_bot_once() -> None:
     app.add_handler(CommandHandler("block", block_phone_number_command))
     app.add_handler(CommandHandler("unblock", unblock_phone_number_command))
     app.add_handler(CommandHandler("blocked", blocked_phone_numbers_command))
-    app.add_handler(MessageHandler(filters.StatusUpdate.WEB_APP_DATA, handle_verification_webapp_data))
 
     app.add_handler(CommandHandler("give", give_balance_command))
     app.add_handler(CommandHandler("take", take_balance_command))
@@ -23678,8 +22527,6 @@ def run_bot_once() -> None:
     app.add_handler(MessageHandler(filters.Regex(r'^\.take\b'), take_balance_command))
 
     app.add_handler(CallbackQueryHandler(button_handler))
-    app.add_handler(ChatJoinRequestHandler(chat_join_request_handler))
-    app.add_handler(ChatMemberHandler(track_channel_leave_handler, ChatMemberHandler.CHAT_MEMBER))
     # Multi-step button flows (Add Time, Add Balance, Firebase upload, etc.)
     # receive their next input through this handler. Its state guard keeps
     # ordinary idle chat silent.
