@@ -262,8 +262,6 @@ FIREBASE_STARTUP_SCAN_WORKER_LIMIT = _bounded_env_int(
     "FIREBASE_STARTUP_SCAN_WORKER_LIMIT", 15, 1, 32)
 FIREBASE_FAST_SCAN_WORKER_LIMIT = _bounded_env_int(
     "FIREBASE_FAST_SCAN_WORKER_LIMIT", 30, 1, 50)
-ZERO_POOL_RESCAN_WORKERS = _bounded_env_int(
-    "ZERO_POOL_RESCAN_WORKERS", 50, 1, 50)
 # Kept for compatibility; continuous discovery does not wait on this timer.
 FIREBASE_AUTO_SCAN_INTERVAL_SECONDS = 0
 FIREBASE_AUTO_SCAN_ENABLED = os.getenv(
@@ -318,7 +316,6 @@ scan_telemetry_status = {
     "number_review": {"counts": {}, "records": {}},
     "text_filter_rule_counts": {},
 }
-owner_zero_online_cleanup_pending: Dict[str, Any] = {}
 
 OPERATOR_REGEXES = [
     r"jio", r"jionet", r"jioinf", r"jiomsg",
@@ -2367,75 +2364,12 @@ def extract_firebase_url_candidates(text: str) -> List[str]:
     return [match.rstrip(".,;:)]}>") for match in FIREBASE_URL_EXTRACT_PATTERN.findall(text or "")]
 
 
-def build_firebase_url_export_content(urls: Any) -> tuple[str, int]:
-    """Return clean, deduplicated Firebase root URLs and rejected-entry count."""
-    if not isinstance(urls, (list, tuple)):
-        return "", 1 if urls else 0
-    clean_urls = []
-    seen = set()
-    rejected = 0
-    for raw_url in urls:
-        normalized = normalize_firebase_database_url(raw_url)
-        if not normalized:
-            rejected += 1
-        elif normalized not in seen:
-            clean_urls.append(normalized)
-            seen.add(normalized)
-    return "\n".join(clean_urls) + ("\n" if clean_urls else ""), rejected
 
 
-def firebase_url_export_filename(server_name: Any, index: int) -> str:
-    safe_name = re.sub(r"[^A-Za-z0-9_-]+", "_", str(server_name)).strip("_-")[:48]
-    return f"firebase_urls_{index:02d}_{safe_name or f'server_{index}'}.txt"
 
 
-async def send_firebase_url_exports(bot: Any, chat_id: int) -> Dict[str, int]:
-    """Send one URL-only .txt file per server; never query Firebase data."""
-    result = {"servers": len(servers_data), "sent": 0, "failed": 0,
-              "rejected": 0, "failure_types": []}
-    for index, (server_name, urls) in enumerate(servers_data.items(), 1):
-        content, rejected = build_firebase_url_export_content(urls)
-        result["rejected"] += rejected
-        filename = firebase_url_export_filename(server_name, index)
-        document = BytesIO((content or "\n").encode("utf-8"))
-        document.name = filename
-        try:
-            await bot.send_document(
-                chat_id=chat_id,
-                document=document,
-                filename=filename,
-                caption=f"Firebase URL config · {server_name} (URLs only)",
-                connect_timeout=15.0,
-                read_timeout=60.0,
-                write_timeout=120.0,
-                pool_timeout=10.0,
-            )
-            result["sent"] += 1
-        except Exception as exc:
-            failure_type = type(exc).__name__
-            result["failure_types"].append(failure_type)
-            logger.warning(
-                "Firebase URL export delivery failed for server index %s (%s)",
-                index, failure_type,
-            )
-            result["failed"] += 1
-    return result
 
 
-def firebase_url_export_summary(result: Dict[str, int]) -> str:
-    if not result["servers"]:
-        return "Koi Firebase server configured nahi hai."
-    summary = f"Firebase URL export: {result['sent']}/{result['servers']} server files bheji gayi."
-    if result["failed"]:
-        summary += f" {result['failed']} file deliver nahi hui; dobara try karein."
-        failure_types = sorted(set(result.get("failure_types", [])))
-        if failure_types:
-            summary += f" Telegram error: {', '.join(failure_types)}."
-    if result["rejected"]:
-        summary += (
-            f" {result['rejected']} invalid ya credential-bearing URL entries safety ke liye omit ki gayi."
-        )
-    return summary
 
 
 def is_firebase_url_blocked(raw_url: Any) -> bool:
@@ -6748,29 +6682,8 @@ async def show_main_menu(update_or_query: Any, context: ContextTypes.DEFAULT_TYP
                 update_or_query.message, f"🛠 <b>{m_text}</b>", parse_mode="HTML")
             return sent is not None
 
-    # Device verification and channel membership are no longer required.
-    # Process pending referrals normally before rendering the menu.
-    referral_pending_for_user = user_id in pending_referrals
-    if not referral_pending_for_user:
-        saved_user = referral_data.get("users", {}).get(str(user_id), {})
-        if isinstance(saved_user, dict) and saved_user.get("pending_referrer_id"):
-            pending_referrals[user_id] = str(saved_user["pending_referrer_id"])
-            referral_pending_for_user = True
-    if referral_pending_for_user:
-        # Verification and /start can arrive together. Reuse one task so only
-        # one atomic grant and one notification batch is produced per user.
-        source_user = (
-            getattr(update_or_query, "effective_user", None)
-            or getattr(update_or_query, "from_user", None)
-        )
-        enqueue_referral_completion(
-            context.bot, user_id, user_first_name,
-            getattr(source_user, "username", None),
-        )
-
     user_current_screen[user_id] = "menu"
     current_bal = get_user_balance(user_id)
-    refs_count = referral_data["users"].get(str(user_id), {}).get("refs", 0)
     access_time_display = format_referral_access_remaining(user_id) or "0m"
 
     def main_menu_button(text: str, emoji_id: str, **kwargs: Any):
@@ -6788,18 +6701,11 @@ async def show_main_menu(update_or_query: Any, context: ContextTypes.DEFAULT_TYP
             main_menu_button(btn_fancy(title_case("Gift Code")), "6310073892954183468", callback_data="claim_gift_prompt"),
             main_menu_button(btn_fancy(title_case("Stats")), "6239868765555659354", callback_data="show_stats")
         ],
-        [main_menu_button("𝐋ᴇᴀᴅᴇʀʙᴏᴀʀᴅ", "6194737030165959506", callback_data="leaderboard"),
-         main_menu_button("𝐁ᴏᴛ 𝐔sᴀɢᴇ", "5222444124698853913", callback_data="how_to_use")],
         [main_menu_button(btn_fancy(title_case("History")), "6219873940446119552", callback_data="number_history"),
          main_menu_button(btn_fancy(title_case("Transfer")), "6219665325294618835", callback_data="transfer_balance_prompt")],
-        ([main_menu_button(btn_fancy(title_case("Refer & Earn")), "6309985438102721504", callback_data="refer_menu"),
-          main_menu_button(btn_fancy(title_case("Cs Support")), "6219919093437302818", callback_data="cs_support_prompt")]
-         if user_id == OWNER_ID else
-         [main_menu_button(btn_fancy(title_case("Refer & Earn")), "6309985438102721504", callback_data="refer_menu")]),
     ]
     if is_admin(user_id):
         keyboard.append([main_menu_button(btn_fancy(title_case("Admin Panel")), "6262497466474566405", callback_data="admin_panel")])
-    keyboard.append([main_menu_button(btn_fancy(title_case("Updates")), "5267442591548320083", url="https://t.me/krishnaXotp")])
 
     reply_markup = InlineKeyboardMarkup(keyboard)
     welcome_msg = fancy(title_case(f"welcome, {user_first_name}"))
@@ -6815,7 +6721,6 @@ async def show_main_menu(update_or_query: Any, context: ContextTypes.DEFAULT_TYP
         f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> {welcome_msg}\n"
         f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> <b>{fancy('Balance:')}</b> {current_bal}\n"
         f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> <b>{fancy('Access Time -')}</b> {access_time_display}\n"
-        f"<tg-emoji emoji-id=\"6219654746790173513\">👑</tg-emoji> <b>{fancy('Referrals:')}</b> {refs_count}\n\n"
         f"<tg-emoji emoji-id=\"6310023397023684241\">👉</tg-emoji> <b>{fancy('Tap Get Number Below')}</b>"
     )
 
@@ -7080,10 +6985,6 @@ async def render_admin_panel_ui(query: Any, user_id: int) -> None:
     total_servers = len(servers_data)
     total_live_numbers = sum(
         len(recent_otp_device_pool(server)) for server in servers_data)
-    bonus_bal = bot_settings.get("ref_bonus_balance", 10)
-    bonus_time_text = format_time_duration_minutes(get_referral_time_reward_minutes())
-    daily_referral_limit = get_daily_referral_limit()
-    daily_referral_limit_text = "Unlimited" if daily_referral_limit == 0 else str(daily_referral_limit)
     time_topup_assignments = get_time_topup_offer_assignments()
     time_topup_offer_text = " / ".join(
         f"₹{amount:,} = {format_time_duration_minutes(minutes) if minutes is not None else 'time not set'}"
@@ -7092,12 +6993,6 @@ async def render_admin_panel_ui(query: Any, user_id: int) -> None:
     deposit_presets = " / ".join(
         f"₹{amount:,}" for amount in get_deposit_preset_amounts())
     free_mode_status = "🟢 Enabled (Free for All)" if is_free_mode_active() else "🔴 Disabled (Paid/Points)"
-    old_users_skip_enabled = bool(bot_settings.get("old_users_skip_enabled", False))
-    old_users_skip_count = len(bot_settings.get("old_users_skip_user_ids", []))
-    old_users_skip_status = (
-        f"🟢 ON ({old_users_skip_count} old users)"
-        if old_users_skip_enabled else "🔴 OFF"
-    )
     m_status = "🟢 OFF (Normal)" if not is_maintenance_active() else "🔴 ON (Maintenance)"
     pending_count = len([t for t, info in support_tickets.items() if info.get("status") == "pending"])
 
@@ -7118,16 +7013,11 @@ async def render_admin_panel_ui(query: Any, user_id: int) -> None:
         f"🎁 <b>{fancy('Bot Free Mode:')}</b> <code>{free_mode_status}</code>\n"
         f"🔎 <b>{fancy('Search Cost:')}</b> <code>{get_search_cost()} points</code>\n"
         f"💰 <b>{fancy('Automatic Point Deductions:')}</b> <code>-{get_otp_cost()} points on first OTP/session</code>\n"
-        f"⏭️ <b>{fancy('Old Users Skip:')}</b> <code>{old_users_skip_status}</code>\n"
         f"🎁 <b>{fancy('Active Gift Codes:')}</b> <code>{len(gift_codes_data)}</code>\n"
         f"🚫 <b>{fancy('Blocked SMS Patterns:')}</b> <code>{len(blocked_sms_patterns)}</code>\n"
         f"🚫 <b>{fancy('Blocked Senders:')}</b> <code>{len(blocked_senders)}</code>\n"
         f"🚫 <b>{fancy('Blocked Users:')}</b> <code>{len(blocked_user_ids)}</code>\n"
-        f"📢 <b>{fancy('Channels / Groups:')}</b> <code>{len(required_channels)} / {len(required_groups)}</code>\n"
         f"📩 <b>{fancy('Pending Issues:')}</b> <code>{pending_count}</code>\n"
-        f"🎯 <b>{fancy('Refer Bonus:')}</b> <code>{bonus_bal} Balance</code>\n"
-        f"⏳ <b>{fancy('Referral Time / Successful Referral:')}</b> <code>{bonus_time_text}</code>\n"
-        f"📅 <b>{fancy('Daily Referral Limit / Referrer:')}</b> <code>{daily_referral_limit_text}</code> <i>(IST day)</i>\n"
         f"🛒 <b>{fancy('Time Top-up Offers:')}</b> <code>{time_topup_offer_text}</code>\n"
         f"🛠 <b>{fancy('Maintenance:')}</b> <code>{m_status}</code>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━"
@@ -7147,17 +7037,10 @@ async def render_admin_panel_ui(query: Any, user_id: int) -> None:
             btn_fancy(title_case("Set Search Cost")),
             callback_data="admin_set_search_cost")]]
           if user_id == OWNER_ID else []),
-        [InlineKeyboardButton(
-            btn_fancy(title_case(
-                f"Old Users Skip: {'ON' if old_users_skip_enabled else 'OFF'}")),
-            callback_data="admin_toggle_old_users_skip")],
         [InlineKeyboardButton(btn_fancy(title_case("Payment Analytics")), callback_data="admin_payment_analytics")],
-        [InlineKeyboardButton(btn_fancy(title_case("Recover Payments")), callback_data="admin_recover_payments")],
         [InlineKeyboardButton(btn_fancy(title_case("Firebase Stats")), callback_data="admin_firebase_stats")],
         [InlineKeyboardButton(btn_fancy(title_case("Live VPS Status")), callback_data="admin_live_host_status")],
         [InlineKeyboardButton(btn_fancy(title_case("Export Bot Source")), callback_data="admin_export_bot_source")],
-        [InlineKeyboardButton(btn_fancy(title_case("Leaderboard Rewards")), callback_data="admin_leaderboard_rewards")],
-        [InlineKeyboardButton(btn_fancy(title_case("Correct Manual Payment Date")), callback_data="admin_fix_leaderboard_date")],
         [InlineKeyboardButton(btn_fancy(title_case(f"Pending Issues ({pending_count})")), callback_data="admin_pending_issues")],
         [InlineKeyboardButton(btn_fancy(title_case("Scan Devices Now")), callback_data="admin_scan_devices")],
         [InlineKeyboardButton(btn_fancy(title_case("⚡ Fast Scan (30 Workers)")), callback_data="admin_fast_scan_devices")],
@@ -7166,42 +7049,27 @@ async def render_admin_panel_ui(query: Any, user_id: int) -> None:
         [InlineKeyboardButton(btn_fancy(title_case("Upload Firebase .txt")), callback_data="admin_upload_firebase_txt")],
         [InlineKeyboardButton(btn_fancy(title_case("Remove Firebase URL")), callback_data="admin_remove_firebase")],
         [InlineKeyboardButton(btn_fancy(title_case("Block Firebase")), callback_data="admin_block_firebase")],
-        [InlineKeyboardButton(btn_fancy(title_case("Export Firebase URLs (.txt)")), callback_data="admin_export_firebase_urls")],
         [InlineKeyboardButton(btn_fancy(title_case("Track User Balance")), callback_data="admin_track_user")],
-        [InlineKeyboardButton(btn_fancy(title_case("Reconcile OTP Charges (.txt)")), callback_data="admin_otp_period_reconcile")],
         [InlineKeyboardButton(btn_fancy(title_case("Manage Servers")), callback_data="admin_manage_servers")],
-        [InlineKeyboardButton(btn_fancy(title_case("Channels")), callback_data="admin_channels")],
-        [InlineKeyboardButton(btn_fancy(title_case("Manage Groups")), callback_data="admin_manage_groups")],
         [InlineKeyboardButton(btn_fancy(title_case("24H Text Filter")), callback_data="admin_sms_blocklist")],
         [InlineKeyboardButton(btn_fancy(title_case("Blocklist / Ignore Keywords")), callback_data="admin_sender_blocklist")],
         [InlineKeyboardButton(btn_fancy(title_case("Number Extractor")), callback_data="admin_number_extractor")],
-        [InlineKeyboardButton(
-            btn_fancy(title_case(
-                f"Repeat Spam Filter: {'ON' if bot_settings.get('repeated_non_otp_spam_filter_enabled', True) else 'OFF'}")),
-            callback_data="admin_toggle_repeat_spam_filter")],
         [InlineKeyboardButton(btn_fancy(title_case("Create Gift Code")), callback_data="admin_create_gift")],
         [InlineKeyboardButton(btn_fancy(title_case("Gift Code Stats")), callback_data="admin_gift_stats")],
         [InlineKeyboardButton(btn_fancy(title_case("Gift Code History")), callback_data="admin_gift_history")],
         [InlineKeyboardButton(btn_fancy(title_case("Manage Admins")), callback_data="admin_manage_admins")],
         [InlineKeyboardButton(btn_fancy(title_case("Premium Users")), callback_data="admin_manage_premium")],
         [InlineKeyboardButton(btn_fancy(title_case("Block User")), callback_data="admin_block_users")],
-        [InlineKeyboardButton(btn_fancy(title_case("Set Refer Bonus")), callback_data="admin_set_bonus")],
-        [InlineKeyboardButton(btn_fancy(title_case("Set Refer Time")), callback_data="admin_set_bonus_time")],
-        [InlineKeyboardButton(btn_fancy(title_case("Set Daily Refer Limit")), callback_data="admin_set_referral_daily_limit")],
         [InlineKeyboardButton(btn_fancy(title_case("Add Balance")), callback_data="admin_add_time_menu")],
         [InlineKeyboardButton(btn_fancy(title_case("Deduct Balance")), callback_data="admin_take_points_menu")],
         [InlineKeyboardButton(btn_fancy(title_case("Add Access Time")), callback_data="admin_add_access_time")],
         [InlineKeyboardButton(btn_fancy(title_case("Reduce Access Time")), callback_data="admin_reduce_access_time")],
         [InlineKeyboardButton(btn_fancy(title_case("Broadcast Message")), callback_data="admin_broadcast_menu")],
-        [InlineKeyboardButton(btn_fancy(title_case("Reset Gift + Refer Balance (Keep Deposits)")), callback_data="admin_reset_bonus_balances")],
         [InlineKeyboardButton(btn_fancy(title_case("Reset Balances")), callback_data="admin_reset_all_balances")],
         [InlineKeyboardButton(btn_fancy(title_case("Maintenance Mode")), callback_data="admin_toggle_maintenance")],
         [InlineKeyboardButton(btn_fancy(title_case("Back To Main Menu")), callback_data="main_menu")],
     ]
     if user_id == OWNER_ID:
-        keyboard.insert(6, [InlineKeyboardButton(
-            "🧹 Scan & Remove 0-Online Firebase",
-            callback_data="owner_zero_online_scan")])
         keyboard.insert(25, [InlineKeyboardButton(
             btn_fancy(title_case("Reset Server")),
             callback_data="admin_reset_servers")])
@@ -7311,48 +7179,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             user_record[field] = value
             profile_changed = True
 
-    if context.args:
-        parsed_referral = parse_referral_payload(context.args[0])
-        if parsed_referral:
-            referrer_id_str, reward_mode = parsed_referral
-            try:
-                referrer_id = int(referrer_id_str)
-                if (referrer_id != user_id
-                        and not referral_data["users"][user_str].get("referred", False)
-                        and not referral_data["users"][user_str].get("referral_rewarded", False)
-                        and not referral_data["users"][user_str].get("referrer_id")
-                        and not referral_data["users"][user_str].get("pending_referrer_id")):
-                    pending_referrals[user_id] = referrer_id_str
-                    referral_data["users"][user_str]["pending_referrer_id"] = referrer_id_str
-                    referral_data["users"][user_str]["pending_referral_reward_mode"] = reward_mode
-                    referral_data["users"][user_str]["pending_referral_reward_points"] = (
-                        get_referral_point_reward())
-                    referral_data["users"][user_str]["pending_referral_reward_time_minutes"] = (
-                        get_referral_time_reward_minutes())
-            except (TypeError, ValueError):
-                pass
-
-    if is_new_user or username_changed or profile_changed or user_id in pending_referrals:
-        persist_user = persist_referral_user_entry(
-            user_str, copy.deepcopy(referral_data["users"][user_str]))
-        if user_id in pending_referrals:
-            # Do not hold the user's first /start on a slow MongoDB write.
-            try:
-                # Equivalent of the old ``await persist_user`` path, now bounded.
-                persisted = await asyncio.wait_for(persist_user, timeout=2.0)
-            except asyncio.TimeoutError:
-                persisted = False
-                logger.warning(
-                    "Pending referral save timed out for /start user %s; retrying in background",
-                    user_id)
-                asyncio.create_task(persist_referral_user_entry(
-                    user_str, copy.deepcopy(referral_data["users"][user_str])))
-            if not persisted:
-                logger.error(
-                    "Pending referral for /start user %s is not durable yet; keeping it in memory for retry",
-                    user_id)
-        else:
-            asyncio.create_task(persist_user)
+    if is_new_user or username_changed or profile_changed:
+        asyncio.create_task(
+            persist_referral_user_entry(user_str, copy.deepcopy(referral_data["users"][user_str])))
 
     # Retain a referral deep link durably even during maintenance, but defer
     # reward completion until the user can pass the normal menu/join checks.
@@ -10882,7 +10711,6 @@ async def handle_incoming_text_or_file(
 
                 add_next_markup = InlineKeyboardMarkup([
                     [InlineKeyboardButton("➕ Add Next Channel", callback_data="admin_add_channel")],
-                    [InlineKeyboardButton("📢 Manage Channels", callback_data="admin_channels")],
                     [InlineKeyboardButton("🔙 Admin Panel", callback_data="admin_panel")]
                 ])
 
@@ -12182,7 +12010,6 @@ async def handle_incoming_text_or_file(
             context.user_data.pop("temp_grp_id", None)
 
             success_markup = InlineKeyboardMarkup([
-                [InlineKeyboardButton(btn_fancy(title_case("Manage Groups")), callback_data="admin_manage_groups")],
                 [InlineKeyboardButton(btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")]
             ])
             await update.message.reply_text(
@@ -17289,161 +17116,8 @@ def configured_firebase_cleanup_roots() -> Dict[str, List[str]]:
     return roots
 
 
-async def start_owner_zero_online_scan(query: Any) -> None:
-    if not query or not getattr(query, "from_user", None) or query.from_user.id != OWNER_ID:
-        if query:
-            await safe_query_answer(query, "Owner only.", show_alert=True)
-        return
-    if manual_scan_pending or rescan_lock.locked():
-        await safe_edit_message_html(
-            query,
-            "⏳ Firebase discovery already chal rahi hai. Complete hone ke baad dobara try karein.",
-            InlineKeyboardMarkup([[InlineKeyboardButton(
-                btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")]]))
-        return
-
-    roots = configured_firebase_cleanup_roots()
-    if not roots:
-        await safe_edit_message_html(
-            query, "Koi valid Firebase database configured nahi hai.",
-            InlineKeyboardMarkup([[InlineKeyboardButton(
-                btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")]]))
-        return
-
-    await safe_query_answer(query)
-    await safe_edit_message_html(
-        query,
-        f"🔎 <b>{len(roots)} Firebase databases check ho rahe hain...</b>\n"
-        f"Max {FIREBASE_SCAN_MAX_CONCURRENCY} workers. Timeout/unknown data remove nahi hoga.",
-        None, parse_mode="HTML")
-    await rescan_lock.acquire()
-    try:
-        results = await scan_firebase_urls_for_zero_online(list(roots))
-    finally:
-        rescan_lock.release()
-    candidates = [url for url, result in results.items()
-                  if result.get("status") in {"zero_online", "empty"}]
-    tallies = {
-        state: sum(result.get("status") == state for result in results.values())
-        for state in ("zero_online", "has_online", "indeterminate", "unverified", "empty")
-    }
-    owner_zero_online_cleanup_pending.clear()
-    if candidates:
-        owner_zero_online_cleanup_pending.update({
-            "urls": candidates, "created_at": time.time(),
-            "server_map": roots,
-        })
-    lines = [
-        "🔎 <b>Firebase 0-Online Scan Preview</b>",
-        "━━━━━━━━━━━━━━━━━━━━━━",
-        f"Databases checked: <code>{len(results)}</code>",
-        f"✅ Verified 0 online (non-empty): <code>{tallies['zero_online']}</code>",
-        f"🟢 Online found: <code>{tallies['has_online']}</code>",
-        f"⚠️ Unknown/incomplete: <code>{tallies['indeterminate'] + tallies['unverified']}</code>",
-        f"📭 Empty snapshot (eligible for cleanup): <code>{tallies['empty']}</code>",
-    ]
-    if candidates:
-        lines.append("\n<b>Verified candidates (bot config only):</b>")
-        for url in candidates[:12]:
-            details = results[url]
-            lines.append(
-                f"• <code>{html.escape(url)}</code> — "
-                f"{details.get('devices', 0)} devices; 0 online")
-        if len(candidates) > 12:
-            lines.append(f"…plus {len(candidates) - 12} more.")
-        lines.append(
-            "\nConfirm par candidates ko ek baar phir check kiya jayega. "
-            "Sirf still-verified zero-online URLs config/cache se remove honge.")
-        keyboard = [[InlineKeyboardButton(
-            f"✅ Recheck & Remove {len(candidates)}",
-            callback_data="owner_zero_online_confirm")], [InlineKeyboardButton(
-            btn_fancy(title_case("Cancel")), callback_data="owner_zero_online_cancel")]]
-    else:
-        lines.append("\nKoi confirmed zero-online database nahi mila; kuch remove nahi kiya.")
-        keyboard = [[InlineKeyboardButton(
-            btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")]]
-    await safe_edit_message_html(
-        query, "\n".join(lines), InlineKeyboardMarkup(keyboard), parse_mode="HTML")
 
 
-async def confirm_owner_zero_online_removal(
-    query: Any, context: ContextTypes.DEFAULT_TYPE,
-) -> None:
-    if not query or not getattr(query, "from_user", None) or query.from_user.id != OWNER_ID:
-        if query:
-            await safe_query_answer(query, "Owner only.", show_alert=True)
-        return
-    pending = owner_zero_online_cleanup_pending.copy()
-    candidates = pending.get("urls", [])
-    created_at = pending.get("created_at", 0)
-    if not candidates or time.time() - float(created_at or 0) > 600:
-        owner_zero_online_cleanup_pending.clear()
-        await safe_edit_message_html(
-            query, "⏳ Cleanup preview expire ho gaya. Pehle fresh scan karein.",
-            InlineKeyboardMarkup([[InlineKeyboardButton(
-                "🔎 Scan Again", callback_data="owner_zero_online_scan")]]))
-        return
-    if manual_scan_pending or rescan_lock.locked():
-        await safe_edit_message_html(
-            query, "⏳ Firebase discovery scan running hai. Thodi der baad confirm dobara karein.",
-            InlineKeyboardMarkup([[InlineKeyboardButton(
-                "🔎 Scan Again", callback_data="owner_zero_online_scan")]]))
-        return
-
-    await safe_query_answer(query)
-    await safe_edit_message_html(
-        query,
-        "🔁 <b>Confirmation ke waqt candidates recheck ho rahe hain...</b>\n"
-        "Online/unknown nikla to remove nahi hoga.", None, parse_mode="HTML")
-    await rescan_lock.acquire()
-    removed_urls: List[str] = []
-    remove_result: Dict[str, Any] = {"status": "not_found", "removed_urls": [],
-                                     "removed_devices": 0}
-    recheck: Dict[str, Dict[str, Any]] = {}
-    try:
-        recheck = await scan_firebase_urls_for_zero_online(candidates)
-        still_zero = [url for url, result in recheck.items()
-                      if result.get("status") in {"zero_online", "empty"}]
-        remove_result = await remove_firebase_urls_while_scan_locked(still_zero)
-        if remove_result.get("status") == "removed":
-            removed_urls = list(remove_result.get("removed_urls", []))
-    finally:
-        rescan_lock.release()
-        owner_zero_online_cleanup_pending.clear()
-
-    now_online = sum(result.get("status") == "has_online" for result in recheck.values())
-    indeterminate = sum(result.get("status") not in {"zero_online", "has_online"}
-                        for result in recheck.values())
-    lines = [
-        "🧹 <b>Firebase cleanup result</b>",
-        f"Removed from bot config: <code>{len(removed_urls)}</code>",
-        f"Cached devices cleared: <code>{remove_result.get('removed_devices', 0)}</code>",
-        f"Now online (kept): <code>{now_online}</code>",
-        f"Unknown/empty or skipped: <code>{indeterminate}</code>",
-        "Only Firebase URL config and bot cache changed; remote RTDB data was not deleted.",
-    ]
-    if remove_result.get("status") == "save_failed":
-        lines.append("⚠️ Database save failed; config/cache rollback attempted, so no URLs are reported as removed.")
-    await safe_edit_message_html(
-        query, "\n".join(lines),
-        InlineKeyboardMarkup([[InlineKeyboardButton(
-            btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")]]),
-        parse_mode="HTML")
-
-    txt = "\n".join(removed_urls) + ("\n" if removed_urls else "# No Firebase URLs removed.\n")
-    document = BytesIO(txt.encode("utf-8"))
-    document.name = "removefirebase.txt"
-    try:
-        await context.bot.send_document(
-            chat_id=OWNER_ID, document=document, filename="removefirebase.txt",
-            caption=f"Verified zero-online Firebase URLs removed: {len(removed_urls)}",
-            connect_timeout=15.0, read_timeout=60.0, write_timeout=120.0,
-            pool_timeout=10.0)
-    except Exception as exc:
-        logger.warning("Could not send removefirebase.txt (%s)", type(exc).__name__)
-        await safe_query_answer(
-            query, "Removal done, but TXT delivery failed; check bot DM permissions.",
-            show_alert=True)
 
 
 def build_broadcast_controls(status: str) -> Optional[InlineKeyboardMarkup]:
@@ -17962,27 +17636,8 @@ async def button_handler(
         await render_owner_scan_review(query)
         return
 
-    if data == "owner_zero_online_scan":
-        if user_id != OWNER_ID:
-            await safe_query_answer(query, "Owner only.", show_alert=True)
-            return
-        await start_owner_zero_online_scan(query)
-        return
 
-    if data == "owner_zero_online_confirm":
-        if user_id != OWNER_ID:
-            await safe_query_answer(query, "Owner only.", show_alert=True)
-            return
-        await confirm_owner_zero_online_removal(query, context)
-        return
 
-    if data == "owner_zero_online_cancel":
-        if user_id != OWNER_ID:
-            await safe_query_answer(query, "Owner only.", show_alert=True)
-            return
-        owner_zero_online_cleanup_pending.clear()
-        await render_admin_panel_ui(query, user_id)
-        return
 
     if data.startswith("owner_scan_cat_"):
         if user_id != OWNER_ID:
@@ -19078,85 +18733,8 @@ async def button_handler(
                 pass
         return
 
-    elif data == "admin_manage_groups":
-        if not is_admin(user_id):
-            return
 
-        async def get_grp_info(index, grp):
-            is_adm = await check_bot_is_admin_in_channel(context.bot, grp)
-            admin_badge = "✅ [Admin]" if is_adm else "❌ [Not Admin]"
-            grp_name = grp.get('name', str(index + 1))
-            penalty_on = bool(grp.get("leave_penalty_enabled", False))
-            text_line = (f"• <b>{index + 1} - {grp_name}</b> {admin_badge}\n"
-                         f"  ID: <code>{grp['chat_id']}</code> | <code>{grp['username']}</code>\n"
-                         f"  Referral leave penalty: <b>{'ON' if penalty_on else 'OFF'}</b> "
-                         "(Automatic point clawbacks: OFF; time links may forfeit credited time)\n\n")
-            btn_row = [
-                InlineKeyboardButton(btn_fancy(title_case("Remove")), callback_data=f"remove_grp_{grp['chat_id']}"),
-                InlineKeyboardButton(btn_fancy(title_case(f"Penalty {'ON' if penalty_on else 'OFF'}")), callback_data=f"toggle_group_penalty_{grp['chat_id']}"),
-            ]
-            return text_line, btn_row
 
-        tasks = [get_grp_info(i, grp) for i, grp in enumerate(required_groups)]
-        group_results = await asyncio.gather(*tasks, return_exceptions=True) if tasks else []
-
-        grp_text = f"👥 <b>{fancy('Manage Required Groups')}</b>\nSaved Groups: {len(required_groups)}\n\n"
-        keyboard = []
-        for res in group_results:
-            if isinstance(res, tuple):
-                text_line, btn_row = res
-                grp_text += text_line
-                keyboard.append(btn_row)
-
-        keyboard.append([InlineKeyboardButton(btn_fancy(title_case("Add Group")), callback_data="admin_add_group")])
-        keyboard.append([InlineKeyboardButton(btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")])
-        await safe_edit_message_html(query, grp_text, InlineKeyboardMarkup(keyboard))
-
-    elif data == "admin_add_group":
-        if not is_admin(user_id):
-            return
-        user_search_state[user_id] = "waiting_group_name"
-        keyboard = [[InlineKeyboardButton(btn_fancy(title_case("Cancel")), callback_data="admin_manage_groups")]]
-        await safe_edit_message_html(query, f"👥 <b>{fancy('Step 1/3: Kripya naye group ka naam (Name) bhejein:')}</b>", InlineKeyboardMarkup(keyboard))
-
-    elif data.startswith("remove_grp_"):
-        if not is_admin(user_id):
-            return
-        target_chat_id = data.replace("remove_grp_", "")
-        required_groups[:] = [g for g in required_groups if str(g["chat_id"]) != str(target_chat_id)]
-        async with json_lock:
-            await db_save_doc(col_groups, "required_groups", required_groups)
-        await safe_query_answer(query, "Group successfully removed!", show_alert=True)
-
-        async def get_grp_info(index, grp):
-            is_adm = await check_bot_is_admin_in_channel(context.bot, grp)
-            admin_badge = "✅ [Admin]" if is_adm else "❌ [Not Admin]"
-            grp_name = grp.get('name', str(index + 1))
-            penalty_on = bool(grp.get("leave_penalty_enabled", False))
-            text_line = (f"• <b>{index + 1} - {grp_name}</b> {admin_badge}\n"
-                         f"  ID: <code>{grp['chat_id']}</code> | <code>{grp['username']}</code>\n"
-                         f"  Referral leave penalty: <b>{'ON' if penalty_on else 'OFF'}</b> "
-                         "(Automatic point clawbacks: OFF; time links may forfeit credited time)\n\n")
-            btn_row = [
-                InlineKeyboardButton(btn_fancy(title_case("Remove")), callback_data=f"remove_grp_{grp['chat_id']}"),
-                InlineKeyboardButton(btn_fancy(title_case(f"Penalty {'ON' if penalty_on else 'OFF'}")), callback_data=f"toggle_group_penalty_{grp['chat_id']}"),
-            ]
-            return text_line, btn_row
-
-        tasks = [get_grp_info(i, grp) for i, grp in enumerate(required_groups)]
-        group_results = await asyncio.gather(*tasks, return_exceptions=True) if tasks else []
-
-        grp_text = f"👥 <b>{fancy('Manage Required Groups')}</b>\nSaved Groups: {len(required_groups)}\n\n"
-        keyboard = []
-        for res in group_results:
-            if isinstance(res, tuple):
-                text_line, btn_row = res
-                grp_text += text_line
-                keyboard.append(btn_row)
-
-        keyboard.append([InlineKeyboardButton(btn_fancy(title_case("Add Group")), callback_data="admin_add_group")])
-        keyboard.append([InlineKeyboardButton(btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")])
-        await safe_edit_message_html(query, grp_text, InlineKeyboardMarkup(keyboard))
 
     elif data == "admin_pending_issues":
         if not is_admin(user_id):
@@ -19245,19 +18823,6 @@ async def button_handler(
         await safe_edit_message_html(query, "🔄 <b>Group settings updated.</b>", None, parse_mode="HTML")
         return
 
-    if data.startswith("remove_ch_"):
-        if not is_admin(user_id):
-            return
-        target_chat_id = data.replace("remove_ch_", "")
-        required_channels[:] = [ch for ch in required_channels if str(ch["chat_id"]) != str(target_chat_id)]
-        async with json_lock:
-            await db_save_doc(col_channels, "required_channels", required_channels)
-        try:
-            await safe_query_answer(query, "Channel successfully removed!", show_alert=True)
-            await show_manage_channels_ui(query, context.bot)
-        except Exception:
-            pass
-        return
 
     if data == "cs_support_prompt":
         if user_id != OWNER_ID:
@@ -19340,10 +18905,7 @@ async def button_handler(
         )
         await safe_edit_message_html(query, gift_code_prompt, InlineKeyboardMarkup(keyboard))
 
-    elif data in {"leaderboard", "leaderboard_weekly", "leaderboard_monthly"}:
-        selected_period = "monthly" if data == "leaderboard_monthly" else "weekly"
-        await render_leaderboard_ui(query, user_id, selected_period)
-        return
+
     elif data == "show_stats":
         user_current_screen[user_id] = "other"
         total_users_count = len(referral_data.get("users", {}))
@@ -19359,7 +18921,7 @@ async def button_handler(
             f"<tg-emoji emoji-id=\"6309739546930058474\">➡️</tg-emoji> <b>{fancy('Live Numbers:')}</b> {total_live_numbers}\n"
             f"━━━━━━━━━━━━━━━━━━━━━━"
         )
-        keyboard = [[InlineKeyboardButton(btn_fancy(title_case("Leaderboard")), callback_data="leaderboard")], [InlineKeyboardButton(btn_fancy(title_case("Main Menu")), callback_data="main_menu")]]
+        keyboard = [[InlineKeyboardButton(btn_fancy(title_case("Main Menu")), callback_data="main_menu")]]
         await safe_edit_message_html(query, stats_msg, InlineKeyboardMarkup(keyboard))
 
     elif data == "number_history":
@@ -19438,20 +19000,6 @@ async def button_handler(
         await render_admin_block_users_ui(query)
         return
 
-    elif data == "admin_export_firebase_urls":
-        if not is_admin(user_id):
-            return
-        callback_chat = getattr(query.message, "chat", None)
-        if not callback_chat or getattr(callback_chat, "type", None) != "private":
-            await safe_query_answer(query, "Security ke liye export private chat mein hi bheja jayega.", show_alert=True)
-            return
-        await safe_query_answer(query, "Firebase URL files bheji ja rahi hain…")
-        export_result = await send_firebase_url_exports(context.bot, user_id)
-        await context.bot.send_message(
-            chat_id=user_id,
-            text=firebase_url_export_summary(export_result),
-        )
-        return
 
     elif data == "admin_live_host_status":
         if not is_admin(user_id):
@@ -19488,56 +19036,9 @@ async def button_handler(
             await safe_query_answer(query, "Source file send nahi ho saki.", show_alert=True)
         return
 
-    elif data == "admin_fix_leaderboard_date":
-        if not is_admin(user_id):
-            return
-        callback_chat = getattr(query.message, "chat", None)
-        if not callback_chat or getattr(callback_chat, "type", None) != "private":
-            await safe_query_answer(
-                query, "Payment date correction sirf private admin chat mein karein.", show_alert=True
-            )
-            return
-        context.user_data.pop("leaderboard_date_request_id", None)
-        user_search_state[user_id] = "waiting_leaderboard_payment_reference"
-        prompt = (
-            "<b>Correct Manual Payment Date</b>\n\n"
-            "Paid manual deposit ka exact <b>request ID</b> ya <b>UTR/reference</b> bhejein.\n"
-            "Agla step bank/UPI receipt se verified transfer date maangega.\n"
-            "Sirf leaderboard period update hoga; balance/time credit nahi badlega."
-        )
-        markup = InlineKeyboardMarkup([[
-            InlineKeyboardButton(btn_fancy(title_case("Cancel")), callback_data="admin_cancel_leaderboard_date_fix")
-        ]])
-        await safe_edit_message_html(query, prompt, markup, parse_mode="HTML")
-        return
-    elif data == "admin_cancel_leaderboard_date_fix":
-        if not is_admin(user_id):
-            return
-        user_search_state[user_id] = None
-        context.user_data.pop("leaderboard_date_request_id", None)
-        await render_admin_panel_ui(query, user_id)
-        return
-    elif data == "admin_leaderboard_rewards":
-        if not is_admin(user_id):
-            return
-        weekly = _leaderboard_rewards("weekly")
-        monthly = _leaderboard_rewards("monthly")
-        rewards_text = ("🏆 <b>Leaderboard Rewards</b>\n\n"
-                        f"Weekly: ₹{weekly[0]:,} / ₹{weekly[1]:,} / ₹{weekly[2]:,}\n"
-                        f"Monthly: ₹{monthly[0]:,} / ₹{monthly[1]:,} / ₹{monthly[2]:,}\n\n"
-                        "Send exactly three amounts separated by commas, e.g. <code>500,300,200</code>.")
-        keyboard = [[InlineKeyboardButton(btn_fancy("Set Weekly Rewards"), callback_data="admin_set_weekly_rewards")],
-                    [InlineKeyboardButton(btn_fancy("Set Monthly Rewards"), callback_data="admin_set_monthly_rewards")],
-                    [InlineKeyboardButton(btn_fancy("Back To Admin Panel"), callback_data="admin_panel")]]
-        await safe_edit_message_html(query, rewards_text, InlineKeyboardMarkup(keyboard), parse_mode="HTML")
-        return
-    elif data in {"admin_set_weekly_rewards", "admin_set_monthly_rewards"}:
-        if not is_admin(user_id):
-            return
-        period = "weekly" if data.endswith("weekly_rewards") else "monthly"
-        user_search_state[user_id] = f"waiting_set_{period}_leaderboard_rewards"
-        await safe_edit_message_html(query, f"🎁 <b>Set {period.title()} Leaderboard Rewards</b>\n\nThree INR amounts bhejein, comma-separated: <code>500,300,200</code>", InlineKeyboardMarkup([[InlineKeyboardButton(btn_fancy("Back"), callback_data="admin_leaderboard_rewards")]]), parse_mode="HTML")
-        return
+
+
+
     elif data.startswith("admin_payment_previous_date:"):
         if not is_admin(user_id):
             return
@@ -19619,23 +19120,7 @@ async def button_handler(
         await safe_edit_message_html(
             query, history_text, history_markup, parse_mode="HTML")
         return
-    elif data == "admin_recover_payments":
-        if not is_admin(user_id):
-            return
-        callback_chat = getattr(query.message, "chat", None)
-        if not callback_chat or getattr(callback_chat, "type", None) != "private":
-            await safe_query_answer(query, "Recovery sirf private admin chat mein use karein.", show_alert=True)
-            return
-        user_search_state[user_id] = "waiting_admin_payment_recovery_date"
-        await safe_edit_message_html(
-            query,
-            "♻️ <b>Recover Payments</b>\n\n"
-            "Start date bhejein; us date se aaj tak ke paid deposits check honge.\n"
-            "Points aur time dono restore honge, aur already credited payment dobara add nahi hogi.\n\n"
-            "Format: <code>YYYY-MM-DD</code> ya <code>DD-MM-YYYY</code>",
-            InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="admin_panel")]]),
-            parse_mode="HTML")
-        return
+
     elif data == "admin_payment_date_prompt":
         if not is_admin(user_id):
             return
@@ -20100,25 +19585,6 @@ async def button_handler(
         await render_admin_panel_ui(query, user_id)
         return
 
-    elif data == "admin_toggle_repeat_spam_filter":
-        if not is_admin(user_id):
-            return
-        bot_settings["repeated_non_otp_spam_filter_enabled"] = not bool(
-            bot_settings.get("repeated_non_otp_spam_filter_enabled", True))
-        async with json_lock:
-            saved = await db_save_doc(col_settings, "bot_settings", bot_settings)
-        if not saved:
-            bot_settings["repeated_non_otp_spam_filter_enabled"] = not bot_settings[
-                "repeated_non_otp_spam_filter_enabled"]
-            await safe_query_answer(
-                query, "Filter setting save nahi hui; dobara try karein.", show_alert=True)
-            return
-        status = ("ON — 5 matching non-OTP SMS within 24h"
-                  if bot_settings["repeated_non_otp_spam_filter_enabled"]
-                  else "OFF")
-        await safe_query_answer(query, f"Repeat-spam filter is now {status}.", show_alert=True)
-        await render_admin_panel_ui(query, user_id)
-        return
 
     elif data == "admin_toggle_free_mode":
         if not is_admin(user_id):
@@ -20137,90 +19603,8 @@ async def button_handler(
         await render_admin_panel_ui(query, user_id)
         return
 
-    elif data == "admin_toggle_old_users_skip":
-        if not is_admin(user_id):
-            return
-        previous_enabled = bool(bot_settings.get("old_users_skip_enabled", False))
-        previous_ids = list(bot_settings.get("old_users_skip_user_ids", []))
-        if previous_enabled:
-            bot_settings["old_users_skip_enabled"] = False
-            bot_settings["old_users_skip_user_ids"] = []
-        else:
-            existing_users = referral_data.get("users", {})
-            bot_settings["old_users_skip_enabled"] = True
-            bot_settings["old_users_skip_user_ids"] = [
-                str(existing_id) for existing_id in existing_users
-            ] if isinstance(existing_users, dict) else []
-        async with json_lock:
-            saved = await db_save_doc(col_settings, "bot_settings", bot_settings)
-        if not saved:
-            bot_settings["old_users_skip_enabled"] = previous_enabled
-            bot_settings["old_users_skip_user_ids"] = previous_ids
-            await safe_query_answer(
-                query, "Old Users Skip setting save nahi hui; dobara try karein.",
-                show_alert=True)
-            return
-        status = (
-            "ON — current users skip; new users must join"
-            if bot_settings["old_users_skip_enabled"]
-            else "OFF — everyone follows force-join"
-        )
-        await safe_query_answer(query, f"Old Users Skip is now {status}.", show_alert=True)
-        await render_admin_panel_ui(query, user_id)
-        return
 
-    elif data == "admin_reset_bonus_balances":
-        if not is_admin(user_id):
-            return
-        keyboard = [
-            [InlineKeyboardButton("✅ Confirm Bonus Reset", callback_data="admin_confirm_reset_bonus_balances")],
-            [InlineKeyboardButton("❌ Cancel", callback_data="admin_panel")],
-        ]
-        await safe_edit_message_html(
-            query,
-            "⚠️ <b>Confirm Gift Code + Referral balance reset</b>\n\n"
-            "Isse users ke unspent <b>Gift Code</b> aur <b>Referral</b> points hatenge. "
-            "Successful deposit se mila points balance preserve rahega. Payment ledger ko touch nahi kiya jayega.\n\n"
-            "Yeh action repeat karne par pehle reset kiya hua bonus dobara deduct nahi hoga.",
-            InlineKeyboardMarkup(keyboard), parse_mode="HTML")
-        return
 
-    elif data == "admin_confirm_reset_bonus_balances":
-        if not is_admin(user_id):
-            return
-        # A full-user reset can take longer than Telegram's callback-answer
-        # window. Acknowledge first, then do the database work and send the
-        # final result as a normal admin message.
-        await safe_query_answer(query, "Bonus reset process start ho gaya…")
-        try:
-            await safe_edit_message_html(
-                query,
-                "⏳ <b>Gift + Referral bonus reset chal raha hai…</b>\n\n"
-                "Deposits preserve rahenge. Complete hone par result yahin bheja jayega.",
-                None, parse_mode="HTML")
-        except Exception:
-            pass
-        try:
-            result = await reset_bonus_balances_preserve_deposits(user_id)
-            await context.bot.send_message(
-                chat_id=user_id,
-                text=(
-                    "✅ <b>Bonus balance reset complete</b>\n\n"
-                    f"Affected users: <b>{result['affected_users']}</b>\n"
-                    f"Gift + Referral points removed: <b>{result['removed_total']}</b>\n"
-                    f"Balance preserved after reset: <b>{result['preserved_total']}</b>\n\n"
-                    "Successful deposit balance preserve raha. Payment ledger ko touch nahi kiya gaya."),
-                parse_mode="HTML")
-        except Exception as exc:
-            logger.exception("Bonus balance reset failed")
-            try:
-                await context.bot.send_message(
-                    chat_id=user_id,
-                    text="❌ Bonus reset fail ho gaya; payment ledger safe rakha gaya.")
-            except Exception:
-                pass
-        await render_admin_panel_ui(query, user_id)
-        return
 
     elif data == "admin_reset_all_balances":
         if not is_admin(user_id):
@@ -20787,15 +20171,6 @@ async def button_handler(
             keyboard.append([InlineKeyboardButton(btn_fancy(title_case("Create New Server")), callback_data="admin_create_server")])
             keyboard.append([InlineKeyboardButton(btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")])
             await safe_edit_message_html(query, srv_text, InlineKeyboardMarkup(keyboard))
-    elif data == "admin_set_bonus_time":
-        if not is_admin(user_id):
-            return
-        user_search_state[user_id] = "waiting_set_bonus_time_hours"
-        keyboard = [[InlineKeyboardButton(btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")]]
-        await safe_edit_message_html(
-            query,
-            fancy("Har successful referral ka free Access Time bhejein: `1h` ya `30m`. Plain number hours maana jayega; max 8760h."),
-            InlineKeyboardMarkup(keyboard))
 
     elif data == "admin_set_time_package":
         if not is_admin(user_id):
@@ -20894,23 +20269,6 @@ async def button_handler(
             "📊 <b>User Balance Tracking</b>\n\nJis user ko track karna hai uski Telegram User ID bhejein:",
             InlineKeyboardMarkup(keyboard), parse_mode="HTML")
 
-    elif data == "admin_otp_period_reconcile":
-        if not is_admin(user_id):
-            return
-        user_search_state[user_id] = "waiting_admin_otp_period_start"
-        keyboard = [[InlineKeyboardButton(
-            btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")]]
-        await safe_edit_message_html(
-            query,
-            "🧾 <b>OTP Period Reconciliation</b>\n\n"
-            "Jis time se check shuru karna hai woh IST mein bhejein:\n"
-            "<code>YYYY-MM-DD HH:MM</code>\n\n"
-            "Us time se ab tak delivered unique OTP numbers milenge. Har number par "
-            f"<b>{get_otp_cost()} points</b> deduct honge. Jo number live system ne "
-            "pehle charge kiya hai ya pehle reconciliation mein aa chuka hai, usko dobara charge nahi kiya jayega.\n\n"
-            "Example: <code>2026-11-23 00:00</code>",
-            InlineKeyboardMarkup(keyboard), parse_mode="HTML")
-        return
 
     elif data == "transfer_balance_prompt":
         user_current_screen[user_id] = "other"
@@ -20934,61 +20292,9 @@ async def button_handler(
         keyboard = [[InlineKeyboardButton(btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")]]
         await safe_edit_message_html(query, fancy("Kripya us user ki Telegram User ID (number) bhejein jiska balance deduct karna hai:"), InlineKeyboardMarkup(keyboard))
 
-    elif data == "admin_channels":
-        if not is_admin(user_id):
-            return
-        await show_manage_channels_ui(query, context.bot)
 
-    elif data == "admin_add_channel":
-        if not is_admin(user_id):
-            return
-        user_search_state[user_id] = "waiting_add_channel_forward"
-        await safe_edit_message_html(
-            query,
-            "📥 <b>Channel Add karne ke liye us channel se koi bhi ek message is bot ko forward karein!</b>\n\n"
-            "<i>(Bot turant Real Name, Chat ID aur Invite Link khud-b-khud nikal lega.)</i>",
-            InlineKeyboardMarkup([[InlineKeyboardButton(btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")]]),
-            parse_mode="HTML"
-        )
 
-    elif data.startswith("edit_ch_name_"):
-        if not is_admin(user_id):
-            return
-        try:
-            target_chat_id = data.replace("edit_ch_name_", "")
-            user_search_state[user_id] = f"waiting_edit_ch_name_{target_chat_id}"
-            keyboard = [[InlineKeyboardButton(btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")]]
-            await safe_edit_message_html(query, fancy("Kripya is channel ka naya Naam (Text) bhejein:"), InlineKeyboardMarkup(keyboard))
-        except Exception:
-            pass
 
-    elif data.startswith("edit_ch_url_"):
-        if not is_admin(user_id):
-            return
-        try:
-            target_chat_id = data.replace("edit_ch_url_", "")
-            user_search_state[user_id] = f"waiting_edit_ch_url_{target_chat_id}"
-            keyboard = [[InlineKeyboardButton(btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")]]
-            await safe_edit_message_html(query, fancy("Kripya is channel ka naya Invite Link / URL bhejein:"), InlineKeyboardMarkup(keyboard))
-        except Exception:
-            pass
-
-    elif data == "admin_set_bonus":
-        if not is_admin(user_id):
-            return
-        user_search_state[user_id] = "waiting_set_bonus_points"
-        keyboard = [[InlineKeyboardButton(btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")]]
-        await safe_edit_message_html(query, fancy("Kripya refer karne par milne wala naya balance (number) enter karein:"), InlineKeyboardMarkup(keyboard))
-
-    elif data == "admin_set_referral_daily_limit":
-        if not is_admin(user_id):
-            return
-        user_search_state[user_id] = "waiting_set_referral_daily_limit"
-        keyboard = [[InlineKeyboardButton(btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")]]
-        await safe_edit_message_html(
-            query,
-            fancy("Har referrer ki IST calendar day limit bhejein. 0 = unlimited; sirf positive whole number ya 0:"),
-            InlineKeyboardMarkup(keyboard))
 
     elif data == "admin_manage_admins":
         if not is_admin(user_id):
@@ -21132,10 +20438,6 @@ async def button_handler(
         await safe_query_answer(query, "Online number search ho raha hai...")
         await search_and_connect_device(update, context, number)
 
-    elif data == "refer_menu":
-        user_current_screen[user_id] = "other"
-        refer_msg, refer_markup = build_referral_choice_prompt(user_id)
-        await safe_edit_message_html(query, refer_msg, refer_markup)
 
     elif data == "server_menu":
         current_bal = get_user_balance(user_id)
@@ -21499,59 +20801,7 @@ async def button_handler(
             logger.warning("Number report notification failed (%s)", type(exc).__name__)
             await safe_query_answer(query, "Report abhi send nahi hui; thodi der baad dobara try karein.", show_alert=True)
 
-    elif data in {"how_to_use", "how_to_use_en", "how_to_use_hi"}:
-        language = "hi" if data == "how_to_use_hi" else "en"
-        if language == "hi":
-            how_to_use_text = (
-                '<tg-emoji emoji-id="6264510702329797113">🔔</tg-emoji> '
-                "<b>𝐊ᴀɪsᴇ 𝐔sᴀɢᴇ 𝐊ᴀʀᴇɴ</b> ━━━━━━━━━━━━━━━━━━━━━━\n"
-                '<tg-emoji emoji-id="6264699552041801361">➡️</tg-emoji> Get Number पर टैप करें और अपनी पसंद का Server चुनें।\n'
-                '<tg-emoji emoji-id="6264699552041801361">➡️</tg-emoji> Single Number, Multiple Number (Grid) या Multiple Number (10) में से कोई एक विकल्प चुनें। Multiple mode में अधिकतम 10 numbers पर OTP notification मिलेगा।\n'
-                '<tg-emoji emoji-id="6264699552041801361">➡️</tg-emoji> Number Dashboard खोलें और OTP आने का इंतज़ार करें।\n'
-                '<tg-emoji emoji-id="6264699552041801361">➡️</tg-emoji> Search Number का उपयोग करके Number या Device ID से सर्च करें।\n'
-                '<tg-emoji emoji-id="6264699552041801361">➡️</tg-emoji> Deposit Money से अपने अकाउंट में बैलेंस जोड़ें और Stats में अपना बैलेंस चेक करें।\n'
-                '<tg-emoji emoji-id="6264699552041801361">➡️</tg-emoji> Transfer का उपयोग करके Telegram User ID या @username के ज़रिए बैलेंस भेजें।\n'
-                '<tg-emoji emoji-id="6264699552041801361">➡️</tg-emoji> Refer &amp; Earn से अपना Referral Link शेयर करें और रिवॉर्ड कमाएँ।\n'
-                "━━━━━━━━━━━━━━━━━━━━━━\n"
-                '<tg-emoji emoji-id="6266969287638913443">⭐️</tg-emoji> <b>𝐙ᴀʀᴜʀɪ 𝐓ɪᴘ</b>\n'
-                "जब भी Main Menu पर वापस जाना हो, बस Main Menu बटन पर टैप करें।\n"
-                "━━━━━━━━━━━━━━━━━━━━━━\n"
-                '<tg-emoji emoji-id="6267144651153609853">🚨</tg-emoji> '
-                "<b>𝐊ʀɪsʜɴᴀ 𝐎ᴛᴘ 𝐁ᴏᴛ</b>\n\n"
-                '<tg-emoji emoji-id="6264510702329797113">🔔</tg-emoji> '
-                '<tg-emoji emoji-id="6264699552041801361">➡️</tg-emoji> '
-                '<tg-emoji emoji-id="6266969287638913443">⭐️</tg-emoji> '
-                '<tg-emoji emoji-id="6267144651153609853">🚨</tg-emoji>'
-            )
-        else:
-            how_to_use_text = (
-                '<tg-emoji emoji-id="6167760778666452445">⚠️</tg-emoji> '
-                "<b>𝐇ᴏᴡ 𝐓ᴏ 𝐔sᴇ</b> ━━━━━━━━━━━━━━━━━━━━━━\n"
-                '<tg-emoji emoji-id="6170260720215662224">➡️</tg-emoji> 𝐓ᴀᴘ 𝐆ᴇᴛ 𝐍ᴜᴍʙᴇʀ ᴀɴᴅ ᴄʜᴏᴏsᴇ ʏᴏᴜʀ ᴘʀᴇғᴇʀʀᴇᴅ sᴇʀᴠᴇʀ.\n'
-                '<tg-emoji emoji-id="6170260720215662224">➡️</tg-emoji> sᴇʟᴇᴄᴛ 𝐒ɪɴɢʟᴇ 𝐍ᴜᴍʙᴇʀ, 𝐌ᴜʟᴛɪᴘʟᴇ 𝐍ᴜᴍʙᴇʀ (𝐆ʀɪᴅ) ᴏʀ 𝐌ᴜʟᴛɪᴘʟᴇ 𝐍ᴜᴍʙᴇʀ (𝟻); ᴜᴘ ᴛᴏ 𝟻 ɴᴜᴍʙᴇʀs ᴡɪʟʟ ɢᴇᴛ ᴏᴛᴘ ɴᴏᴛɪғɪᴄᴀᴛɪᴏɴs.\n'
-                '<tg-emoji emoji-id="6170260720215662224">➡️</tg-emoji> 𝐎ᴘᴇɴ ᴛʜᴇ ɴᴜᴍʙᴇʀ ᴅᴀsʜʙᴏᴀʀᴅ ᴀɴᴅ ᴡᴀɪᴛ ғᴏʀ ᴛʜᴇ 𝐎𝐓𝐏.\n'
-                '<tg-emoji emoji-id="6170260720215662224">➡️</tg-emoji> 𝐔sᴇ 𝐒ᴇᴀʀᴄʜ 𝐍ᴜᴍʙᴇʀ ᴛᴏ sᴇᴀʀᴄʜ ʙʏ ɴᴜᴍʙᴇʀ ᴏʀ ᴅᴇᴠɪᴄᴇ 𝐈𝐃.\n'
-                '<tg-emoji emoji-id="6170260720215662224">➡️</tg-emoji> 𝐔sᴇ 𝐃ᴇᴘᴏsɪᴛ 𝐌ᴏɴᴇʏ ᴛᴏ ᴀᴅᴅ ʙᴀʟᴀɴᴄᴇ ᴀɴᴅ ᴄʜᴇᴄᴋ ʏᴏᴜʀ ʙᴀʟᴀɴᴄᴇ ᴛʜʀᴏᴜɢʜ 𝐒ᴛᴀᴛs.\n'
-                '<tg-emoji emoji-id="6170260720215662224">➡️</tg-emoji> 𝐔sᴇ 𝐓ʀᴀɴsғᴇʀ ᴛᴏ sᴇɴᴅ ʙᴀʟᴀɴᴄᴇ ᴜsɪɴɢ ᴀ 𝐓ᴇʟᴇɢʀᴀᴍ 𝐔sᴇʀ 𝐈𝐃 ᴏʀ @ᴜsᴇʀɴᴀᴍᴇ.\n'
-                '<tg-emoji emoji-id="6170260720215662224">➡️</tg-emoji> 𝐔sᴇ 𝐑ᴇғᴇʀ &amp; 𝐄ᴀʀɴ ᴛᴏ sʜᴀʀᴇ ʏᴏᴜʀ ʀᴇғᴇʀʀᴀʟ ʟɪɴᴋ ᴀɴᴅ ᴇᴀʀɴ ʀᴇᴡᴀʀᴅs.\n'
-                "━━━━━━━━━━━━━━━━━━━━━━\n"
-                '<tg-emoji emoji-id="6168136755808575621">💥</tg-emoji> <b>𝐐ᴜɪᴄᴋ 𝐓ɪᴘ</b>\n'
-                "𝐓ᴀᴘ 𝐌ᴀɪɴ 𝐌ᴇɴᴜ ᴀɴʏᴛɪᴍᴇ ᴛᴏ ʀᴇᴛᴜʀɴ ᴛᴏ ᴛʜᴇ ᴍᴀɪɴ ᴍᴇɴᴜ.\n"
-                "━━━━━━━━━━━━━━━━━━━━━━\n"
-                '<tg-emoji emoji-id="6266973397922616654">🏆</tg-emoji> '
-                "<b>𝐊ʀɪsʜɴᴀ 𝐎ᴛᴘ 𝐁ᴏᴛ</b> "
-                '<tg-emoji emoji-id="6266973397922616654">🏆</tg-emoji>'
-            )
-        selected_english = "✅ 𝐄ɴɢʟɪsʜ" if language == "en" else "𝐄ɴɢʟɪsʜ"
-        selected_hindi = "✅ हिंदी" if language == "hi" else "हिंदी"
-        usage_keyboard = [
-            [InlineKeyboardButton(btn_fancy(selected_english), callback_data="how_to_use_en"),
-             InlineKeyboardButton(btn_fancy(selected_hindi), callback_data="how_to_use_hi")],
-            [InlineKeyboardButton(btn_fancy(title_case("Main Menu")), callback_data="main_menu")],
-        ]
-        user_current_screen[user_id] = "other"
-        await safe_edit_message_html(
-            query, how_to_use_text, InlineKeyboardMarkup(usage_keyboard), parse_mode="HTML")
+
     elif data == "main_menu":
         user_active_number.pop(user_id, None)
         user_multiple_numbers.pop(user_id, None)
@@ -21852,7 +21102,6 @@ async def startup_maintenance_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         commands = [
             BotCommand("start", "Start the OTP bot & main menu"),
             BotCommand("firebasestatus", "View scan status and manual scan button (Admin)"),
-            BotCommand("exportfirebase", "Export Firebase URLs per server (Admin)"),
             BotCommand("bal", "Check your balance & refs"),
             BotCommand("ping", "Check bot latency and uptime"),
             BotCommand("status", "View system diagnostics (Admin)"),
@@ -21872,7 +21121,6 @@ async def startup_maintenance_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     results = await asyncio.gather(
         ensure_performance_indexes(),
         reconcile_paid_deposits_from_ledger(),
-        reconcile_referral_counts(),
         normalize_negative_user_balances(),
         register_commands(),
         return_exceptions=True,
@@ -22401,17 +21649,6 @@ async def block_firebase_command(update: Update, context: ContextTypes.DEFAULT_T
             f"Cached devices removed: {result.get('removed_devices', 0)}")
 
 
-async def export_firebase_urls_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    user = update.effective_user
-    chat = update.effective_chat
-    message = update.effective_message
-    if not user or not is_admin(user.id) or not message:
-        return
-    if not chat or chat.type != "private":
-        await message.reply_text("Security ke liye /exportfirebase ko bot ke private chat mein use karein.")
-        return
-    export_result = await send_firebase_url_exports(context.bot, user.id)
-    await message.reply_text(firebase_url_export_summary(export_result))
 
 
 async def blocked_user_access_guard(
@@ -22505,8 +21742,6 @@ def run_bot_once() -> None:
     app.add_handler(TypeHandler(Update, blocked_user_access_guard), group=-1)
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("firebasestatus", firebasestatus_command))
-    app.add_handler(CommandHandler("exportfirebase", export_firebase_urls_command))
-    app.add_handler(CommandHandler("blockfirebase", block_firebase_command))
     app.add_handler(CommandHandler("bal", balance_command))
     app.add_handler(CommandHandler("balance", balance_command))
     app.add_handler(CommandHandler("ping", ping_command))
