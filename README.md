@@ -2,12 +2,12 @@
 
 This repository contains two bot programs:
 
-- `first_bot.py` — Access Purchase Bot. It sells fixed ₹100 access, uses the Main Bot's manual UPI and AutoPay payment flow, and credits the Main Bot balance after verification.
+- `first_bot.py` — Access/Deposit Bot. It mirrors the Main Bot's deposit prompts, amount presets/custom amount, UPI selection, AutoPay/manual options, custom-emoji styling, and payment request schema.
 - `second_bot.py` — the existing Krishna OTP/Main Bot, copied from the working bot.
 
-Both programs use the same MongoDB database. After a valid payment is verified in the First Bot, it atomically adds `+100` to the user's `data.users.<telegram_id>.balance` and writes the same `data.payment_ledger` style record used by the Main Bot. The payment-reference key prevents duplicate credit if a verification callback is retried.
+Both programs use the same `krishna_otp_bot` MongoDB database. After a valid payment is verified in the Access Bot, the amount paid is credited 1:1 as points to `data.users.<telegram_id>.balance`; the payment is recorded in the Main Bot's shared `data.payment_ledger` format and guarded against duplicate credit.
 
-The First Bot reads the same `upi_settings`, `deposit_requests`, and `referral_data` documents used by the Main Bot. It uses the same `NOBELOTS_API_KEY`, `NOBELOTS_API_KEY_2`, and `NOBELOTS_API_KEY_3` AutoPay provider keys and shared UPI settings. The only payment restriction is that the access amount is always exactly ₹100.
+The Access Bot reads the same `settings.bot_settings`, `upi_settings`, `deposit_requests`, and `users.referral_data` documents as the Main Bot. It reuses the existing `NOBELOTS_API_KEY*` environment variables and MongoDB UPI settings; do not add a separate UPI ID or payment API configuration. Deposit minimum and preset amounts come from the shared Main Bot settings, with custom amounts supported up to ₹100,000.
 
 ## Environment
 
@@ -18,7 +18,7 @@ ACCESS_BOT_TOKEN=<first bot token>
 SECOND_BOT_LINK=https://t.me/KrishnnnaaOtpBot
 ```
 
-The First Bot also reads the existing shared `MONGO_URI`, `MONGO_DB_NAME`, `OWNER_ID`, and `NOBELOTS_API_KEY*` variables from the same `.env` used by the Main Bot. Do not configure a separate UPI ID or payment API for the First Bot.
+The Access Bot uses the shared `MONGO_URI`, `OWNER_ID`, and `NOBELOTS_API_KEY*` variables from the same `.env` used by the Main Bot. Both scripts must point to the same `krishna_otp_bot` database. Do not configure a separate UPI ID or payment API for the Access Bot.
 
 ## Run
 
