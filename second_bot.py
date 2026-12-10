@@ -29,7 +29,7 @@ import qrcode
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 from collections import Counter
 from datetime import datetime, timedelta, timezone
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Tuple
 try:
     from dotenv import load_dotenv
     load_dotenv()
@@ -23558,13 +23558,61 @@ async def export_firebase_urls_command(update: Update, context: ContextTypes.DEF
 async def blocked_user_access_guard(
     update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
-    if not user or user.id not in blocked_user_ids or is_admin(user.id):
+    if not user or is_admin(user.id):
         return
     query = update.callback_query
-    if query:
-        await safe_query_answer(
-            query, "Your access to this bot has been blocked.", show_alert=True)
-    raise ApplicationHandlerStop
+    if user.id in blocked_user_ids:
+        if query:
+            await safe_query_answer(
+                query, "Your access to this bot has been blocked.", show_alert=True)
+        raise ApplicationHandlerStop
+    if not await has_access_bot_purchase(user.id):
+        # Ignore unpaid users' commands, messages, and callbacks without a reply.
+        if query:
+            try:
+                await query.answer()
+            except Exception:
+                pass
+        raise ApplicationHandlerStop
+
+
+_access_bot_auth_cache: Dict[int, Tuple[bool, float]] = {}
+
+
+async def has_access_bot_purchase(user_id: int) -> bool:
+    """Check the shared MongoDB user marker or legacy Access Bot ledger entry."""
+    now = time.monotonic()
+    cached = _access_bot_auth_cache.get(int(user_id))
+    if cached and now - cached[1] < (300 if cached[0] else 15):
+        return cached[0]
+    user_key = str(int(user_id))
+    try:
+        doc = await col_users.find_one(
+            {"_id": "referral_data"},
+            {f"data.users.{user_key}.access_bot_authorized": 1},
+        ) or {}
+        data = doc.get("data", {}) if isinstance(doc, dict) else {}
+        user_record = (data.get("users", {}) or {}).get(user_key, {})
+        allowed = bool(user_record.get("access_bot_authorized")) if isinstance(user_record, dict) else False
+        if not allowed:
+            ledger_doc = await col_users.find_one(
+                {"_id": "referral_data"}, {"data.payment_ledger": 1}
+            ) or {}
+            ledger_data = ledger_doc.get("data", {}) if isinstance(ledger_doc, dict) else {}
+            ledger = ledger_data.get("payment_ledger", {})
+            if isinstance(ledger, dict):
+                allowed = any(
+                    isinstance(entry, dict)
+                    and entry.get("access_purchase") is True
+                    and int(entry.get("user_id", 0) or 0) == int(user_id)
+                    for entry in ledger.values()
+                )
+        _access_bot_auth_cache[int(user_id)] = (allowed, now)
+        return allowed
+    except Exception as exc:
+        logger.warning("Access purchase authorization check failed (%s)", type(exc).__name__)
+        _access_bot_auth_cache[int(user_id)] = (False, now)
+        return False
 
 
 async def watchlist_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

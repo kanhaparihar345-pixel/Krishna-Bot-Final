@@ -7,7 +7,7 @@ This repository contains two bot programs:
 
 Both programs use the same `krishna_otp_bot` MongoDB database. After a valid payment is verified in the Access Bot, the amount paid is credited 1:1 as points to `data.users.<telegram_id>.balance`; the payment is recorded in the Main Bot's shared `data.payment_ledger` format and guarded against duplicate credit.
 
-The Access Bot reads the same `settings.bot_settings`, `upi_settings`, `deposit_requests`, and `users.referral_data` documents as the Main Bot. It reuses the existing `NOBELOTS_API_KEY*` environment variables and MongoDB UPI settings; do not add a separate UPI ID or payment API configuration. Deposit minimum and preset amounts come from the shared Main Bot settings, with custom amounts supported up to ₹100,000.
+The Access Bot reads the same `settings.bot_settings`, `upi_settings`, `deposit_requests`, and `users.referral_data` documents as the Main Bot. It reuses the existing `NOBELOTS_API_KEY*` environment variables and MongoDB UPI settings; do not add a separate UPI ID or payment API configuration. Deposit minimum and preset amounts come from the shared Main Bot settings, with custom amounts supported up to ₹100,000. A successful Access Bot payment marks the Telegram user as authorized for the Main Bot, adds the points to the existing wallet balance, and sends a receipt with invoice and Main Bot link buttons. The Main Bot silently ignores non-admin users without an Access Bot purchase.
 
 ## Environment
 
@@ -15,7 +15,6 @@ First Bot:
 
 ```text
 ACCESS_BOT_TOKEN=<first bot token>
-SECOND_BOT_LINK=https://t.me/KrishnnnaaOtpBot
 ```
 
 The Access Bot uses the shared `MONGO_URI`, `OWNER_ID`, and `NOBELOTS_API_KEY*` variables from the same `.env` used by the Main Bot. Both scripts must point to the same `krishna_otp_bot` database. Do not configure a separate UPI ID or payment API for the Access Bot.

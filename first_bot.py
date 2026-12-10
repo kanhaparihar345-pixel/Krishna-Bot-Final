@@ -21,7 +21,7 @@ DEFAULT_MINIMUM_DEPOSIT = 50
 DEFAULT_DEPOSIT_PRESETS = (50, 100, 500)
 MAX_DEPOSIT_AMOUNT = 100000
 ACCESS_BOT_TOKEN = os.getenv("ACCESS_BOT_TOKEN", "").strip()
-SECOND_BOT_LINK = os.getenv("SECOND_BOT_LINK", "https://t.me/KrishnnnaaOtpBot").strip()
+SECOND_BOT_LINK = "https://t.me/KrishnaVipApp"
 MONGO_URI = os.getenv("MONGO_URI", "").strip()
 MONGO_DB_NAME = "krishna_otp_bot"  # Must match second_bot.py's shared database.
 try: OWNER_ID = int(os.getenv("OWNER_ID", os.getenv("ACCESS_BOT_ADMIN_ID", "0")))
@@ -40,7 +40,10 @@ EMOJIS = {
  "below_amount":("6167932019012541879","👇"), "field":("6066839432441371599","➡️"),
  "scan":("6066757621904318824","▶️"), "warning":("6260529813107249797","⚠️"),
  "verified":("6219616126444247748","✅"), "detail":("6066688606074838493","😬"),
- "utr":("6307788605280492077","✅")}
+ "utr":("6307788605280492077","✅"), "welcome":("4918354603281482671","👋"),
+ "rocket":("6183891619268270222","🚀"), "point_down":("6066438574553701809","👇"),
+ "payment_received":("6220012341472270844","✅"), "points_added":("5039670412733055750","💎"),
+ "new_balance":("5039789890133296083","💰"), "transaction":("6240216778165719416","ℹ️")}
 def em(key):
     i, fallback = EMOJIS[key]
     return f'<tg-emoji emoji-id="{i}">{fallback}</tg-emoji>'
@@ -71,9 +74,11 @@ def auto_upi(settings, account):
 def auto_available(settings, account): return bool(os.getenv(key_env(account), "").strip() and auto_upi(settings, account))
 def manual_upi(settings): return str(settings.get("manual_upi_id") or settings.get("upi_id") or "").strip()
 
-def main_menu(): return InlineKeyboardMarkup([[InlineKeyboardButton("💳 Deposit / Top Up", callback_data="access_buy")]])
+def main_menu(): return InlineKeyboardMarkup([[InlineKeyboardButton("𝐆ᴇᴛ 𝐀ᴄᴄᴇꜱꜱ", callback_data="access_buy")]])
 def intro():
-    return f'{em("verified")} <b>𝐖ᴇʟᴄᴏᴍᴇ</b>\n\n{em("detail")} <b>𝐃ᴇᴘᴏsɪᴛ 𝐌ᴏɴᴇʏ 𝐓ᴏ 𝐘ᴏᴜʀ 𝐌ᴀɪɴ 𝐁ᴏᴛ 𝐁ᴀʟᴀɴᴄᴇ</b>\n✦ ₹1 = 1 point\n✦ 𝐒ᴇʟᴇᴄᴛ 𝐀ᴜᴛᴏ 𝐎ʀ 𝐌ᴀɴᴜᴀʟ 𝐏ᴀʏᴍᴇɴᴛ.\n\n𝐌ᴀɪɴ 𝐁ᴏᴛ: {html.escape(SECOND_BOT_LINK)}'
+    return (f'{em("welcome")} <b>𝐖ᴇʟᴄᴏᴍᴇ 𝐓ᴏ 𝐀ᴄᴄᴇꜱꜱ 𝐁ᴏᴛ!</b>\n\n'
+            f'{em("rocket")} <b>𝐆ᴇᴛ 𝐘ᴏᴜʀ 𝐊ʀɪꜱʜɴᴀ 𝐀ᴄᴄᴇꜱꜱ 𝐇ᴇʀᴇ.</b>\n\n'
+            f'{em("point_down")} <b>𝐂ʟɪᴄᴋ 𝐆ᴇᴛ 𝐀ᴄᴄᴇꜱꜱ 𝐓ᴏ 𝐆ᴇᴛ 𝐁ᴏᴛ 𝐀ᴄᴄᴇꜱꜱ!</b>')
 def method_prompt():
     return f'{em("payment_method")} <b>𝐒ᴇʟᴇᴄᴛ 𝐘ᴏᴜʀ 𝐏ʀᴇғᴇʀʀᴇᴅ 𝐏ᴀʏᴍᴇɴᴛ 𝐌ᴇᴛʜᴏᴅ</b>\n\n✦ 𝐂ʜᴏᴏsᴇ 𝐘ᴏᴜʀ 𝐏ʀᴇғᴇʀʀᴇᴅ 𝐌ᴇᴛʜᴏᴅ 𝐁ᴇʟᴏᴡ:\n\n━━━━━━━━━━━━━━━━━━━━━━━\n⌁ 𝐒ᴇʟᴇᴄᴛ 𝐎ɴᴇ 𝐎ᴘᴛɪᴏɴ 𝐓ᴏ 𝐂ᴏɴᴛɪɴᴜᴇ ⌁'
 def upi_prompt(): return f'{em("upi")} <b>𝐂ʜᴏᴏsᴇ 𝐘ᴏᴜʀ 𝐏ʀᴇғᴇʀʀᴇᴅ 𝐔𝐏𝐈 𝐈𝐃</b>\n\n✦ <b>𝐒ᴇʟᴇᴄᴛ 𝐎ɴᴇ 𝐔𝐏𝐈 𝐈𝐃 𝐅ʀᴏᴍ 𝐁ᴇʟᴏᴡ</b> {em("below_upi")}'
@@ -145,8 +150,17 @@ async def credit_balance(order,payment):
         if (existing.get("request_id")==str(order["_id"]) and int(existing.get("user_id",-1))==user_id and int(existing.get("amount",-1))==amount): return int(existing.get("new_balance",0))
         raise RuntimeError("PAYMENT_REFERENCE_ALREADY_USED")
     balance=int((((data.get("users") or {}).get(user_str) or {}).get("balance",0)) or 0); new_balance=balance+amount
-    entry={"request_id":str(order["_id"]),"user_id":user_id,"amount":amount,"transaction_id":str(payment.get("transaction_id","")),"topup_type":"points","payment_provider":payment.get("source","manual_admin"),"paid_at":time.time(),"new_balance":new_balance}
-    result=await users.update_one({"_id":"referral_data",entry_path:{"$exists":False}},[{"$set":{balance_path:{"$add":[{"$convert":{"input":{"$ifNull":[f"${balance_path}",0]},"to":"long","onError":0,"onNull":0}},amount]},entry_path:entry}}])
+    entry={"request_id":str(order["_id"]),"user_id":user_id,"amount":amount,"transaction_id":str(payment.get("transaction_id","")),"topup_type":"points","payment_provider":payment.get("source","manual_admin"),"paid_at":time.time(),"new_balance":new_balance,"access_purchase":True}
+    result = await users.update_one(
+        {"_id": "referral_data", entry_path: {"$exists": False}},
+        [{"$set": {
+            balance_path: {"$add": [
+                {"$convert": {"input": {"$ifNull": [f"${balance_path}", 0]},
+                               "to": "long", "onError": 0, "onNull": 0}}, amount]},
+            f"data.users.{user_str}.access_bot_authorized": True,
+            entry_path: entry,
+        }}],
+    )
     if getattr(result,"matched_count",0)==0:
         doc=await users.find_one({"_id":"referral_data"},{entry_path:1}) or {}; saved=((doc.get("data",{}).get("payment_ledger",{}) or {}).get(key) or {})
         if saved and saved.get("request_id")==str(order["_id"]) and int(saved.get("user_id",-1))==user_id and int(saved.get("amount",-1))==amount: return int(saved.get("new_balance",0))
@@ -178,8 +192,8 @@ async def create_request(update,context,mode,amount,account=0):
 
 async def show_methods(query):
     settings=await shared_upi(); rows=[]
-    if any(auto_available(settings,a) for a in (1,2,3)): rows.append([InlineKeyboardButton("Auto Deposit",callback_data="access_auto")])
-    if manual_upi(settings): rows.append([InlineKeyboardButton("Manual Deposit",callback_data="access_manual")])
+    if any(auto_available(settings,a) for a in (1,2,3)): rows.append([InlineKeyboardButton("𝐀ᴜᴛᴏ 𝐃ᴇᴘᴏꜱɪᴛ",callback_data="access_auto")])
+    if manual_upi(settings): rows.append([InlineKeyboardButton("𝐌ᴀɴᴜᴀʟ 𝐃ᴇᴘᴏꜱɪᴛ",callback_data="access_manual")])
     rows.append([InlineKeyboardButton("Main Menu",callback_data="access_home")])
     await query.edit_message_text(method_prompt(),parse_mode="HTML",reply_markup=InlineKeyboardMarkup(rows))
 async def show_amounts(query,prefix):
@@ -191,6 +205,28 @@ async def enter_utr(query,context,rid):
     if int(time.time()*1000)>=int(info.get("expires_ms",0)): await patch_request(rid,{"status":"expired"}); await query.answer("Payment session expire ho gaya.",show_alert=True); return
     context.user_data["access_utr_order"]=rid
     await query.message.reply_text(f'{em("utr")} <b>𝐄ɴᴛᴇʀ 𝐘ᴏᴜʀ 𝐔𝐓𝐑 / 𝐑ᴇғᴇʀᴇɴᴄᴇ 𝐍ᴜᴍʙᴇʀ</b>',parse_mode="HTML",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Cancel UTR Entry",callback_data="cancel_deposit_utr")]]))
+async def send_payment_success(bot, user_id, rid, info):
+    amount=int(info["amount"]); balance=int(info.get("new_balance",0)); txn=str(info.get("transaction_id","manual"))
+    text=(f'{em("payment_received")} <b>𝐏ᴀʏᴍᴇɴᴛ 𝐑ᴇᴄᴇɪᴠᴇᴅ · ₹{amount:,}</b>\n\n'
+          f'{em("points_added")} <b>𝐏ᴏɪɴᴛs 𝐀ᴅᴅᴇᴅ:</b> +{amount}\n'
+          f'{em("new_balance")} <b>𝐍ᴇᴡ 𝐁ᴀʟᴀɴᴄᴇ:</b> {balance}\n'
+          f'{em("transaction")} <b>𝐓ʀᴀɴꜱᴀᴄᴛɪᴏɴ 𝐈ᴅ:</b> <code>{html.escape(txn)}</code>')
+    markup=InlineKeyboardMarkup([
+        [InlineKeyboardButton("𝐆ᴇᴛ 𝐈ɴᴠᴏɪᴄᴇ",callback_data=f"access_invoice_{rid}")],
+        [InlineKeyboardButton("𝐁ᴏᴛ 𝐋ɪɴᴋ",url=SECOND_BOT_LINK)],
+    ])
+    await bot.send_message(chat_id=user_id,text=text,parse_mode="HTML",reply_markup=markup)
+async def send_invoice(bot, chat_id, rid, info):
+    from reportlab.lib.pagesizes import A4
+    from reportlab.pdfgen import canvas
+    amount=int(info["amount"]); balance=int(info.get("new_balance",0)); out=BytesIO(); pdf=canvas.Canvas(out,pagesize=A4)
+    pdf.setTitle(f"Payment Invoice {rid}"); pdf.setFont("Helvetica-Bold",20); pdf.drawString(55,780,"PAYMENT RECEIPT")
+    rows=[("Invoice ID",rid),("Payment Status","SUCCESSFUL"),("User ID",str(info.get("user_id",chat_id))),("Amount Received",f"INR {amount:.2f}"),("Top-up Type","Points"),("Points Added",str(amount)),("New Balance",str(balance)),("UPI Transaction ID",str(info.get("transaction_id","manual"))),("Date & Time",datetime.now().strftime("%d-%m-%Y %I:%M:%S %p")),("Payment Method","UPI / verified payment")]
+    y=742
+    for key,value in rows:
+        pdf.setFont("Helvetica-Bold",10); pdf.drawString(55,y,key+":"); pdf.setFont("Helvetica",10); pdf.drawString(205,y,str(value)[:75]); y-=25
+    pdf.showPage(); pdf.save(); out.seek(0); out.name=f"invoice_{rid}.pdf"
+    await bot.send_document(chat_id=chat_id,document=out,caption=f"🧾 Payment Invoice · {rid}")
 async def verify_utr(update,context,utr):
     rid=context.user_data.get("access_utr_order")
     if not rid or not re.fullmatch(r"[A-Z0-9]{8,35}",utr): return
@@ -202,7 +238,10 @@ async def verify_utr(update,context,utr):
         if info.get("mode")=="auto":
             payment=await verify_auto_payment(info,utr); balance=await credit_balance({**info,"_id":rid},payment)
             await patch_request(rid,{"status":"paid","utr":utr,"transaction_id":payment["transaction_id"],"payment_reference":utr,"new_balance":balance,"paid_at":datetime.now(timezone.utc)})
-            await status.edit_text(f'{em("verified")} <b>𝐏ᴀʏᴍᴇɴᴛ 𝐕ᴇʀɪғɪᴇᴅ</b>\n\n₹{info["amount"]:,} Main Bot balance mein add ho gaye.\nNew balance: <code>{balance}</code>\n\nMain Bot: {html.escape(SECOND_BOT_LINK)}',parse_mode="HTML")
+            info.update({"transaction_id":payment["transaction_id"],"new_balance":balance})
+            try: await status.delete()
+            except Exception: pass
+            await send_payment_success(context.bot,update.effective_user.id,rid,info)
         else:
             await patch_request(rid,{"utr":utr,"status":"awaiting_approval"})
             await context.bot.send_message(OWNER_ID,f'🧾 <b>Deposit Approval</b>\nUser: <code>{update.effective_user.id}</code>\nAmount: <b>₹{info["amount"]:,}</b>\nUTR: <code>{html.escape(utr)}</code>\nRequest: <code>{rid}</code>',parse_mode="HTML",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(f'✅ Approve +{info["amount"]}',callback_data=f"access_approve_{rid}"),InlineKeyboardButton("❌ Reject",callback_data=f"access_reject_{rid}")]]))
@@ -214,10 +253,11 @@ async def admin_action(query,context,rid,approve):
     info=await read_request(rid)
     if not info or info.get("status")!="awaiting_approval": await query.answer("Order already closed",show_alert=True); return
     if not approve: await patch_request(rid,{"status":"rejected"}); await query.edit_message_text("❌ Deposit request rejected."); return
-    payment={"payment_reference":info.get("utr",""),"transaction_id":"manual","source":"manual_admin"}; balance=await credit_balance({**info,"_id":rid},payment)
-    await patch_request(rid,{"status":"paid","transaction_id":"manual","payment_reference":info.get("utr",""),"new_balance":balance,"paid_at":datetime.now(timezone.utc)})
+    payment={"payment_reference":info.get("utr",""),"transaction_id":info.get("utr") or "manual","source":"manual_admin"}; balance=await credit_balance({**info,"_id":rid},payment)
+    await patch_request(rid,{"status":"paid","transaction_id":payment["transaction_id"],"payment_reference":info.get("utr",""),"new_balance":balance,"paid_at":datetime.now(timezone.utc)})
     await query.edit_message_text(f'✅ Approved. User credited +₹{info["amount"]:,}. Balance: {balance}')
-    await context.bot.send_message(info["user_id"],f'{em("verified")} <b>𝐏ᴀʏᴍᴇɴᴛ 𝐕ᴇʀɪғɪᴇᴅ</b>\n₹{info["amount"]:,} Main Bot balance mein add ho gaye.\nNew balance: <code>{balance}</code>\n\nMain Bot: {html.escape(SECOND_BOT_LINK)}',parse_mode="HTML")
+    info.update({"transaction_id":payment["transaction_id"],"new_balance":balance})
+    await send_payment_success(context.bot,info["user_id"],rid,info)
 async def callback(update,context):
     q=update.callback_query
     if not q:return
@@ -239,6 +279,10 @@ async def callback(update,context):
         if v=="other": context.user_data["access_custom_mode"]=f"auto:{a}"; low,_=limits(await shared_settings()); await q.edit_message_text(f"➕ <b>Enter Custom Deposit Amount</b>\nMinimum ₹{low:,}; maximum ₹{MAX_DEPOSIT_AMOUNT:,}:",parse_mode="HTML")
         else: await create_request(update,context,"auto",int(v),a)
     elif data.startswith("access_utr_"): await enter_utr(q,context,data.rsplit("_",1)[1])
+    elif data.startswith("access_invoice_"):
+        rid=data.rsplit("_",1)[1]; info=await read_request(rid)
+        if not info or int(info.get("user_id",0))!=q.from_user.id or info.get("status")!="paid": await q.answer("Invoice unavailable.",show_alert=True); return
+        await send_invoice(context.bot,q.from_user.id,rid,info)
     elif data=="cancel_deposit_utr": context.user_data.pop("access_utr_order",None); await q.edit_message_text("UTR entry cancelled.")
     elif data.startswith("access_approve_"): await admin_action(q,context,data.rsplit("_",1)[1],True)
     elif data.startswith("access_reject_"): await admin_action(q,context,data.rsplit("_",1)[1],False)
