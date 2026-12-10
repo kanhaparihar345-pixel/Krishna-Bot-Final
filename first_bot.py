@@ -34,6 +34,12 @@ from telegram.ext import (
     filters,
 )
 
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
 
 ACCESS_BOT_TOKEN = os.getenv("ACCESS_BOT_TOKEN", "").strip()
 MONGO_URI = os.getenv("MONGO_URI", "").strip()
