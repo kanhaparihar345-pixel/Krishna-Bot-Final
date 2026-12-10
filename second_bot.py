@@ -277,6 +277,8 @@ ZERO_POOL_RESCAN_WORKERS = _bounded_env_int(
     "ZERO_POOL_RESCAN_WORKERS", 50, 1, 50)
 # Kept for compatibility; continuous discovery does not wait on this timer.
 FIREBASE_AUTO_SCAN_INTERVAL_SECONDS = 0
+FIREBASE_AUTO_SCAN_ENABLED = os.getenv(
+    "FIREBASE_AUTO_SCAN_ENABLED", "0").strip().lower() in {"1", "true", "yes", "on"}
 OWNER_SCAN_REVIEW_MAX_RECORDS = 1000
 OWNER_SCAN_REVIEW_PAGE_SIZE = 5
 FIREBASE_JSON_DECODE_OFFLOAD_THRESHOLD_BYTES = 64 * 1024
@@ -10428,7 +10430,7 @@ def schedule_next_automatic_scan(delay_seconds: Optional[float] = None) -> None:
     """Ensure the single continuous discovery loop is scheduled."""
     global automatic_scan_next_run_at
     job_queue = automatic_scan_job_queue
-    if application_stopping or job_queue is None:
+    if not FIREBASE_AUTO_SCAN_ENABLED or application_stopping or job_queue is None:
         return
     try:
         if asyncio.get_running_loop().is_closed():
@@ -22816,7 +22818,7 @@ def adaptive_automatic_scan_workers() -> int:
 async def hourly_device_scan_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     """Run a full live scan, then immediately queue the next pass."""
     global automatic_scan_cycle_number, automatic_scan_next_run_at
-    if application_stopping or is_service_paused():
+    if not FIREBASE_AUTO_SCAN_ENABLED or application_stopping or is_service_paused():
         return
     if broadcast_active:
         automatic_scan_next_run_at = None
@@ -22901,6 +22903,9 @@ async def continuous_firebase_scan_job(context: ContextTypes.DEFAULT_TYPE) -> No
     """
     global automatic_scan_cycle_number, automatic_scan_next_run_at
     automatic_scan_next_run_at = None
+    if not FIREBASE_AUTO_SCAN_ENABLED:
+        logger.info("Automatic Firebase scans are disabled; manual scans remain available")
+        return
     while not application_stopping:
         if is_service_paused():
             await asyncio.sleep(0.5)
@@ -22958,6 +22963,9 @@ async def resume_interrupted_scan_job(context: ContextTypes.DEFAULT_TYPE) -> Non
     """Resume one scan that was interrupted by a server/process restart."""
     global scan_recovery_pending, manual_scan_pending, scan_recovery_attempts
     global scan_recovery_exhausted
+    if not FIREBASE_AUTO_SCAN_ENABLED:
+        logger.info("Skipping interrupted Firebase scan recovery because auto-scan is disabled")
+        return
     if not scan_recovery_pending or manual_scan_pending or rescan_lock.locked():
         return
     scan_recovery_pending = False
@@ -23039,34 +23047,35 @@ async def startup_bootstrap_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         job_kwargs={"max_instances": 1, "coalesce": True,
                     "misfire_grace_time": 30},
     )
-    if scan_recovery_pending:
+    if FIREBASE_AUTO_SCAN_ENABLED:
+        if scan_recovery_pending:
+            job_queue.run_once(
+                resume_interrupted_scan_job,
+                when=3.0,
+                name="resume_interrupted_firebase_scan",
+                job_kwargs={"max_instances": 1, "coalesce": True,
+                            "misfire_grace_time": 30},
+            )
+        else:
+            if scan_recovery_exhausted:
+                logger.info(
+                    "Previous scan recovery was exhausted; starting a fresh startup scan")
+            global manual_scan_pending
+            manual_scan_pending = True
+            job_queue.run_once(
+                startup_device_scan_job,
+                when=3.0,
+                name="startup_firebase_scan",
+                job_kwargs={"max_instances": 1, "coalesce": True,
+                            "misfire_grace_time": 60},
+            )
         job_queue.run_once(
-            resume_interrupted_scan_job,
-            when=3.0,
-            name="resume_interrupted_firebase_scan",
+            continuous_firebase_scan_job,
+            when=5.0,
+            name="continuous_firebase_discovery",
             job_kwargs={"max_instances": 1, "coalesce": True,
-                        "misfire_grace_time": 30},
+                        "misfire_grace_time": 120},
         )
-    else:
-        if scan_recovery_exhausted:
-            logger.info(
-                "Previous scan recovery was exhausted; starting a fresh startup scan")
-        global manual_scan_pending
-        manual_scan_pending = True
-        job_queue.run_once(
-            startup_device_scan_job,
-            when=3.0,
-            name="startup_firebase_scan",
-            job_kwargs={"max_instances": 1, "coalesce": True,
-                        "misfire_grace_time": 60},
-        )
-    job_queue.run_once(
-        continuous_firebase_scan_job,
-        when=5.0,
-        name="continuous_firebase_discovery",
-        job_kwargs={"max_instances": 1, "coalesce": True,
-                    "misfire_grace_time": 120},
-    )
     job_queue.run_once(
         event_loop_lag_probe_scheduler_job,
         when=0.5,
