@@ -7,6 +7,8 @@ This repository contains two bot programs:
 
 Both programs use the same MongoDB database. After the admin approves a valid payment in the First Bot, it atomically adds `+100` to the user's `data.users.<telegram_id>.balance` in the `referral_data` document and appends a `kind=admin_add` balance-ledger event. That is the ledger format already recognized by the Second Bot's paid-access checks. An order-id ledger prevents duplicate credit if an approval callback is retried.
 
+The First Bot reads the same `upi_settings` document used by the main wallet, including its `manual_upi_id` and merchant name, and generates the same UPI payment style with the amount locked to exactly ₹100. It does not expose the main bot's larger deposit amounts.
+
 ## Environment
 
 First Bot:
@@ -16,7 +18,7 @@ ACCESS_BOT_TOKEN=<first bot token>
 ACCESS_BOT_ADMIN_ID=<admin Telegram ID>
 MONGO_URI=<shared MongoDB URI>
 MONGO_DB_NAME=krishna_otp_bot
-ACCESS_BOT_UPI_ID=<payment UPI ID>
+ACCESS_BOT_UPI_ID=<optional fallback only; shared MongoDB UPI is preferred>
 ACCESS_BOT_UPI_NAME=Krishna Access
 SECOND_BOT_LINK=https://t.me/KrishnnnaaOtpBot
 ```

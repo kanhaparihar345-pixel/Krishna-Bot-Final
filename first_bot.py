@@ -18,10 +18,12 @@ import html
 import os
 import secrets
 import time
+from io import BytesIO
 from datetime import datetime, timezone
 from typing import Any, Optional
 from urllib.parse import quote
 
+import qrcode
 from motor.motor_asyncio import AsyncIOMotorClient
 from pymongo import ReturnDocument
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -66,6 +68,7 @@ mongo_client = AsyncIOMotorClient(MONGO_URI, maxPoolSize=20, minPoolSize=0)
 db = mongo_client[MONGO_DB_NAME]
 orders = db["access_bot_orders"]
 users = db["users"]
+upi_collection = db["upi_settings"]
 
 
 def admin_keyboard(order_id: str) -> InlineKeyboardMarkup:
@@ -85,21 +88,33 @@ def order_id_for(user_id: int) -> str:
     return f"access_{user_id}_{time.time_ns()}_{secrets.token_hex(4)}"
 
 
-def payment_text(order_id: str) -> str:
+async def load_shared_upi_settings() -> dict[str, Any]:
+    document = await upi_collection.find_one({"_id": "upi_settings"})
+    data = document.get("data", {}) if isinstance(document, dict) else {}
+    if not isinstance(data, dict):
+        data = {}
+    upi_id = str(data.get("manual_upi_id") or data.get("upi_id") or ACCESS_BOT_UPI_ID).strip()
+    upi_name = str(data.get("name") or ACCESS_BOT_UPI_NAME).strip()
+    return {"upi_id": upi_id, "name": upi_name}
+
+
+def payment_text(order_id: str, upi_id: str = "", upi_name: str = "") -> str:
     lines = [
         "<b>Krishna Bot Access</b>",
         "━━━━━━━━━━━━━━━━━━━━",
         f"Amount: <b>₹{ACCESS_AMOUNT}</b>",
         f"Order ID: <code>{html.escape(order_id)}</code>",
     ]
-    if ACCESS_BOT_UPI_ID:
+    upi_id = upi_id or ACCESS_BOT_UPI_ID
+    upi_name = upi_name or ACCESS_BOT_UPI_NAME
+    if upi_id:
         upi_url = (
-            "upi://pay?pa=" + quote(ACCESS_BOT_UPI_ID)
-            + "&pn=" + quote(ACCESS_BOT_UPI_NAME)
+            "upi://pay?pa=" + quote(upi_id)
+            + "&pn=" + quote(upi_name)
             + f"&am={ACCESS_AMOUNT}&cu=INR"
         )
         lines.extend([
-            f"UPI ID: <code>{html.escape(ACCESS_BOT_UPI_ID)}</code>",
+            f"UPI ID: <code>{html.escape(upi_id)}</code>",
             f"UPI link: <a href=\"{html.escape(upi_url, quote=True)}\">Pay ₹{ACCESS_AMOUNT}</a>",
         ])
     else:
@@ -110,6 +125,28 @@ def payment_text(order_id: str) -> str:
         "Verification ke baad ₹100 aapke main bot balance mein add hoga aur main bot ka link milega.",
     ])
     return "\n".join(lines)
+
+
+def build_payment_qr(order_id: str, upi_id: str, upi_name: str) -> BytesIO:
+    uri = (
+        "upi://pay?pa=" + quote(upi_id)
+        + "&pn=" + quote(upi_name)
+        + f"&am={ACCESS_AMOUNT}&cu=INR&tn={quote(order_id)}"
+    )
+    image = qrcode.make(uri)
+    output = BytesIO()
+    image.save(output, format="PNG")
+    output.seek(0)
+    output.name = f"access_payment_{order_id}.png"
+    return output
+
+
+async def send_payment_qr(message: Any, order_id: str, upi_id: str, upi_name: str) -> None:
+    if message and upi_id:
+        await message.reply_photo(
+            photo=build_payment_qr(order_id, upi_id, upi_name),
+            caption=f"Pay exactly ₹{ACCESS_AMOUNT} using this UPI QR, then send the UTR.",
+        )
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -127,7 +164,12 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             )
         else:
             await update.effective_message.reply_text(
-                payment_text(str(latest["_id"])), parse_mode="HTML"
+                payment_text(
+                    str(latest["_id"]),
+                    str(latest.get("upi_id", "")),
+                    str(latest.get("upi_name", "")),
+                ),
+                parse_mode="HTML",
             )
         return
     await update.effective_message.reply_text(
@@ -146,20 +188,33 @@ async def create_access_order(query: Any) -> None:
     )
     if existing:
         await query.edit_message_text(
-            payment_text(str(existing["_id"])), parse_mode="HTML"
+            payment_text(
+                str(existing["_id"]),
+                str(existing.get("upi_id", "")),
+                str(existing.get("upi_name", "")),
+            ),
+            parse_mode="HTML",
         )
         return
     order_id = order_id_for(int(user.id))
+    payment_settings = await load_shared_upi_settings()
     await orders.insert_one({
         "_id": order_id,
         "user_id": int(user.id),
         "username": user.username or "",
         "first_name": user.first_name or "",
         "amount": ACCESS_AMOUNT,
+        "upi_id": payment_settings["upi_id"],
+        "upi_name": payment_settings["name"],
         "status": "awaiting_utr",
         "created_at": datetime.now(timezone.utc),
     })
-    await query.edit_message_text(payment_text(order_id), parse_mode="HTML")
+    await query.edit_message_text(
+        payment_text(order_id, payment_settings["upi_id"], payment_settings["name"]),
+        parse_mode="HTML",
+    )
+    await send_payment_qr(
+        query.message, order_id, payment_settings["upi_id"], payment_settings["name"])
 
 
 async def handle_user_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
