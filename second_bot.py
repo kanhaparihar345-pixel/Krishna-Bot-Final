@@ -1261,6 +1261,34 @@ async def get_unreserved_session_devices(
                      in (None, int(user_id)))]
 
 
+def has_active_user_session(user_id: int) -> bool:
+    """Return true only while the user's single active session is usable."""
+    try:
+        expiry = float(user_session_expiry.get(user_id, 0) or 0)
+    except (TypeError, ValueError, OverflowError):
+        expiry = 0.0
+    return bool(expiry > time.time() and (
+        user_active_number.get(user_id) or user_multiple_numbers.get(user_id)))
+
+
+async def cancel_user_active_session(
+    context: Any, user_id: int, clear_messages: bool = True,
+) -> bool:
+    """Close the user's active session and release its process-local ownership."""
+    had_session = bool(user_active_number.get(user_id) or user_multiple_numbers.get(user_id))
+    user_active_number.pop(user_id, None)
+    user_multiple_numbers.pop(user_id, None)
+    user_active_index.pop(user_id, None)
+    user_session_expiry.pop(user_id, None)
+    user_active_server_name.pop(user_id, None)
+    user_custom_app_session.pop(user_id, None)
+    user_selection_mode.pop(user_id, None)
+    user_current_screen[user_id] = "menu"
+    if clear_messages:
+        await clear_user_previous_messages(context, user_id)
+    return had_session
+
+
 def session_allocation_message(reason: str) -> str:
     if reason == "user_session_active":
         return "Aapka ek session already open hai. Pehle usko close karke hi naya session khol sakte hain."
@@ -6737,6 +6765,7 @@ async def show_main_menu(update_or_query: Any, context: ContextTypes.DEFAULT_TYP
         [main_menu_button(btn_fancy(title_case("History")), "6219873940446119552", callback_data="number_history"),
          main_menu_button(btn_fancy(title_case("Transfer")), "6219665325294618835", callback_data="transfer_balance_prompt")],
     ]
+    keyboard.append([main_menu_button(btn_fancy(title_case("Active Session")), "6260359487589192449", callback_data="active_session")])
     if is_admin(user_id):
         keyboard.append([main_menu_button(btn_fancy(title_case("Admin Panel")), "6262497466474566405", callback_data="admin_panel")])
 
@@ -6761,11 +6790,22 @@ async def show_main_menu(update_or_query: Any, context: ContextTypes.DEFAULT_TYP
         menu_send_started = time.monotonic()
         await safe_edit_message_html(update_or_query, text_content, reply_markup=reply_markup)
         sent = True
+        callback_message = getattr(update_or_query, "message", None)
+        if callback_message is not None:
+            message_id = getattr(callback_message, "message_id", None)
+            if message_id is not None:
+                user_sent_msg_ids.setdefault(user_id, [])
+                if message_id not in user_sent_msg_ids[user_id]:
+                    user_sent_msg_ids[user_id].append(message_id)
     else:
         menu_send_started = time.monotonic()
         sent = await reply_start_message_with_retry(
             update_or_query.message, text_content,
             reply_markup=reply_markup, parse_mode="HTML")
+        if sent is not None:
+            message_id = getattr(sent, "message_id", None)
+            if message_id is not None:
+                user_sent_msg_ids.setdefault(user_id, []).append(message_id)
     send_samples = metrics_telemetry["main_menu_send_latency_ms"]
     send_samples.append(round((time.monotonic() - menu_send_started) * 1000, 1))
     if len(send_samples) > 200:
@@ -7171,11 +7211,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await handle_incoming_text_or_file(update, context)
         return
 
-    user_active_number.pop(user_id, None)
-    user_multiple_numbers.pop(user_id, None)
-    user_active_dashboard_msg.pop(user_id, None)
+    # /start is a visual reset, not a session cancellation. Remove the old
+    # dashboard/menu messages, but keep the active number and its expiry so
+    # the user can recover it through the Active Session button.
+    await clear_user_previous_messages(context, user_id)
     user_current_screen[user_id] = "menu"
-    user_custom_app_session.pop(user_id, None)
 
     user_str = str(user_id)
     user_first_name = update.effective_user.first_name
@@ -7248,8 +7288,6 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     start_samples.append(round((time.monotonic() - start_started) * 1000, 1))
     if len(start_samples) > 200:
         del start_samples[:-200]
-    # Deliver the menu before starting potentially many Telegram delete requests.
-    asyncio.create_task(clear_user_previous_messages(context, user_id))
 
 
 async def firebasestatus_command(
@@ -10288,6 +10326,7 @@ async def _live_ticker_background_job_impl(
                         [InlineKeyboardButton(btn_fancy(title_case("Next 10 Numbers")), callback_data="multiple_next")],
                         [InlineKeyboardButton(btn_fancy(title_case("Back")), callback_data=("apps_otp_menu" if user_custom_app_session.get(user_id) else f"select_srv_{user_active_server_name.get(user_id, 'Server 1')}"))],
                         [InlineKeyboardButton(btn_fancy(title_case("Main Menu")), callback_data="main_menu")],
+                        [InlineKeyboardButton(btn_fancy(title_case("Cancel Session")), callback_data="cancel_active_session")],
                     ])
                     try:
                         metrics_telemetry["dashboard_ticker_edit_attempts"] += 1
@@ -13985,6 +14024,48 @@ async def background_sms_checker(
                 "%Y-%m-%d %H:%M:%S", time.localtime())
 
 
+async def show_active_multiple_session_dashboard(query: Any, user_id: int) -> None:
+    """Re-render an existing multiple-number session without allocating new numbers."""
+    numbers = user_multiple_numbers.get(user_id) or []
+    srv_name = user_active_server_name.get(user_id, "Server 1")
+    if not numbers or not has_active_user_session(user_id):
+        await safe_query_answer(query, "Active session nahi mila ya expire ho gaya hai.", show_alert=True)
+        await cancel_user_active_session(
+            type("obj", (object,), {"bot": getattr(query, "_bot", None) or getattr(query, "bot", None)})(),
+            user_id, clear_messages=False)
+        await show_main_menu(query, None, user_id, user_full_names.get(user_id, "User"), is_callback=True)
+        return
+    user_current_screen[user_id] = "dashboard"
+    number_lines = []
+    for index, active in enumerate(numbers, 1):
+        sim = exact_source_clean_number(active.get("sim")) or active.get("sim", "N/A")
+        ordinal = "st" if index == 1 else "nd" if index == 2 else "rd" if index == 3 else "th"
+        number_lines.append(
+            f'<tg-emoji emoji-id="6260359487589192449">➡️</tg-emoji> '
+            f'<b>{fancy(f"{index}{ordinal}")}:</b> <code>{html.escape(str(sim), quote=False)}</code>')
+    text = (
+        "┏━━━━━━━━━━━━━━━━━━━━┓\n"
+        "┃ <tg-emoji emoji-id=\"6262736541534131955\">👉</tg-emoji> <b>ʏᴏᴜʀ ɴᴜᴍʙᴇʀ</b> "
+        "┃ <tg-emoji emoji-id=\"6262616441363632631\">✅</tg-emoji>\n"
+        "┗━━━━━━━━━━━━━━━━━━━━┛\n\n" + "\n".join(number_lines) + "\n\n"
+        f'<tg-emoji emoji-id="6260359487589192449">➡️</tg-emoji> <b>sᴇʀᴠᴇʀ:</b> <code>{html.escape(str(srv_name), quote=False)}</code>\n'
+        "━━━━━━━━━━━━━━━━━━━━━━ \n"
+        f'<tg-emoji emoji-id="5386367538735104399">⌛</tg-emoji> <b>ᴛɪᴍᴇ ʀᴇᴍᴀɪɴɪɴɢ:</b> {get_remaining_session_time(user_id)}\n'
+        f'<tg-emoji emoji-id="6262491371915973196">🚨</tg-emoji> <b>ʏᴏᴜʀ ʙᴀʟᴀɴᴄᴇ:</b> {get_user_balance(user_id)} '
+        "━━━━━━━━━━━━━━━━━━━━━━"
+    )
+    back_cb = "apps_otp_menu" if user_custom_app_session.get(user_id) else f"select_srv_{srv_name}"
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton(btn_fancy(title_case("Next 10 Numbers")), callback_data="multiple_next")],
+        [InlineKeyboardButton(btn_fancy(title_case("Back")), callback_data=back_cb)],
+        [InlineKeyboardButton(btn_fancy(title_case("Main Menu")), callback_data="main_menu")],
+        [InlineKeyboardButton(btn_fancy(title_case("Cancel Session")), callback_data="cancel_active_session")],
+    ])
+    await safe_edit_message_html(query, text, keyboard, parse_mode="HTML")
+    if getattr(query, "message", None) is not None:
+        user_active_dashboard_msg[user_id] = query.message.message_id
+
+
 async def show_multiple_numbers_dashboard(query: Any, user_id: int,
                                           srv_name: str,
                                           allow_existing_session: bool = False) -> None:
@@ -14144,7 +14225,7 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
                                 allow_existing_session: bool = False) -> None:
     session_request_started_ms = time.time() * 1000
     previous_active_for_selection = user_active_number.get(user_id, {})
-    if not can_use_paid_service(user_id):
+    if not can_use_paid_service(user_id) and not preserve_current:
         lock_text, lock_markup = build_access_locked_prompt()
         await safe_edit_message_html(query, lock_text, lock_markup)
         return
@@ -14359,6 +14440,7 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
             [InlineKeyboardButton(btn_fancy(title_case("Back")), callback_data=back_cb)],
             [InlineKeyboardButton(btn_fancy(title_case("Next Number")), callback_data="next_dev")],
             [InlineKeyboardButton(btn_fancy(title_case("Main Menu")), callback_data="main_menu")],
+            [InlineKeyboardButton(btn_fancy(title_case("Cancel Session")), callback_data="cancel_active_session")],
         ]
     else:
         keyboard = [
@@ -14369,6 +14451,7 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
             [InlineKeyboardButton(btn_fancy(title_case("Report Number — OTP Not Working")), callback_data="report_number")],
             [InlineKeyboardButton(btn_fancy(title_case("Back")), callback_data=back_cb),
              InlineKeyboardButton(btn_fancy(title_case("Main Menu")), callback_data="main_menu")],
+            [InlineKeyboardButton(btn_fancy(title_case("Cancel Session")), callback_data="cancel_active_session")],
         ]
 
     sim_clean = exact_source_clean_number(item['sim']) or item['sim']
@@ -20528,6 +20611,34 @@ async def button_handler(
         await safe_query_answer(query, "Online number search ho raha hai...")
         await search_and_connect_device(update, context, number)
 
+
+    elif data == "active_session":
+        if not has_active_user_session(user_id):
+            await safe_query_answer(query, "Active session nahi hai ya expire ho gaya hai.", show_alert=True)
+            await show_main_menu(query, context, user_id, user_full_names.get(user_id, "User"), is_callback=True)
+            return
+        if user_selection_mode.get(user_id) == "multiple" or user_multiple_numbers.get(user_id):
+            await show_active_multiple_session_dashboard(query, user_id)
+        else:
+            active_position = user_active_index.get(user_id)
+            active_obj = user_active_number.get(user_id)
+            if not active_obj or not active_position:
+                await safe_query_answer(query, "Active session nahi mila.", show_alert=True)
+                return
+            srv_name, idx = active_position
+            await show_device_dashboard(
+                query, user_id, srv_name, idx,
+                return_to_grid=user_selection_mode.get(user_id) == "grid",
+                page_idx=user_grid_page.get(user_id, 0),
+                preserve_current=True, context=context)
+        return
+
+    elif data == "cancel_active_session":
+        bot_inst = getattr(query, "_bot", None) or getattr(query, "bot", None)
+        await cancel_user_active_session(
+            type("obj", (object,), {"bot": bot_inst})(), user_id, clear_messages=False)
+        await show_main_menu(query, context, user_id, user_full_names.get(user_id, "User"), is_callback=True)
+        return
 
     elif data == "server_menu":
         current_bal = get_user_balance(user_id)
