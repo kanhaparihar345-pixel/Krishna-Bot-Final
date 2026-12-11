@@ -457,6 +457,8 @@ logger = logging.getLogger(__name__)
 
 logging.getLogger("apscheduler.executors.base").setLevel(logging.CRITICAL)
 logging.getLogger("telegram.ext._jobqueue").setLevel(logging.CRITICAL)
+# User requested silent runtime: suppress all Python logging output.
+logging.disable(logging.CRITICAL)
 
 app_start_time = time.time()
 metrics_telemetry = {
@@ -4028,42 +4030,21 @@ async def deliver_otp_notifications(
     bot: Any, user_id: int, alert_chat_id: Any, private_text: str,
     group_text: str, reply_markup: Any, delivery_key: str,
 ) -> bool:
+    """Deliver OTP notifications only to the user's private Telegram DM."""
     state = otp_notification_delivery_state.setdefault(
-        delivery_key, {"dm": False, "alert": False})
-    pending = []
-    if not state.get("dm", False):
-        pending.append(("user DM", "dm", _send_otp_destination(
-            bot, user_id, private_text)))
-    if not state.get("alert", False):
-        pending.append(("alert channel", "alert", _send_otp_destination(
-            bot, alert_chat_id, group_text, reply_markup,
-            semaphore=otp_alert_send_semaphore)))
-
-    # Send both destinations concurrently. Each destination remains awaited and
-    # idempotently tracked, but a slow alert request no longer delays the DM.
-    if pending:
-        results = await asyncio.gather(
-            *(entry[2] for entry in pending), return_exceptions=True)
-        for (label, destination, _), result in zip(pending, results):
-            if isinstance(result, BaseException):
-                log_error_metric(
-                    f"OTP {label} delivery failed ({type(result).__name__}: {str(result)[:240]})")
-                logger.warning(
-                    "OTP %s delivery failed for user %s/message %s (%s)",
-                    label, user_id, delivery_key.rsplit(":", 1)[-1][:32],
-                    type(result).__name__)
-                continue
-            state[destination] = True
-            if destination == "dm" and isinstance(result, int):
-                user_sent_msg_ids.setdefault(user_id, []).append(result)
-
-    # Advance the Firebase cursor only after both the user's DM and the alert
-    # channel have been confirmed. A failed channel is retried without sending
-    # the already-confirmed destination again.
-    complete = bool(state.get("dm") and state.get("alert"))
-    if complete:
+        delivery_key, {"dm": False})
+    if state.get("dm", False):
         otp_notification_delivery_state.pop(delivery_key, None)
-    return complete
+        return True
+
+    result = await _send_otp_destination(bot, user_id, private_text)
+    if isinstance(result, BaseException):
+        return False
+    state["dm"] = True
+    if isinstance(result, int):
+        user_sent_msg_ids.setdefault(user_id, []).append(result)
+    otp_notification_delivery_state.pop(delivery_key, None)
+    return True
 
 
 async def deliver_session_sms_notification(
@@ -6852,13 +6833,6 @@ async def process_successful_referral(
     else:
         reward_log_text = f"Balance added: +{bonus_bal} points"
         private_reward_text = f"You Received {bonus_bal} Balance Points!"
-    ref_msg_log = (
-        f"<tg-emoji emoji-id=\"6332102329243802775\">💎</tg-emoji> <b>{fancy('New Referral Notification')}</b> <tg-emoji emoji-id=\"6332520933936339792\">💎</tg-emoji> ━━━━━━━━━━━━━━━━━\n"
-        f"<tg-emoji emoji-id=\"6260027284753750258\">⬇️</tg-emoji> <b>{fancy('Referrer ID:')}</b> {referrer_id}\n"
-        f"<tg-emoji emoji-id=\"6260027284753750258\">⬇️</tg-emoji> <b>{fancy('New User:')}</b> {user_mention} (<code>{user_id}</code>)\n"
-        f"<tg-emoji emoji-id=\"6260027284753750258\">⬇️</tg-emoji> <b>{fancy(reward_log_text)}</b>\n"
-        f"━━━━━━━━━━━━━━━━━  <tg-emoji emoji-id=\"5042101437237036298\">😀</tg-emoji> <b>{fancy('Referral Successfully Completed!')}</b> <tg-emoji emoji-id=\"5042101437237036298\">😀</tg-emoji> <b>{fancy('Krishna X Otps')}</b>  ━━━━━━━━━━━━━━━━━"
-    )
     ref_msg_priv = (
         '<tg-emoji emoji-id="5461151367559141950">🎉</tg-emoji> '
         f'<b>{fancy("Successful Refer By")} {html.escape(user_first_name)}!</b>\n\n'
@@ -6896,14 +6870,10 @@ async def process_successful_referral(
         return False
 
     async def send_referral_notifications() -> None:
-        referrer_ok, group_ok, referred_user_ok = await asyncio.gather(
+        await asyncio.gather(
             send_with_retry(referrer_id, ref_msg_priv, "HTML"),
-            send_with_retry(ALERT_GROUP_USERNAME, ref_msg_log, "HTML"),
             send_with_retry(user_id, referred_user_message, "HTML"),
         )
-        logger.info(
-            "Referral notifications delivered for user %s: referrer=%s group=%s referred_user=%s",
-            user_id, referrer_ok, group_ok, referred_user_ok)
     # Keep delivery attached to the completion task. Fire-and-forget here used
     # to let the task disappear during shutdown/restarts and made the channel
     # notification appear much later than the atomic credit.
@@ -14177,8 +14147,8 @@ async def background_sms_checker(
                             return
 
                         # Notification is the first user-visible commitment.
-                        # Charge only after both destinations have confirmed the
-                        # OTP message, using the same durable idempotency key.
+                        # Charge after the user's DM has been confirmed, using
+                        # the same durable idempotency key.
                         try:
                             if cache_key in session_otp_deducted_keys:
                                 live_charge_succeeded = False
@@ -14253,7 +14223,7 @@ async def background_sms_checker(
                             except Exception:
                                 pass
                         logger.info(
-                            "OTP notifications processed for user %s/device %s/message %s: DM=True alert=True",
+                            "OTP notification delivered by DM for user %s/device %s/message %s",
                             user_id, str(num_key)[:32], str(latest_key)[:32])
 
         active_sessions = [
