@@ -15,7 +15,7 @@ try:
 except ImportError:
     pass
 
-PAYMENT_SESSION_SECONDS = 300
+PAYMENT_SESSION_SECONDS = 180
 NOBELOTS_API_BASE = "https://famapp.nobelots.cv"
 DEFAULT_MINIMUM_DEPOSIT = 50
 DEFAULT_DEPOSIT_PRESETS = (50, 100, 500)
@@ -116,7 +116,7 @@ def amount_keyboard(amounts, prefix):
     return InlineKeyboardMarkup(rows)
 
 def payment_keyboard(request_id):
-    return InlineKeyboardMarkup([[InlineKeyboardButton("Enter UTR", callback_data=f"access_utr_{request_id}")],[InlineKeyboardButton("Cancel Payment", callback_data=f"access_cancel_{request_id}")]])
+    return InlineKeyboardMarkup([[InlineKeyboardButton("Enter UTR / Send Screenshot", callback_data=f"access_utr_{request_id}")],[InlineKeyboardButton("Cancel Payment", callback_data=f"access_cancel_{request_id}")]])
 
 async def save_request(request_id, info):
     result = await deposit_collection.update_one({"_id":"deposit_requests",f"data.{request_id}":{"$exists":False}}, {"$set":{f"data.{request_id}":info}}, upsert=True)
@@ -286,6 +286,9 @@ async def create_request(update,context,mode,amount,account=0):
         await _create_request_locked(update, context, mode, amount, account)
 
 async def _create_request_locked(update,context,mode,amount,account=0):
+    if context.job_queue is None:
+        await update.effective_message.reply_text("Payment timer unavailable. Admin ko python-telegram-bot[job-queue] enable karna hoga; abhi payment QR generate nahi kiya.")
+        return
     minimum,_=limits(await shared_settings())
     if not minimum<=amount<=MAX_DEPOSIT_AMOUNT: await update.effective_message.reply_text(f"Minimum ₹{minimum:,}; maximum ₹{MAX_DEPOSIT_AMOUNT:,}."); return
     if await active_request(update.effective_user.id): await update.effective_message.reply_text("Aapka payment session pehle se active hai. Existing QR par payment karein ya cancel/expire hone dein."); return
@@ -298,7 +301,7 @@ async def _create_request_locked(update,context,mode,amount,account=0):
         if not upi: await update.effective_message.reply_text("Manual UPI abhi configured nahi hai."); return
         uri=f"upi://pay?pa={quote(upi)}&pn={quote(str(settings.get('name','Krishna Store')))}&am={amount}&cu=INR"; image=qrcode.make(uri); out=BytesIO(); image.save(out,format="PNG"); qr_bytes=out.getvalue(); method="Manual"
     created=int(time.time()*1000)
-    caption=(f'{em("upi")} <b>𝐔𝐏𝐈 𝐃ᴇᴘᴏꜱɪᴛ</b>\n\n{em("field")} <b>𝐑ᴇǫᴜᴇsᴛ 𝐈ᴅ:</b> <code>{rid}</code>\n{em("field")} <b>𝐀ᴍᴏᴜɴᴛ:</b> <b>₹{amount:,} ~ {amount:,} points</b>\n{em("field")} <b>𝐌ᴇᴛʜᴏᴅ:</b> {html.escape(method)}\n{em("field")} <b>𝐔𝐏𝐈:</b> <code>{html.escape(upi)}</code>\n{em("field")} <b>𝐓ɪᴍᴇ 𝐋ᴇғᴛ:</b> <b>05:00</b>\n\n{em("scan")} <b>𝐒ᴄᴀɴ 𝐓ʜᴇ 𝐐𝐑 𝐂ᴏᴅᴇ 𝐀ɴᴅ 𝐂ᴏᴍᴘʟᴇᴛᴇ 𝐘ᴏᴜʀ 𝐏ᴀʏᴍᴇɴᴛ.</b>\n{em("warning")} <b>𝐏ᴀʏᴍᴇɴᴛ 𝐊ᴇ 𝐁ᴀᴀᴅ 𝐄ɴᴛᴇʀ 𝐔𝐓𝐑 𝐃ᴀʙᴀʏᴇɪɴ.</b>\n{em("warning")} <b>𝐂ᴏᴍᴘʟᴇᴛᴇ 𝐏ᴀʏᴍᴇɴᴛ 𝐖ɪᴛʜɪɴ 𝐓ʜᴇ 𝐓ɪᴍᴇ 𝐋ɪᴍɪᴛ.</b>')
+    caption=(f'{em("upi")} <b>𝐔𝐏𝐈 𝐃ᴇᴘᴏꜱɪᴛ</b>\n\n{em("field")} <b>𝐑ᴇǫᴜᴇsᴛ 𝐈ᴅ:</b> <code>{rid}</code>\n{em("field")} <b>𝐀ᴍᴏᴜɴᴛ:</b> <b>₹{amount:,} ~ {amount:,} points</b>\n{em("field")} <b>𝐌ᴇᴛʜᴏᴅ:</b> {html.escape(method)}\n{em("field")} <b>𝐔𝐏𝐈:</b> <code>{html.escape(upi)}</code>\n{em("field")} <b>𝐓ɪᴍᴇ 𝐋ᴇғᴛ:</b> <b>03:00</b>\n\n{em("scan")} <b>𝐒ᴄᴀɴ 𝐓ʜᴇ 𝐐𝐑 𝐂ᴏᴅᴇ 𝐀ɴᴅ 𝐂ᴏᴍᴘʟᴇᴛᴇ 𝐘ᴏᴜʀ 𝐏ᴀʏᴍᴇɴᴛ.</b>\n{em("warning")} <b>𝐏ᴀʏᴍᴇɴᴛ 𝐊ᴇ 𝐁ᴀᴀᴅ 𝐔𝐓𝐑 𝐘ᴀ 𝐏ᴀʏᴍᴇɴᴛ 𝐒ᴄʀᴇᴇɴsʜᴏᴛ 𝐒ᴜʙᴍɪᴛ 𝐊ᴀʀᴇɪɴ.</b>\n{em("warning")} <b>𝐂ᴏᴍᴘʟᴇᴛᴇ 𝐏ᴀʏᴍᴇɴᴛ 𝐖ɪᴛʜɪɴ 𝐓ʜᴇ 𝐓ɪᴍᴇ 𝐋ɪᴍɪᴛ.</b>')
     info={"user_id":update.effective_user.id,"username":update.effective_user.username or "","first_name":update.effective_user.first_name or "","amount":amount,"status":"pending","mode":mode,"created_ms":created,"expires_ms":created+PAYMENT_SESSION_SECONDS*1000,"provider_transaction_id":txn,"provider_account":account if mode=="auto" else None,"autopay_upi_id":upi if mode=="auto" else "","upi_id":upi,"topup_type":"points","time_minutes":0,"time_hours":0,"chat_id":update.effective_chat.id,"caption_template":caption}
     photo=BytesIO(qr_bytes); photo.name=f"payment_{rid}.png"; sent=await update.effective_message.reply_photo(photo=photo,caption=caption,parse_mode="HTML",reply_markup=payment_keyboard(rid)); info["message_id"]=sent.message_id
     try: await save_request(rid,info)
@@ -307,6 +310,11 @@ async def _create_request_locked(update,context,mode,amount,account=0):
         except Exception: pass
         await update.effective_message.reply_text("Payment request save nahi hua; is QR par payment na karein. Dobara try karein."); return
     context.user_data["access_utr_order"]=rid
+    context.job_queue.run_repeating(
+        payment_countdown_job, interval=10.0, first=1.0,
+        data=rid, name=f"payment_countdown_{rid}",
+        job_kwargs={"max_instances": 1, "coalesce": True, "misfire_grace_time": 20},
+    )
 
 async def show_methods(query):
     settings=await shared_upi(); rows=[]
@@ -314,6 +322,40 @@ async def show_methods(query):
     if manual_upi(settings): rows.append([InlineKeyboardButton("𝐌ᴀɴᴜᴀʟ 𝐃ᴇᴘᴏꜱɪᴛ",callback_data="access_manual")])
     rows.append([InlineKeyboardButton("Main Menu",callback_data="access_home")])
     await query.edit_message_text(method_prompt(),parse_mode="HTML",reply_markup=InlineKeyboardMarkup(rows))
+
+async def payment_countdown_job(context):
+    rid = str(context.job.data)
+    info = await read_request(rid)
+    if not info or info.get("status") != "pending":
+        context.job.schedule_removal()
+        return
+    remaining_ms = int(info.get("expires_ms", 0)) - int(time.time() * 1000)
+    if remaining_ms <= 0:
+        await patch_request(rid, {"status": "expired", "expired_at": datetime.now(timezone.utc)})
+        caption = str(info.get("caption_template", "Payment session expired.")).replace(
+            "03:00", "00:00", 1) + "\n\n⌛ Payment session expired. Please create a new request."
+        try:
+            await context.bot.edit_message_caption(
+                chat_id=int(info.get("chat_id", info["user_id"])),
+                message_id=int(info["message_id"]), caption=caption,
+                parse_mode="HTML", reply_markup=None,
+            )
+        except Exception:
+            pass
+        context.job.schedule_removal()
+        return
+    seconds_left = (remaining_ms + 999) // 1000
+    minutes, seconds = divmod(seconds_left, 60)
+    caption = str(info.get("caption_template", "")).replace(
+        "03:00", f"{minutes:02d}:{seconds:02d}", 1)
+    try:
+        await context.bot.edit_message_caption(
+            chat_id=int(info.get("chat_id", info["user_id"])),
+            message_id=int(info["message_id"]), caption=caption,
+            parse_mode="HTML", reply_markup=payment_keyboard(rid),
+        )
+    except Exception:
+        pass
 async def show_amounts(query,prefix):
     minimum,amounts=limits(await shared_settings()); amounts=amounts or [minimum]
     await query.edit_message_text(amount_prompt()+f'\n\n{em("field")} <b>𝐌ɪɴɪᴍᴜᴍ 𝐃ᴇᴘᴏꜱɪᴛ: ₹{minimum:,}</b>',parse_mode="HTML",reply_markup=amount_keyboard(amounts,prefix))
@@ -322,7 +364,7 @@ async def enter_utr(query,context,rid):
     if not info or int(info.get("user_id",0))!=query.from_user.id or info.get("status")!="pending": await query.answer("Payment session nahi mila ya band hai.",show_alert=True); return
     if int(time.time()*1000)>=int(info.get("expires_ms",0)): await patch_request(rid,{"status":"expired"}); await query.answer("Payment session expire ho gaya.",show_alert=True); return
     context.user_data["access_utr_order"]=rid
-    await query.message.reply_text(f'{em("utr")} <b>𝐄ɴᴛᴇʀ 𝐘ᴏᴜʀ 𝐔𝐓𝐑 / 𝐑ᴇғᴇʀᴇɴᴄᴇ 𝐍ᴜᴍʙᴇʀ</b>',parse_mode="HTML",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Cancel UTR Entry",callback_data="cancel_deposit_utr")]]))
+    await query.message.reply_text(f'{em("utr")} <b>𝐒ᴇɴᴅ 𝐘ᴏᴜʀ 𝐔𝐓𝐑 𝐎ʀ 𝐏ᴀʏᴍᴇɴᴛ 𝐒ᴄʀᴇᴇɴsʜᴏᴛ</b>',parse_mode="HTML",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Cancel Submission",callback_data="cancel_deposit_utr")]]))
 async def send_payment_success(bot, user_id, rid, info):
     amount=int(info["amount"]); balance=int(info.get("new_balance",0)); txn=str(info.get("transaction_id","manual"))
     text=(f'{em("payment_received")} <b>𝐏ᴀʏᴍᴇɴᴛ 𝐑ᴇᴄᴇɪᴠᴇᴅ · ₹{amount:,}</b>\n\n'
@@ -367,14 +409,81 @@ async def verify_utr(update,context,utr):
             await status.edit_text("✅ UTR receive ho gaya. Admin verification ke baad balance add hoga.")
     except Exception: await status.edit_text("⚠️ Payment verify nahi hui. UTR/payment details check karke active session mein dobara try karein.")
     context.user_data.pop("access_utr_order",None)
+
+async def photo_handler(update, context):
+    message = update.effective_message
+    rid = context.user_data.get("access_utr_order")
+    if not message or not rid:
+        if message:
+            await message.reply_text("Pehle active manual payment request par ‘Enter UTR / Send Screenshot’ dabayein.")
+        return
+    info = await read_request(rid)
+    if not info or int(info.get("user_id", 0)) != update.effective_user.id or info.get("status") != "pending":
+        context.user_data.pop("access_utr_order", None)
+        await message.reply_text("Payment session active nahi hai. Naya manual request banayein.")
+        return
+    if info.get("mode") != "manual":
+        await message.reply_text("Screenshot submission sirf manual payment ke liye hai. Auto payment mein UTR bhejein.")
+        return
+    if int(time.time() * 1000) >= int(info.get("expires_ms", 0)):
+        await patch_request(rid, {"status": "expired", "expired_at": datetime.now(timezone.utc)})
+        context.user_data.pop("access_utr_order", None)
+        await message.reply_text("Payment session expire ho gaya. Naya manual request banayein.")
+        return
+    if message.photo:
+        file_id = message.photo[-1].file_id
+    elif message.document and (message.document.mime_type or "").startswith("image/"):
+        file_id = message.document.file_id
+    else:
+        await message.reply_text("Kripya payment ka screenshot/photo bhejein.")
+        return
+
+    await patch_request(rid, {
+        "status": "awaiting_approval", "proof_file_id": file_id,
+        "proof_type": "photo", "proof_submitted_at": datetime.now(timezone.utc),
+    })
+    admin_caption = (
+        f'🧾 <b>Manual Deposit Screenshot</b>\n'
+        f'User: <code>{int(info["user_id"])}</code>\n'
+        f'Amount: <b>₹{int(info["amount"]):,}</b>\n'
+        f'Request: <code>{html.escape(str(rid))}</code>\n'
+        f'UPI: <code>{html.escape(str(info.get("upi_id", "")))}</code>'
+    )
+    buttons = InlineKeyboardMarkup([[InlineKeyboardButton(f'✅ Approve +{int(info["amount"])}', callback_data=f"access_approve_{rid}"), InlineKeyboardButton("❌ Reject", callback_data=f"access_reject_{rid}")]])
+    try:
+        await context.bot.send_photo(
+            chat_id=OWNER_ID, photo=file_id, caption=admin_caption,
+            parse_mode="HTML", reply_markup=buttons,
+        )
+    except Exception:
+        await patch_request(rid, {"status": "pending", "proof_file_id": None, "proof_type": None})
+        await message.reply_text("Screenshot admin tak nahi pahunchi. Thodi der baad dobara bhejein.")
+        return
+    context.user_data.pop("access_utr_order", None)
+    await message.reply_text("✅ Screenshot admin ko bhej di. Verification ke baad balance add hoga.")
+
+async def update_admin_review_message(query, text):
+    if query.message and query.message.photo:
+        await query.edit_message_caption(caption=text, reply_markup=None)
+    else:
+        await query.edit_message_text(text=text, reply_markup=None)
+
 async def admin_action(query,context,rid,approve):
     if query.from_user.id!=OWNER_ID: await query.answer("Admin only",show_alert=True); return
     info=await read_request(rid)
     if not info or info.get("status")!="awaiting_approval": await query.answer("Order already closed",show_alert=True); return
-    if not approve: await patch_request(rid,{"status":"rejected"}); await query.edit_message_text("❌ Deposit request rejected."); return
-    payment={"payment_reference":info.get("utr",""),"transaction_id":info.get("utr") or "manual","source":"manual_admin"}; balance=await credit_balance({**info,"_id":rid},payment)
-    await patch_request(rid,{"status":"paid","transaction_id":payment["transaction_id"],"payment_reference":info.get("utr",""),"new_balance":balance,"paid_at":datetime.now(timezone.utc)})
-    await query.edit_message_text(f'✅ Approved. User credited +₹{info["amount"]:,}. Balance: {balance}')
+    if not approve:
+        await patch_request(rid,{"status":"rejected"})
+        await update_admin_review_message(query,"❌ Deposit request rejected.")
+        return
+    utr = str(info.get("utr", "")).strip()
+    if not utr and not info.get("proof_file_id"):
+        await query.answer("No UTR or payment screenshot was submitted.", show_alert=True)
+        return
+    reference = utr or f"PHOTO-{rid}"
+    payment={"payment_reference":reference,"transaction_id":reference,"source":"manual_admin"}; balance=await credit_balance({**info,"_id":rid},payment)
+    await patch_request(rid,{"status":"paid","transaction_id":payment["transaction_id"],"payment_reference":reference,"new_balance":balance,"paid_at":datetime.now(timezone.utc)})
+    await update_admin_review_message(query,f'✅ Approved. User credited +₹{info["amount"]:,}. Balance: {balance}')
     info.update({"transaction_id":payment["transaction_id"],"new_balance":balance})
     await notify_owner_access_payment(context, rid, info)
     await send_payment_success(context.bot,info["user_id"],rid,info)
@@ -426,6 +535,7 @@ async def text_handler(update,context):
 async def main():
     global http_session
     app=ApplicationBuilder().token(ACCESS_BOT_TOKEN).concurrent_updates(16).build(); app.add_handler(CommandHandler("start",start)); app.add_handler(CallbackQueryHandler(callback)); app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND,text_handler))
+    app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, photo_handler))
     await app.initialize(); await app.start(); await app.updater.start_polling(allowed_updates=Update.ALL_TYPES)
     try:
         while True: await asyncio.sleep(3600)
