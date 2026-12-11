@@ -4641,12 +4641,17 @@ async def safe_edit_message_html(query_or_message: Any, text: str,
 
 
 async def clear_user_previous_messages(
-    context: ContextTypes.DEFAULT_TYPE, user_id: int) -> None:
+    context: ContextTypes.DEFAULT_TYPE, user_id: int,
+    keep_message_id: Optional[int] = None,
+) -> None:
     if user_id in user_sent_msg_ids:
         msg_ids = list(user_sent_msg_ids[user_id])
-        user_sent_msg_ids[user_id] = []
+        user_sent_msg_ids[user_id] = (
+            [keep_message_id] if keep_message_id is not None and keep_message_id in msg_ids else [])
 
         async def delete_one(message_id: int) -> None:
+            if keep_message_id is not None and message_id == keep_message_id:
+                return
             async with message_cleanup_semaphore:
                 try:
                     await context.bot.delete_message(chat_id=user_id, message_id=message_id)
@@ -14024,16 +14029,27 @@ async def background_sms_checker(
                 "%Y-%m-%d %H:%M:%S", time.localtime())
 
 
+async def render_no_active_session(query: Any) -> None:
+    await safe_query_answer(query)
+    await safe_edit_message_html(
+        query,
+        f"<b>{fancy(title_case('You Have No Active Session'))}</b>",
+        InlineKeyboardMarkup([[
+            InlineKeyboardButton(btn_fancy(title_case("Main Menu")), callback_data="main_menu")
+        ]]),
+        parse_mode="HTML",
+    )
+
+
 async def show_active_multiple_session_dashboard(query: Any, user_id: int) -> None:
     """Re-render an existing multiple-number session without allocating new numbers."""
     numbers = user_multiple_numbers.get(user_id) or []
     srv_name = user_active_server_name.get(user_id, "Server 1")
     if not numbers or not has_active_user_session(user_id):
-        await safe_query_answer(query, fancy(title_case("You Have No Active Session")), show_alert=True)
         await cancel_user_active_session(
             type("obj", (object,), {"bot": getattr(query, "_bot", None) or getattr(query, "bot", None)})(),
             user_id, clear_messages=False)
-        await show_main_menu(query, None, user_id, user_full_names.get(user_id, "User"), is_callback=True)
+        await render_no_active_session(query)
         return
     user_current_screen[user_id] = "dashboard"
     number_lines = []
@@ -14092,8 +14108,10 @@ async def show_multiple_numbers_dashboard(query: Any, user_id: int,
         await safe_query_answer(query, "Aapko OTP mil chuke numbers repeat nahi honge; is server par ab koi unused number nahi hai.", show_alert=True)
         return
     bot_inst = getattr(query, "_bot", None) or getattr(query, "bot", None)
+    current_message_id = getattr(getattr(query, "message", None), "message_id", None)
     await clear_user_previous_messages(
-        context=type("obj", (object,), {"bot": bot_inst})(), user_id=user_id)
+        context=type("obj", (object,), {"bot": bot_inst})(), user_id=user_id,
+        keep_message_id=current_message_id)
     user_active_number.pop(user_id, None)
     user_multiple_numbers.pop(user_id, None)
     user_session_expiry[user_id] = time.time() + 600
@@ -14259,7 +14277,10 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
 
     bot_inst = getattr(query, "_bot", None) or getattr(query, "bot", None)
     if not preserve_current:
-        await clear_user_previous_messages(context=type('obj', (object,), {'bot': bot_inst})(), user_id=user_id)
+        current_message_id = getattr(getattr(query, "message", None), "message_id", None)
+        await clear_user_previous_messages(
+            context=type('obj', (object,), {'bot': bot_inst})(), user_id=user_id,
+            keep_message_id=current_message_id)
     user_active_server_name[user_id] = srv_name
     if not preserve_current:
         user_session_expiry[user_id] = time.time() + 300
@@ -20614,8 +20635,7 @@ async def button_handler(
 
     elif data == "active_session":
         if not has_active_user_session(user_id):
-            await safe_query_answer(query, fancy(title_case("You Have No Active Session")), show_alert=True)
-            await show_main_menu(query, context, user_id, user_full_names.get(user_id, "User"), is_callback=True)
+            await render_no_active_session(query)
             return
         if user_selection_mode.get(user_id) == "multiple" or user_multiple_numbers.get(user_id):
             await show_active_multiple_session_dashboard(query, user_id)
@@ -20623,7 +20643,7 @@ async def button_handler(
             active_position = user_active_index.get(user_id)
             active_obj = user_active_number.get(user_id)
             if not active_obj or not active_position:
-                await safe_query_answer(query, fancy(title_case("You Have No Active Session")), show_alert=True)
+                await render_no_active_session(query)
                 return
             srv_name, idx = active_position
             await show_device_dashboard(
