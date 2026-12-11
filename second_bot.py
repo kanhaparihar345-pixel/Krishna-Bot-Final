@@ -6312,10 +6312,12 @@ async def deduct_user_balance_async(
     require_sufficient_balance: bool = False,
     charge_event_key: Optional[str] = None,
     allow_paused_active_session: bool = False,
+    force_charge: bool = False,
 ) -> bool:
     """Atomically charge a balance event, optionally requiring full funds."""
     if ((is_service_paused() and not allow_paused_active_session)
-            or is_free_mode_active() or has_referral_time_access(user_id)):
+            or (not force_charge
+                and (is_free_mode_active() or has_referral_time_access(user_id)))):
         return False
     cost = int(cost_override if cost_override is not None else get_otp_cost())
     if cost <= 0:
@@ -13692,16 +13694,6 @@ async def search_and_connect_device(
         return
     user_full_names[user_id] = update.effective_user.first_name
 
-    current_bal = get_user_balance(user_id)
-    if not can_use_paid_service(user_id):
-        lock_text, lock_markup = build_access_locked_prompt()
-        try:
-            await reply_target.reply_text(
-                lock_text, reply_markup=lock_markup, parse_mode="HTML")
-        except Exception:
-            pass
-        return
-
     query_str = query_str.strip()
     if not query_str:
         await reply_target.reply_text(
@@ -13714,9 +13706,10 @@ async def search_and_connect_device(
     used_otp_numbers = await get_user_used_otp_numbers(user_id)
     unavailable_numbers = seen_for_user | used_otp_numbers
     all_pools = {
+        # Match first, then report a per-user duplicate below. Filtering here
+        # made an existing number look like a global "not found" result.
         srv: [item for item in searchable_device_pool(srv)
-              if (number := exact_source_clean_number(item.get("sim")))
-              and number not in unavailable_numbers]
+              if exact_source_clean_number(item.get("sim"))]
         for srv in cached_servers_pool
     }
     best_match_rank: Optional[int] = None
@@ -13845,9 +13838,10 @@ async def search_and_connect_device(
             )
             return
         search_cost = get_search_cost()
-        if search_cost > 0 and not (is_free_mode_active() or has_referral_time_access(user_id)):
+        if search_cost > 0:
             if not await deduct_user_balance_async(
-                    user_id, search_cost, require_sufficient_balance=True):
+                    user_id, search_cost, require_sufficient_balance=True,
+                    force_charge=True):
                 authoritative_balance = await _refresh_one_user_balance_cache(user_id)
                 if authoritative_balance is not None and authoritative_balance < search_cost:
                     await reply_target.reply_text(
@@ -21069,12 +21063,6 @@ async def button_handler(
 
     elif data == "search_prompt":
         user_current_screen[user_id] = "other"
-        current_bal = get_user_balance(user_id)
-        if not can_use_paid_service(user_id):
-            lock_text, lock_markup = build_access_locked_prompt()
-            await safe_edit_message_html(query, lock_text, lock_markup)
-            return
-
         user_search_state[user_id] = "waiting_query"
         keyboard = [[InlineKeyboardButton(btn_fancy(title_case("Main Menu")), callback_data="main_menu")]]
         search_cost = get_search_cost()
