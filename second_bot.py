@@ -13699,11 +13699,28 @@ async def search_and_connect_device(
         await reply_target.reply_text(
             "Kripya search karne ke liye number ya device ID bhejein.")
         return
+    query_digits = _search_number_digits(query_str)
+    exact_number_query = bool(
+        query_digits and len(query_digits) == 10
+        and not any(char.isalpha() for char in query_str)
+    )
+    try:
+        await reply_target.reply_text("🔎 Number search ho rahi hai, please wait...")
+    except Exception:
+        pass
     found_item = None
     real_sim_found = "Not Found"
     matched_srv_name = "Server 1"
-    seen_for_user = await get_user_seen_devices(user_id)
-    used_otp_numbers = await get_user_used_otp_numbers(user_id)
+    if exact_number_query:
+        # Exact number searches can reconnect an already-synced number. Avoid
+        # loading the user's complete sync/OTP history before matching it.
+        seen_for_user = set()
+        used_otp_numbers = set()
+    else:
+        seen_for_user, used_otp_numbers = await asyncio.gather(
+            get_user_seen_devices(user_id),
+            get_user_used_otp_numbers(user_id),
+        )
     unavailable_numbers = seen_for_user | used_otp_numbers
     all_pools = {
         # Match first, then report a per-user duplicate below. Filtering here
@@ -13755,7 +13772,6 @@ async def search_and_connect_device(
 
     if found_item:
         number = exact_source_clean_number(found_item.get("sim"))
-        query_digits = _search_number_digits(query_str)
         reconnect_existing_number = bool(
             number and query_digits and query_digits == number
             and not any(char.isalpha() for char in query_str)
