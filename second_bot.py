@@ -7398,10 +7398,10 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await handle_incoming_text_or_file(update, context)
         return
 
-    # /start is a visual reset, not a session cancellation. Remove the old
-    # dashboard/menu messages, but keep the active number and its expiry so
-    # the user can recover it through the Active Session button.
-    await clear_user_previous_messages(context, user_id, delete_messages=True)
+    # /start rebuilds the menu without waiting for Telegram message deletions.
+    # Keep the active number and expiry so the user can recover the session.
+    user_sent_msg_ids[user_id] = []
+    user_active_dashboard_msg.pop(user_id, None)
     user_current_screen[user_id] = "menu"
 
     user_str = str(user_id)
