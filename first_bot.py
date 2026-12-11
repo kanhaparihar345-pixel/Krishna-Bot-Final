@@ -33,6 +33,16 @@ mongo_client = AsyncIOMotorClient(MONGO_URI, maxPoolSize=20, minPoolSize=0)
 db = mongo_client[MONGO_DB_NAME]
 users, upi_collection, settings_collection, deposit_collection = (db["users"], db["upi_settings"], db["settings"], db["deposit_requests"])
 http_session: Optional[aiohttp.ClientSession] = None
+_http_session_lock = asyncio.Lock()
+# Short-lived caches avoid repeating identical Mongo reads for rapid button taps.
+_shared_doc_cache: dict[str, tuple[float, dict]] = {}
+_shared_doc_cache_lock = asyncio.Lock()
+SHARED_DOC_CACHE_SECONDS = 3.0
+_active_request_by_user: dict[int, str] = {}
+_active_request_cache_expires = 0.0
+_active_request_cache_lock = asyncio.Lock()
+ACTIVE_REQUEST_CACHE_SECONDS = 2.0
+_request_creation_locks: dict[int, asyncio.Lock] = {}
 
 EMOJIS = {
  "payment_method":("6168027753833570755","🔖"), "upi":("6129870117619634982","💳"),
@@ -53,8 +63,25 @@ async def get_doc(collection, doc_id):
     d = await collection.find_one({"_id": doc_id}) or {}
     data = d.get("data", {}) if isinstance(d, dict) else {}
     return data if isinstance(data, dict) else {}
-async def shared_upi(): return await get_doc(upi_collection, "upi_settings")
-async def shared_settings(): return await get_doc(settings_collection, "bot_settings")
+async def _cached_shared_doc(cache_key, collection, doc_id):
+    now = time.monotonic()
+    cached = _shared_doc_cache.get(cache_key)
+    if cached and now < cached[0]:
+        return cached[1]
+    async with _shared_doc_cache_lock:
+        now = time.monotonic()
+        cached = _shared_doc_cache.get(cache_key)
+        if cached and now < cached[0]:
+            return cached[1]
+        value = await get_doc(collection, doc_id)
+        _shared_doc_cache[cache_key] = (time.monotonic() + SHARED_DOC_CACHE_SECONDS, value)
+        return value
+
+async def shared_upi():
+    return await _cached_shared_doc("upi", upi_collection, "upi_settings")
+
+async def shared_settings():
+    return await _cached_shared_doc("settings", settings_collection, "bot_settings")
 def limits(settings):
     try: minimum = int(settings.get("minimum_deposit_amount", DEFAULT_MINIMUM_DEPOSIT))
     except (ValueError, TypeError, OverflowError): minimum = DEFAULT_MINIMUM_DEPOSIT
@@ -94,6 +121,10 @@ def payment_keyboard(request_id):
 async def save_request(request_id, info):
     result = await deposit_collection.update_one({"_id":"deposit_requests",f"data.{request_id}":{"$exists":False}}, {"$set":{f"data.{request_id}":info}}, upsert=True)
     if getattr(result,"matched_count",0)==0 and getattr(result,"upserted_id",None) is None: raise RuntimeError("DEPOSIT_REQUEST_COLLISION")
+    try:
+        _active_request_by_user[int(info["user_id"])] = request_id
+    except (KeyError, TypeError, ValueError):
+        pass
 async def notify_owner_access_payment(context, request_id, info):
     """Send the owner the same Payment Approved-style alert used by the main bot."""
     if info.get("owner_notification_sent"):
@@ -136,20 +167,51 @@ async def read_request(request_id):
     item=(doc.get("data",{}) or {}).get(request_id)
     return item if isinstance(item,dict) else None
 async def patch_request(request_id, patch):
+    global _active_request_cache_expires
     result=await deposit_collection.update_one({"_id":"deposit_requests",f"data.{request_id}":{"$exists":True}}, {"$set":{f"data.{request_id}.{k}":v for k,v in patch.items()}})
     if getattr(result,"matched_count",1)==0: raise RuntimeError("DEPOSIT_REQUEST_MISSING")
+    if "status" in patch and patch["status"] != "pending":
+        _active_request_by_user.clear()
+        _active_request_cache_expires = 0.0
 async def active_request(user_id):
-    doc=await deposit_collection.find_one({"_id":"deposit_requests"},{"data":1}) or {}
-    now=int(time.time()*1000)
-    for rid,info in (doc.get("data",{}) or {}).items():
-        if isinstance(info,dict) and int(info.get("user_id",0) or 0)==user_id and info.get("status")=="pending" and int(info.get("expires_ms",0) or 0)>now: return rid
-    return None
+    global _active_request_cache_expires
+    now = time.monotonic()
+    if now >= _active_request_cache_expires:
+        async with _active_request_cache_lock:
+            now = time.monotonic()
+            if now >= _active_request_cache_expires:
+                doc=await deposit_collection.find_one({"_id":"deposit_requests"},{"data":1}) or {}
+                now_ms=int(time.time()*1000)
+                active = {}
+                for rid,info in (doc.get("data",{}) or {}).items():
+                    if not isinstance(info,dict) or info.get("status") != "pending":
+                        continue
+                    try:
+                        uid = int(info.get("user_id",0) or 0)
+                        expires = int(info.get("expires_ms",0) or 0)
+                    except (TypeError, ValueError, OverflowError):
+                        continue
+                    if uid > 0 and expires > now_ms:
+                        active[uid] = rid
+                _active_request_by_user.clear()
+                _active_request_by_user.update(active)
+                _active_request_cache_expires = time.monotonic() + ACTIVE_REQUEST_CACHE_SECONDS
+    return _active_request_by_user.get(int(user_id))
 
 async def api_request(method,path,payload,account):
     global http_session
     api_key=os.getenv(key_env(account),"").strip()
     if not api_key: raise RuntimeError("PAYMENT_API_KEY_MISSING")
-    if http_session is None or http_session.closed: http_session=aiohttp.ClientSession()
+    if http_session is None or http_session.closed:
+        async with _http_session_lock:
+            if http_session is None or http_session.closed:
+                connector = aiohttp.TCPConnector(
+                    limit=40, limit_per_host=20, ttl_dns_cache=300,
+                    keepalive_timeout=30)
+                http_session = aiohttp.ClientSession(
+                    connector=connector,
+                    timeout=aiohttp.ClientTimeout(
+                        total=15, connect=3, sock_read=12))
     headers={"x-api-key":api_key,"Accept":"application/json"}
     if payload is not None: headers["Content-Type"]="application/json"
     try:
@@ -218,6 +280,12 @@ async def credit_balance(order,payment):
     return new_balance
 
 async def create_request(update,context,mode,amount,account=0):
+    user_id = int(update.effective_user.id)
+    lock = _request_creation_locks.setdefault(user_id, asyncio.Lock())
+    async with lock:
+        await _create_request_locked(update, context, mode, amount, account)
+
+async def _create_request_locked(update,context,mode,amount,account=0):
     minimum,_=limits(await shared_settings())
     if not minimum<=amount<=MAX_DEPOSIT_AMOUNT: await update.effective_message.reply_text(f"Minimum ₹{minimum:,}; maximum ₹{MAX_DEPOSIT_AMOUNT:,}."); return
     if await active_request(update.effective_user.id): await update.effective_message.reply_text("Aapka payment session pehle se active hai. Existing QR par payment karein ya cancel/expire hone dein."); return
@@ -357,7 +425,7 @@ async def text_handler(update,context):
     await verify_utr(update,context,re.sub(r"\s+","",m.text).upper())
 async def main():
     global http_session
-    app=ApplicationBuilder().token(ACCESS_BOT_TOKEN).build(); app.add_handler(CommandHandler("start",start)); app.add_handler(CallbackQueryHandler(callback)); app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND,text_handler))
+    app=ApplicationBuilder().token(ACCESS_BOT_TOKEN).concurrent_updates(16).build(); app.add_handler(CommandHandler("start",start)); app.add_handler(CallbackQueryHandler(callback)); app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND,text_handler))
     await app.initialize(); await app.start(); await app.updater.start_polling(allowed_updates=Update.ALL_TYPES)
     try:
         while True: await asyncio.sleep(3600)
