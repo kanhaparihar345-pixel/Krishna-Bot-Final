@@ -257,15 +257,16 @@ FIREBASE_SCAN_MAX_CONCURRENCY = _bounded_env_int(
 FIREBASE_SCAN_DURING_OTP_MAX_CONCURRENCY = _bounded_env_int(
     "FIREBASE_SCAN_DURING_OTP_WORKER_LIMIT", 15, 1, 24)
 FIREBASE_AUTO_SCAN_MAX_CONCURRENCY = _bounded_env_int(
-    "FIREBASE_AUTO_SCAN_WORKER_LIMIT", 15, 1, 32)
+    "FIREBASE_AUTO_SCAN_WORKER_LIMIT", 3, 1, 32)
 FIREBASE_STARTUP_SCAN_WORKER_LIMIT = _bounded_env_int(
-    "FIREBASE_STARTUP_SCAN_WORKER_LIMIT", 15, 1, 32)
+    "FIREBASE_STARTUP_SCAN_WORKER_LIMIT", 3, 1, 32)
 FIREBASE_FAST_SCAN_WORKER_LIMIT = _bounded_env_int(
     "FIREBASE_FAST_SCAN_WORKER_LIMIT", 30, 1, 50)
-# Kept for compatibility; continuous discovery does not wait on this timer.
-FIREBASE_AUTO_SCAN_INTERVAL_SECONDS = 0
+# Full discovery repeats at a bounded cadence so it cannot monopolize the event loop.
+FIREBASE_AUTO_SCAN_INTERVAL_SECONDS = _bounded_env_int(
+    "FIREBASE_AUTO_SCAN_INTERVAL_SECONDS", 300, 30, 3600)
 FIREBASE_AUTO_SCAN_ENABLED = os.getenv(
-    "FIREBASE_AUTO_SCAN_ENABLED", "0").strip().lower() in {"1", "true", "yes", "on"}
+    "FIREBASE_AUTO_SCAN_ENABLED", "1").strip().lower() in {"1", "true", "yes", "on"}
 OWNER_SCAN_REVIEW_MAX_RECORDS = 1000
 OWNER_SCAN_REVIEW_PAGE_SIZE = 5
 FIREBASE_JSON_DECODE_OFFLOAD_THRESHOLD_BYTES = 64 * 1024
@@ -3035,72 +3036,94 @@ async def initialize_unpurchased_access_time_freezes() -> None:
                 purchased_ids.setdefault(uid, entry)
 
     now = time.time()
+    work = []
     for user_key, record in users.items():
-        if not isinstance(record, dict):
+        if not isinstance(record, dict) or record.get("access_bot_authorized"):
             continue
         purchase = purchased_ids.get(str(user_key))
-        if purchase and not record.get("access_bot_authorized"):
-            # Old Access Bot ledger records predate the authorization marker.
-            # Restore their purchase status without freezing an already-paid user.
-            try:
-                paid_at = float(purchase.get("paid_at", now) or now)
-            except (TypeError, ValueError, OverflowError):
-                paid_at = now
-            try:
-                pause_at = float(record.get("access_time_paused_at", 0) or 0)
-            except (TypeError, ValueError, OverflowError):
-                pause_at = 0.0
-            if pause_at > 0:
-                try:
-                    old_expiry = float(record.get("referral_access_until", 0) or 0)
-                except (TypeError, ValueError, OverflowError):
-                    old_expiry = 0.0
-                shifted_expiry = old_expiry + max(0.0, paid_at - pause_at) if old_expiry > 0 else old_expiry
-                await col_users.update_one(
-                    {"_id": "referral_data",
-                     f"data.users.{user_key}.access_bot_authorized": {"$ne": True}},
-                    {"$set": {
-                        f"data.users.{user_key}.access_bot_authorized": True,
-                        f"data.users.{user_key}.access_bot_authorized_at": paid_at,
-                        f"data.users.{user_key}.referral_access_until": shifted_expiry,
-                        f"data.users.{user_key}.access_time_paused_at": 0,
-                    }},
-                )
-                record["referral_access_until"] = shifted_expiry
-            else:
-                await col_users.update_one(
-                    {"_id": "referral_data",
-                     f"data.users.{user_key}.access_bot_authorized": {"$ne": True}},
-                    {"$set": {
-                        f"data.users.{user_key}.access_bot_authorized": True,
-                        f"data.users.{user_key}.access_bot_authorized_at": paid_at,
-                    }},
-                )
-            record["access_bot_authorized"] = True
-            record["access_bot_authorized_at"] = paid_at
-            record["access_time_paused_at"] = 0
-            continue
-
-        if record.get("access_bot_authorized"):
+        if purchase:
+            work.append((str(user_key), record, purchase))
             continue
         try:
             expiry = float(record.get("referral_access_until", 0) or 0)
             pause_at = float(record.get("access_time_paused_at", 0) or 0)
         except (TypeError, ValueError, OverflowError):
             continue
-        if expiry <= 0 or pause_at > 0:
-            continue
-        result = await col_users.update_one(
-            {"_id": "referral_data",
-             f"data.users.{user_key}.access_bot_authorized": {"$ne": True},
-             "$or": [
-                 {f"data.users.{user_key}.access_time_paused_at": {"$exists": False}},
-                 {f"data.users.{user_key}.access_time_paused_at": {"$lte": 0}},
-             ]},
-            {"$set": {f"data.users.{user_key}.access_time_paused_at": now}},
-        )
-        if getattr(result, "matched_count", 0) > 0:
-            record["access_time_paused_at"] = now
+        if expiry > 0 and pause_at <= 0:
+            work.append((str(user_key), record, None))
+    if not work:
+        return
+
+    semaphore = asyncio.Semaphore(32)
+
+    async def migrate_one(user_key: str, record: dict, purchase: Optional[dict]) -> None:
+        async with semaphore:
+            if purchase:
+                # Old Access Bot ledger records predate the authorization marker.
+                try:
+                    paid_at = float(purchase.get("paid_at", now) or now)
+                except (TypeError, ValueError, OverflowError):
+                    paid_at = now
+                try:
+                    pause_at = float(record.get("access_time_paused_at", 0) or 0)
+                except (TypeError, ValueError, OverflowError):
+                    pause_at = 0.0
+                update = {"access_bot_authorized": True,
+                          "access_bot_authorized_at": paid_at}
+                if pause_at > 0:
+                    try:
+                        old_expiry = float(record.get("referral_access_until", 0) or 0)
+                    except (TypeError, ValueError, OverflowError):
+                        old_expiry = 0.0
+                    shifted_expiry = (
+                        old_expiry + max(0.0, paid_at - pause_at)
+                        if old_expiry > 0 else old_expiry)
+                    update.update({"referral_access_until": shifted_expiry,
+                                   "access_time_paused_at": 0})
+                result = await col_users.update_one(
+                    {"_id": "referral_data",
+                     f"data.users.{user_key}.access_bot_authorized": {"$ne": True}},
+                    {"$set": {f"data.users.{user_key}.{key}": value
+                              for key, value in update.items()}},
+                )
+                if getattr(result, "matched_count", 0) > 0:
+                    record.update(update)
+            else:
+                result = await col_users.update_one(
+                    {"_id": "referral_data",
+                     f"data.users.{user_key}.access_bot_authorized": {"$ne": True},
+                     "$or": [
+                         {f"data.users.{user_key}.access_time_paused_at": {"$exists": False}},
+                         {f"data.users.{user_key}.access_time_paused_at": {"$lte": 0}},
+                     ]},
+                    {"$set": {
+                        f"data.users.{user_key}.access_time_paused_at": now}},
+                )
+                if getattr(result, "matched_count", 0) > 0:
+                    record["access_time_paused_at"] = now
+
+    async def migrate_batch(batch: list) -> list[Exception]:
+        failures = []
+        for user_key, record, purchase in batch:
+            try:
+                await migrate_one(user_key, record, purchase)
+            except Exception as exc:
+                failures.append(exc)
+        return failures
+
+    started = time.monotonic()
+    worker_count = min(32, len(work))
+    batch_results = await asyncio.gather(
+        *(migrate_batch(work[index::worker_count])
+          for index in range(worker_count)),
+    )
+    failures = [failure for batch in batch_results for failure in batch]
+    if failures:
+        logger.error("Access-time startup migration failed for %s records (%s)",
+                     len(failures), type(failures[0]).__name__)
+        raise failures[0]
+    logger.info("Access-time freeze migration completed for %s records in %.2fs",
+                len(work), time.monotonic() - started)
 
 
 def is_free_mode_active() -> bool:
@@ -9663,9 +9686,11 @@ def schedule_next_automatic_scan(delay_seconds: Optional[float] = None) -> None:
     automatic_scan_next_run_at = None
     if job_queue.get_jobs_by_name("continuous_firebase_discovery"):
         return
+    delay = (FIREBASE_AUTO_SCAN_INTERVAL_SECONDS if delay_seconds is None
+             else max(0.0, float(delay_seconds)))
     job_queue.run_once(
         continuous_firebase_scan_job,
-        when=max(0.0, float(delay_seconds or 0.0)),
+        when=delay,
         name="continuous_firebase_discovery",
         job_kwargs={"max_instances": 1, "coalesce": True,
                     "misfire_grace_time": 120},
@@ -21396,8 +21421,15 @@ def build_automatic_firebase_cycle_report(
 
 
 def adaptive_automatic_scan_workers() -> int:
-    """Return the configured normal concurrency for automatic scans."""
+    """Use one worker during live SMS polling; otherwise use the low scan cap."""
     configured = max(1, int(FIREBASE_AUTO_SCAN_MAX_CONCURRENCY))
+    try:
+        active_sms_workers = int(
+            metrics_telemetry.get("sms_poller_active_workers", 0) or 0)
+    except (TypeError, ValueError, OverflowError):
+        active_sms_workers = 0
+    if active_sms_workers > 0:
+        return 1
     return configured
 
 
@@ -21481,68 +21513,66 @@ async def hourly_device_scan_job(context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def continuous_firebase_scan_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Continuously discover Firebase devices without a fixed scan interval.
-
-    Four workers are used when the host has headroom. Active OTP sessions
-    reduce discovery to one worker so the scan remains live without competing
-    with OTP polling.
-    """
+    """Run one bounded discovery pass; the next pass is scheduled after cooldown."""
     global automatic_scan_cycle_number, automatic_scan_next_run_at
     automatic_scan_next_run_at = None
     if not FIREBASE_AUTO_SCAN_ENABLED:
         logger.info("Automatic Firebase scans are disabled; manual scans remain available")
         return
-    while not application_stopping:
-        if is_service_paused():
-            await asyncio.sleep(0.5)
-            continue
-        if manual_scan_pending or rescan_lock.locked():
-            await asyncio.sleep(0.25)
-            continue
-        targets = configured_firebase_scan_targets()
-        if not targets:
-            scan_telemetry_status["current_pass"] = "No Firebase targets configured"
-            scan_telemetry_status["pass_progress"] = "0/0 databases waiting"
-            await asyncio.sleep(5.0)
-            continue
-        automatic_scan_cycle_number += 1
-        cycle_number = automatic_scan_cycle_number
-        cycle_started = time.monotonic()
-        scan_workers = min(
-            FIREBASE_AUTO_SCAN_MAX_CONCURRENCY,
-            max(1, adaptive_automatic_scan_workers()),
+    if application_stopping:
+        return
+    if is_service_paused() or broadcast_active:
+        asyncio.get_running_loop().call_later(
+            0.5, schedule_next_automatic_scan, 30.0)
+        return
+    if manual_scan_pending or rescan_lock.locked():
+        asyncio.get_running_loop().call_later(
+            0.5, schedule_next_automatic_scan, 15.0)
+        return
+    targets = configured_firebase_scan_targets()
+    if not targets:
+        scan_telemetry_status["current_pass"] = "No Firebase targets configured"
+        scan_telemetry_status["pass_progress"] = "0/0 databases waiting"
+        asyncio.get_running_loop().call_later(
+            0.5, schedule_next_automatic_scan)
+        return
+
+    automatic_scan_cycle_number += 1
+    cycle_number = automatic_scan_cycle_number
+    cycle_started = time.monotonic()
+    scan_workers = min(
+        FIREBASE_AUTO_SCAN_MAX_CONCURRENCY,
+        max(1, adaptive_automatic_scan_workers()),
+    )
+    try:
+        await execute_full_cumulative_scan(
+            context.application.bot,
+            scan_concurrency=scan_workers,
         )
-        try:
-            await execute_full_cumulative_scan(
-                context.application.bot,
-                scan_concurrency=scan_workers,
-            )
-            scan_telemetry_status["current_pass"] = (
-                "Continuous Firebase scan active; next pass starting")
-            scan_telemetry_status["pass_progress"] = (
-                f"Completed {len(targets)}/{len(targets)} databases; "
-                f"cycle {cycle_number} continuing")
-            logger.info(
-                "Continuous Firebase scan cycle %s completed in %.1fs with %s workers",
-                cycle_number, time.monotonic() - cycle_started, scan_workers)
-            # No fixed interval: yield once so Telegram/OTP tasks run before
-            # the next discovery pass begins.
-            await asyncio.sleep(0)
-        except asyncio.CancelledError:
-            # Fast Scan/Broadcast can intentionally cancel the current
-            # continuous job. Arm a fresh JobQueue pass after this callback
-            # exits, so the old job cannot block its own restart.
-            if not application_stopping:
-                try:
-                    asyncio.get_running_loop().call_later(
-                        0.5, schedule_next_automatic_scan, 0.5)
-                except RuntimeError:
-                    pass
-            return
-        except Exception as exc:
-            logger.exception(
-                "Continuous Firebase scan cycle failed (%s)", type(exc).__name__)
-            await asyncio.sleep(1.0)
+        scan_telemetry_status["current_pass"] = (
+            "Automatic Firebase scan complete; waiting for next interval")
+        scan_telemetry_status["pass_progress"] = (
+            f"Completed {len(targets)}/{len(targets)} databases; "
+            f"cycle {cycle_number} complete")
+        logger.info(
+            "Automatic Firebase scan cycle %s completed in %.1fs with %s workers",
+            cycle_number, time.monotonic() - cycle_started, scan_workers)
+    except asyncio.CancelledError:
+        # Fast Scan/Broadcast can cancel this job; wait until JobQueue removes
+        # the current one before creating its replacement.
+        if not application_stopping:
+            asyncio.get_running_loop().call_later(
+                0.5, schedule_next_automatic_scan, 0.5)
+        return
+    except Exception as exc:
+        logger.exception(
+            "Automatic Firebase scan cycle failed (%s)", type(exc).__name__)
+    # execute_full_cumulative_scan attempts to schedule from its finally block,
+    # but this callback is still registered then. Defer one scheduler check so
+    # it can create the next single-run job after the current callback exits.
+    if not application_stopping and not broadcast_active:
+        asyncio.get_running_loop().call_later(
+            0.5, schedule_next_automatic_scan)
 
 
 async def resume_interrupted_scan_job(context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -21653,13 +21683,6 @@ async def startup_bootstrap_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                 job_kwargs={"max_instances": 1, "coalesce": True,
                             "misfire_grace_time": 60},
             )
-        job_queue.run_once(
-            continuous_firebase_scan_job,
-            when=5.0,
-            name="continuous_firebase_discovery",
-            job_kwargs={"max_instances": 1, "coalesce": True,
-                        "misfire_grace_time": 120},
-        )
     job_queue.run_once(
         event_loop_lag_probe_scheduler_job,
         when=0.5,
