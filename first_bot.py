@@ -180,6 +180,9 @@ def ledger_key(reference): return hashlib.sha256(re.sub(r"\s+","",reference).upp
 async def credit_balance(order,payment):
     user_id=int(order["user_id"]); user_str=str(user_id); amount=int(order["amount"]); ref=str(payment["payment_reference"]).strip(); key=ledger_key(ref)
     balance_path=f"data.users.{user_str}.balance"; entry_path=f"data.payment_ledger.{key}"
+    access_path=f"data.users.{user_str}.referral_access_until"
+    pause_path=f"data.users.{user_str}.access_time_paused_at"
+    paid_at=time.time()
     await users.update_one({"_id":"referral_data"},{"$setOnInsert":{"data":{"users":{},"payment_ledger":{}}}},upsert=True)
     current=await users.find_one({"_id":"referral_data"},{"data.payment_ledger":1,balance_path:1}) or {}; data=current.get("data",{})
     existing=(data.get("payment_ledger",{}) or {}).get(key)
@@ -187,7 +190,14 @@ async def credit_balance(order,payment):
         if (existing.get("request_id")==str(order["_id"]) and int(existing.get("user_id",-1))==user_id and int(existing.get("amount",-1))==amount): return int(existing.get("new_balance",0))
         raise RuntimeError("PAYMENT_REFERENCE_ALREADY_USED")
     balance=int((((data.get("users") or {}).get(user_str) or {}).get("balance",0)) or 0); new_balance=balance+amount
-    entry={"request_id":str(order["_id"]),"user_id":user_id,"amount":amount,"transaction_id":str(payment.get("transaction_id","")),"topup_type":"points","payment_provider":payment.get("source","manual_admin"),"paid_at":time.time(),"new_balance":new_balance,"access_purchase":True}
+    current_access={"$convert":{"input":{"$ifNull":[f"${access_path}",0]},"to":"double","onError":0,"onNull":0}}
+    pause_at={"$convert":{"input":{"$ifNull":[f"${pause_path}",0]},"to":"double","onError":0,"onNull":0}}
+    resumed_access={"$cond":[
+        {"$and":[{"$gt":[pause_at,0]},{"$gt":[current_access,0]}]},
+        {"$add":[current_access,{"$max":[0,{"$subtract":[paid_at,pause_at]}]}]},
+        current_access,
+    ]}
+    entry={"request_id":str(order["_id"]),"user_id":user_id,"amount":amount,"transaction_id":str(payment.get("transaction_id","")),"topup_type":"points","payment_provider":payment.get("source","manual_admin"),"paid_at":paid_at,"new_balance":new_balance,"access_purchase":True}
     result = await users.update_one(
         {"_id": "referral_data", entry_path: {"$exists": False}},
         [{"$set": {
@@ -195,6 +205,9 @@ async def credit_balance(order,payment):
                 {"$convert": {"input": {"$ifNull": [f"${balance_path}", 0]},
                                "to": "long", "onError": 0, "onNull": 0}}, amount]},
             f"data.users.{user_str}.access_bot_authorized": True,
+            f"data.users.{user_str}.access_bot_authorized_at": paid_at,
+            access_path: resumed_access,
+            pause_path: 0,
             entry_path: entry,
         }}],
     )

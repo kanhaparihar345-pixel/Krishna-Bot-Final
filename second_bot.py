@@ -1403,6 +1403,12 @@ async def persist_referral_user_entry(user_id: str, user_data: Dict[str, Any]) -
             "input": {"$ifNull": [f"{user_path}.referral_access_until", 0]},
             "to": "double", "onError": 0, "onNull": 0,
         }},
+        "access_time_paused_at": {"$ifNull": [
+            f"{user_path}.access_time_paused_at",
+            user_data.get("access_time_paused_at", 0)]},
+        "access_bot_authorized": {"$ifNull": [
+            f"{user_path}.access_bot_authorized",
+            user_data.get("access_bot_authorized", False)]},
         "balance_ledger": {"$cond": [
             {"$isArray": f"{user_path}.balance_ledger"},
             f"{user_path}.balance_ledger", []]},
@@ -2912,13 +2918,48 @@ async def end_access_time_pause(reason: str) -> None:
         for user_key, record in users.items():
             if not isinstance(record, dict):
                 continue
+            # Unpurchased accounts already have a per-user frozen clock. Do not
+            # shift their expiry here; Access Bot authorization applies the
+            # complete pre-purchase pause exactly once.
+            if not record.get("access_bot_authorized"):
+                try:
+                    cached_expiry = float(record.get("referral_access_until", 0) or 0)
+                except (TypeError, ValueError, OverflowError):
+                    cached_expiry = 0.0
+                if cached_expiry <= 0:
+                    continue
+                try:
+                    latest_doc = await col_users.find_one(
+                        {"_id": "referral_data"},
+                        {f"data.users.{user_key}.access_bot_authorized": 1,
+                         f"data.users.{user_key}.access_bot_authorized_at": 1,
+                         f"data.users.{user_key}.referral_access_until": 1},
+                    ) or {}
+                    latest_data = latest_doc.get("data", {})
+                    latest_user = (latest_data.get("users", {}) or {}).get(user_key, {})
+                except Exception as exc:
+                    logger.warning("Could not refresh access authorization for %s (%s)",
+                                   user_key, type(exc).__name__)
+                    continue
+                if not isinstance(latest_user, dict) or not latest_user.get(
+                        "access_bot_authorized"):
+                    continue
+                record.update(latest_user)
+            try:
+                authorized_at = float(record.get("access_bot_authorized_at", 0) or 0)
+            except (TypeError, ValueError, OverflowError):
+                authorized_at = 0.0
+            pause_effective_start = max(started, authorized_at) if authorized_at > 0 else started
+            user_paused_seconds = max(0.0, time.time() - pause_effective_start)
+            if user_paused_seconds <= 0:
+                continue
             try:
                 expiry = float(record.get("referral_access_until", 0) or 0)
             except (TypeError, ValueError, OverflowError):
                 continue
-            if expiry <= started:
+            if expiry <= pause_effective_start:
                 continue
-            new_expiry = expiry + paused_seconds
+            new_expiry = expiry + user_paused_seconds
             try:
                 result = await col_users.update_one(
                     {"_id": "referral_data",
@@ -2949,6 +2990,117 @@ def effective_access_now() -> float:
     if access_time_pause_reasons and access_time_pause_started is not None:
         return float(access_time_pause_started)
     return time.time()
+
+
+def user_access_clock_now(user_id: int, now: Optional[float] = None) -> float:
+    """Return this user's logical clock, frozen until Access Bot authorization."""
+    now = effective_access_now() if now is None else float(now)
+    record = referral_data.get("users", {}).get(str(user_id), {})
+    if not isinstance(record, dict):
+        return now
+    if record.get("access_bot_authorized"):
+        if access_time_pause_reasons and access_time_pause_started is not None:
+            try:
+                authorized_at = float(record.get("access_bot_authorized_at", 0) or 0)
+            except (TypeError, ValueError, OverflowError):
+                authorized_at = 0.0
+            if authorized_at > 0:
+                return max(float(access_time_pause_started), authorized_at)
+        return now
+    try:
+        paused_at = float(record.get("access_time_paused_at", 0) or 0)
+    except (TypeError, ValueError, OverflowError):
+        paused_at = 0.0
+    # Startup migration and every time-grant path persist this anchor. The
+    # fallback is fail-closed for any legacy record missed by migration.
+    return paused_at if paused_at > 0 else now
+
+
+async def initialize_unpurchased_access_time_freezes() -> None:
+    """Freeze existing unpaid expiries at rollout and recognize legacy purchases."""
+    users = referral_data.get("users", {}) if isinstance(referral_data, dict) else {}
+    ledger = referral_data.get("payment_ledger", {}) if isinstance(referral_data, dict) else {}
+    if not isinstance(users, dict):
+        return
+    purchased_ids = {}
+    if isinstance(ledger, dict):
+        for entry in ledger.values():
+            if not isinstance(entry, dict) or entry.get("access_purchase") is not True:
+                continue
+            try:
+                uid = str(int(entry.get("user_id", 0) or 0))
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if uid != "0":
+                purchased_ids.setdefault(uid, entry)
+
+    now = time.time()
+    for user_key, record in users.items():
+        if not isinstance(record, dict):
+            continue
+        purchase = purchased_ids.get(str(user_key))
+        if purchase and not record.get("access_bot_authorized"):
+            # Old Access Bot ledger records predate the authorization marker.
+            # Restore their purchase status without freezing an already-paid user.
+            try:
+                paid_at = float(purchase.get("paid_at", now) or now)
+            except (TypeError, ValueError, OverflowError):
+                paid_at = now
+            try:
+                pause_at = float(record.get("access_time_paused_at", 0) or 0)
+            except (TypeError, ValueError, OverflowError):
+                pause_at = 0.0
+            if pause_at > 0:
+                try:
+                    old_expiry = float(record.get("referral_access_until", 0) or 0)
+                except (TypeError, ValueError, OverflowError):
+                    old_expiry = 0.0
+                shifted_expiry = old_expiry + max(0.0, paid_at - pause_at) if old_expiry > 0 else old_expiry
+                await col_users.update_one(
+                    {"_id": "referral_data",
+                     f"data.users.{user_key}.access_bot_authorized": {"$ne": True}},
+                    {"$set": {
+                        f"data.users.{user_key}.access_bot_authorized": True,
+                        f"data.users.{user_key}.access_bot_authorized_at": paid_at,
+                        f"data.users.{user_key}.referral_access_until": shifted_expiry,
+                        f"data.users.{user_key}.access_time_paused_at": 0,
+                    }},
+                )
+                record["referral_access_until"] = shifted_expiry
+            else:
+                await col_users.update_one(
+                    {"_id": "referral_data",
+                     f"data.users.{user_key}.access_bot_authorized": {"$ne": True}},
+                    {"$set": {
+                        f"data.users.{user_key}.access_bot_authorized": True,
+                        f"data.users.{user_key}.access_bot_authorized_at": paid_at,
+                    }},
+                )
+            record["access_bot_authorized"] = True
+            record["access_bot_authorized_at"] = paid_at
+            record["access_time_paused_at"] = 0
+            continue
+
+        if record.get("access_bot_authorized"):
+            continue
+        try:
+            expiry = float(record.get("referral_access_until", 0) or 0)
+            pause_at = float(record.get("access_time_paused_at", 0) or 0)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if expiry <= 0 or pause_at > 0:
+            continue
+        result = await col_users.update_one(
+            {"_id": "referral_data",
+             f"data.users.{user_key}.access_bot_authorized": {"$ne": True},
+             "$or": [
+                 {f"data.users.{user_key}.access_time_paused_at": {"$exists": False}},
+                 {f"data.users.{user_key}.access_time_paused_at": {"$lte": 0}},
+             ]},
+            {"$set": {f"data.users.{user_key}.access_time_paused_at": now}},
+        )
+        if getattr(result, "matched_count", 0) > 0:
+            record["access_time_paused_at"] = now
 
 
 def is_free_mode_active() -> bool:
@@ -4751,7 +4903,8 @@ def get_referral_access_until(user_id: int) -> float:
 
 
 def get_referral_access_remaining_seconds(user_id: int) -> int:
-    return max(0, int(get_referral_access_until(user_id) - effective_access_now()))
+    return max(0, int(
+        get_referral_access_until(user_id) - user_access_clock_now(user_id)))
 
 
 def format_referral_access_remaining(user_id: int) -> str:
@@ -4779,14 +4932,31 @@ async def admin_grant_access_bot_authorization(
         return {"ok": False, "error": "invalid_input"}
     user_key = str(int(target_user_id))
     now = time.time()
+    access_path = f"$data.users.{user_key}.referral_access_until"
+    pause_path = f"$data.users.{user_key}.access_time_paused_at"
+    current_expiry = {"$convert": {
+        "input": {"$ifNull": [access_path, 0]},
+        "to": "double", "onError": 0, "onNull": 0,
+    }}
+    pause_at = {"$convert": {
+        "input": {"$ifNull": [pause_path, 0]},
+        "to": "double", "onError": 0, "onNull": 0,
+    }}
+    resumed_expiry = {"$cond": [
+        {"$and": [{"$gt": [pause_at, 0]}, {"$gt": [current_expiry, 0]}]},
+        {"$add": [current_expiry, {"$max": [0, {"$subtract": [now, pause_at]}]}]},
+        current_expiry,
+    ]}
     try:
         result = await col_users.update_one(
             {"_id": "referral_data"},
-            {"$set": {
+            [{"$set": {
+                f"data.users.{user_key}.referral_access_until": resumed_expiry,
+                f"data.users.{user_key}.access_time_paused_at": 0,
                 f"data.users.{user_key}.access_bot_authorized": True,
                 f"data.users.{user_key}.access_bot_authorized_by": int(actor_id),
                 f"data.users.{user_key}.access_bot_authorized_at": now,
-            }},
+            }}],
         )
         if (getattr(result, "acknowledged", True) is False
                 or getattr(result, "matched_count", 0) <= 0):
@@ -4800,6 +4970,14 @@ async def admin_grant_access_bot_authorization(
     record["access_bot_authorized"] = True
     record["access_bot_authorized_by"] = int(actor_id)
     record["access_bot_authorized_at"] = now
+    try:
+        expiry = float(record.get("referral_access_until", 0) or 0)
+        pause_at = float(record.get("access_time_paused_at", 0) or 0)
+        if expiry > 0 and pause_at > 0:
+            record["referral_access_until"] = expiry + max(0.0, now - pause_at)
+    except (TypeError, ValueError, OverflowError):
+        pass
+    record["access_time_paused_at"] = 0
     _access_bot_auth_cache.pop(int(target_user_id), None)
     return {"ok": True, "already_authorized": False}
 
@@ -4813,9 +4991,24 @@ async def admin_adjust_referral_access_time(
         return {"ok": False, "error": "invalid_input"}
     user_key = str(int(target_user_id))
     now = time.time()
+    cached_record = referral_data.get("users", {}).get(user_key, {})
+    is_authorized = bool(
+        isinstance(cached_record, dict)
+        and cached_record.get("access_bot_authorized"))
+    try:
+        pause_at_cached = float(
+            cached_record.get("access_time_paused_at", 0) or 0)
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        pause_at_cached = 0.0
+    access_now = now if is_authorized else (pause_at_cached or now)
     change_id = str(change_id or f"{actor_id}-{time.time_ns()}")
     access_path = f"$data.users.{user_key}.referral_access_until"
+    pause_path = f"$data.users.{user_key}.access_time_paused_at"
     ledger_path = f"$data.users.{user_key}.access_time_ledger"
+    pause_value_expr = {"$convert": {
+        "input": {"$ifNull": [pause_path, 0]},
+        "to": "double", "onError": 0, "onNull": 0,
+    }}
     try:
         # Only fetch the selected user's record. The referral document also
         # contains payment/history data and can be very large.
@@ -4853,12 +5046,12 @@ async def admin_adjust_referral_access_time(
     }}
     duration_seconds = int(duration_minutes) * 60
     if add_time:
-        new_expiry_expr = {"$add": [{"$max": [current_expr, now]}, duration_seconds]}
+        new_expiry_expr = {"$add": [{"$max": [current_expr, access_now]}, duration_seconds]}
         action = "admin_add_time"
     else:
         new_expiry_expr = {"$cond": [
-            {"$gt": [current_expr, now]},
-            {"$max": [now, {"$subtract": [current_expr, duration_seconds]}]},
+            {"$gt": [current_expr, access_now]},
+            {"$max": [access_now, {"$subtract": [current_expr, duration_seconds]}]},
             0,
         ]}
         action = "admin_reduce_time"
@@ -4883,6 +5076,12 @@ async def admin_adjust_referral_access_time(
             [{"$set": {
                 f"data.users.{user_key}.referral_access_until": new_expiry_expr,
                 f"data.users.{user_key}.access_time_ledger": ledger_append_expr,
+                f"data.users.{user_key}.access_time_paused_at": (
+                    0 if is_authorized else {
+                        "$cond": [{"$gt": [pause_value_expr, 0]},
+                                  pause_value_expr, now]
+                    }
+                ),
             }}],
         )
         if (getattr(result, "acknowledged", True) is False
@@ -4928,6 +5127,8 @@ async def admin_adjust_referral_access_time(
 
     cached_record = _ensure_user_record(referral_data, target_user_id)
     cached_record["referral_access_until"] = new_expiry
+    cached_record["access_time_paused_at"] = latest_record.get(
+        "access_time_paused_at", 0)
     if isinstance(latest_record, dict) and isinstance(latest_record.get("access_time_ledger"), list):
         cached_record["access_time_ledger"] = latest_record["access_time_ledger"]
     return {"ok": True, "new_expiry": new_expiry}
@@ -5165,6 +5366,12 @@ def _ensure_user_record(data: Dict[str, Any], user_id: int) -> Dict[str, Any]:
     record.setdefault("refs", 0)
     record.setdefault("referrer_id", None)
     record.setdefault("balance_ledger", [])
+    if not record.get("access_bot_authorized"):
+        try:
+            if float(record.get("access_time_paused_at", 0) or 0) <= 0:
+                record["access_time_paused_at"] = time.time()
+        except (TypeError, ValueError, OverflowError):
+            record["access_time_paused_at"] = time.time()
     return record
 
 
@@ -6445,6 +6652,22 @@ async def process_successful_referral(
             referrer_balance = f"$data.users.{referrer_id_str}.balance"
             referrer_refs = f"$data.users.{referrer_id_str}.refs"
             referrer_access_until = f"$data.users.{referrer_id_str}.referral_access_until"
+            referrer_access_paused_at = f"$data.users.{referrer_id_str}.access_time_paused_at"
+            referrer_authorized = {"$eq": [
+                {"$ifNull": [f"$data.users.{referrer_id_str}.access_bot_authorized", False]},
+                True,
+            ]}
+            referrer_pause_at = {"$convert": {
+                "input": {"$ifNull": [referrer_access_paused_at, 0]},
+                "to": "double", "onError": 0, "onNull": 0,
+            }}
+            referrer_pause_anchor = {"$cond": [
+                {"$gt": [referrer_pause_at, 0]},
+                referrer_pause_at, grant_time,
+            ]}
+            referrer_access_clock = {"$cond": [
+                referrer_authorized, grant_time, referrer_pause_anchor,
+            ]}
             referrer_daily_date = f"$data.users.{referrer_id_str}.referral_daily_date"
             referrer_daily_count = f"$data.users.{referrer_id_str}.referral_daily_count"
             referrer_balance_ledger = f"$data.users.{referrer_id_str}.balance_ledger"
@@ -6472,7 +6695,7 @@ async def process_successful_referral(
             }}
             access_until_expr = {"$cond": [
                 {"$eq": [reward_mode, "time"]},
-                {"$add": [{"$max": [current_access_expr, grant_time]},
+                {"$add": [{"$max": [current_access_expr, referrer_access_clock]},
                           bonus_time_seconds]},
                 {"$ifNull": [referrer_access_until, 0]},
             ]}
@@ -6529,6 +6752,8 @@ async def process_successful_referral(
                     f"data.users.{referrer_id_str}.balance": balance_after_expr,
                     f"data.users.{referrer_id_str}.referral_reward_balance": referral_reward_balance_expr,
                     f"data.users.{referrer_id_str}.referral_access_until": access_until_expr,
+                    f"data.users.{referrer_id_str}.access_time_paused_at": {
+                        "$cond": [referrer_authorized, 0, referrer_pause_anchor]},
                     f"data.users.{referrer_id_str}.refs": refs_expr,
                     f"data.users.{referrer_id_str}.balance_ledger": {"$slice": [
                         {"$concatArrays": [balance_ledger_expr, [reward_event]]}, -100]},
@@ -15342,10 +15567,23 @@ async def _recover_payments_from_date(start_day: Any) -> Dict[str, Any]:
             credit_at = paid_dt.timestamp()
             balance_path = f"$data.users.{user_str}.balance"
             access_path = f"$data.users.{user_str}.referral_access_until"
+            pause_path = f"$data.users.{user_str}.access_time_paused_at"
+            authorized_expr = {"$eq": [
+                {"$ifNull": [f"$data.users.{user_str}.access_bot_authorized", False]},
+                True,
+            ]}
+            pause_at_expr = {"$convert": {
+                "input": {"$ifNull": [pause_path, 0]},
+                "to": "double", "onError": 0, "onNull": 0,
+            }}
+            pause_anchor_expr = {"$cond": [
+                {"$gt": [pause_at_expr, 0]}, pause_at_expr, credit_at,
+            ]}
+            access_clock_expr = {"$cond": [authorized_expr, credit_at, pause_anchor_expr]}
             current_balance = {"$convert": {"input": {"$ifNull": [balance_path, 0]}, "to": "long", "onError": 0, "onNull": 0}}
             current_access = {"$convert": {"input": {"$ifNull": [access_path, 0]}, "to": "double", "onError": 0, "onNull": 0}}
             new_balance = {"$add": [current_balance, amount]} if topup_type == "points" else current_balance
-            new_access = {"$add": [{"$max": [current_access, credit_at]}, time_minutes * 60]} if topup_type == "time" else {"$ifNull": [access_path, 0]}
+            new_access = {"$add": [{"$max": [current_access, access_clock_expr]}, time_minutes * 60]} if topup_type == "time" else {"$ifNull": [access_path, 0]}
             entry = {"request_id": str(request_id), "user_id": user_id, "amount": amount,
                      "transaction_id": transaction_id, "provider_account": info.get("provider_account"),
                      "paid_at": credit_at, "leaderboard_at": _payment_timestamp_seconds(info.get("leaderboard_at")),
@@ -15358,6 +15596,7 @@ async def _recover_payments_from_date(start_day: Any) -> Dict[str, Any]:
                     {"_id": "referral_data", f"data.payment_ledger.{ledger_key}": {"$exists": False}},
                     [{"$set": {f"data.users.{user_str}.balance": new_balance,
                                f"data.users.{user_str}.referral_access_until": new_access,
+                               f"data.users.{user_str}.access_time_paused_at": {"$cond": [authorized_expr, 0, pause_anchor_expr]},
                                f"data.payment_ledger.{ledger_key}": entry}}])
                 if getattr(write, "matched_count", 0) <= 0:
                     result["already_credited"] += 1
@@ -16334,6 +16573,19 @@ async def _finish_deposit(context: ContextTypes.DEFAULT_TYPE, request_id: str,
             credit_paid_at = time.time()
             balance_path = f"$data.users.{user_str}.balance"
             access_path = f"$data.users.{user_str}.referral_access_until"
+            pause_path = f"$data.users.{user_str}.access_time_paused_at"
+            authorized_expr = {"$eq": [
+                {"$ifNull": [f"$data.users.{user_str}.access_bot_authorized", False]},
+                True,
+            ]}
+            pause_at_expr = {"$convert": {
+                "input": {"$ifNull": [pause_path, 0]},
+                "to": "double", "onError": 0, "onNull": 0,
+            }}
+            pause_anchor_expr = {"$cond": [
+                {"$gt": [pause_at_expr, 0]}, pause_at_expr, credit_paid_at,
+            ]}
+            access_clock_expr = {"$cond": [authorized_expr, credit_paid_at, pause_anchor_expr]}
             current_balance_expr = {"$convert": {
                 "input": {"$ifNull": [balance_path, 0]},
                 "to": "long", "onError": 0, "onNull": 0,
@@ -16349,7 +16601,7 @@ async def _finish_deposit(context: ContextTypes.DEFAULT_TYPE, request_id: str,
             }}
             new_access_expr = {"$cond": [
                 {"$eq": [topup_type, "time"]},
-                {"$add": [{"$max": [current_access_expr, credit_paid_at]}, time_minutes * 60]},
+                {"$add": [{"$max": [current_access_expr, access_clock_expr]}, time_minutes * 60]},
                 {"$ifNull": [access_path, 0]},
             ]}
             ledger_entry = {
@@ -16373,6 +16625,8 @@ async def _finish_deposit(context: ContextTypes.DEFAULT_TYPE, request_id: str,
                     [{"$set": {
                         f"data.users.{user_str}.balance": new_balance_expr,
                         f"data.users.{user_str}.referral_access_until": new_access_expr,
+                        f"data.users.{user_str}.access_time_paused_at": {
+                            "$cond": [authorized_expr, 0, pause_anchor_expr]},
                         f"data.payment_ledger.{ledger_key}": ledger_entry,
                     }}],
                 )
@@ -21479,6 +21733,7 @@ async def post_init(application: ApplicationBuilder) -> None:
         raise RuntimeError(
             "MongoDB is reachable, but users.referral_data is missing or invalid; "
             "check the configured MongoDB database before starting the bot")
+    await initialize_unpurchased_access_time_freezes()
     logger.info("Startup readiness: loaded durable state for %s users in %.1fs",
                 len(referral_data["users"]), time.monotonic() - load_started)
 
@@ -21913,7 +22168,10 @@ async def has_access_bot_purchase(user_id: int) -> bool:
     try:
         doc = await col_users.find_one(
             {"_id": "referral_data"},
-            {f"data.users.{user_key}.access_bot_authorized": 1},
+            {f"data.users.{user_key}.access_bot_authorized": 1,
+             f"data.users.{user_key}.access_bot_authorized_at": 1,
+             f"data.users.{user_key}.referral_access_until": 1,
+             f"data.users.{user_key}.access_time_paused_at": 1},
         ) or {}
         data = doc.get("data", {}) if isinstance(doc, dict) else {}
         user_record = (data.get("users", {}) or {}).get(user_key, {})
@@ -21931,6 +22189,13 @@ async def has_access_bot_purchase(user_id: int) -> bool:
                     and int(entry.get("user_id", 0) or 0) == int(user_id)
                     for entry in ledger.values()
                 )
+        if allowed and isinstance(user_record, dict):
+            cached_user = _ensure_user_record(referral_data, int(user_id))
+            cached_user["access_bot_authorized"] = True
+            for field in ("access_bot_authorized_at", "referral_access_until",
+                          "access_time_paused_at"):
+                if field in user_record:
+                    cached_user[field] = user_record[field]
         _access_bot_auth_cache[int(user_id)] = (allowed, now)
         return allowed
     except Exception as exc:

@@ -9,6 +9,8 @@ Both programs use the same `krishna_otp_bot` MongoDB database. After a valid pay
 
 The Access Bot reads the same `settings.bot_settings`, `upi_settings`, `deposit_requests`, and `users.referral_data` documents as the Main Bot. It reuses the existing `NOBELOTS_API_KEY*` environment variables and MongoDB UPI settings; do not add a separate UPI ID or payment API configuration. Deposit minimum and preset amounts come from the shared Main Bot settings, with custom amounts supported up to ₹100,000. A successful Access Bot payment marks the Telegram user as authorized for the Main Bot, adds the points to the existing wallet balance, and sends a receipt with invoice and Main Bot link buttons. The Main Bot silently ignores non-admin users without an Access Bot purchase.
 
+Referral/free access time in the Main Bot is frozen for users until their Access Bot purchase is confirmed (or an admin grants authorization). The remaining time is preserved in MongoDB across restarts; after authorization, the countdown resumes from the frozen balance.
+
 ## Environment
 
 First Bot:
