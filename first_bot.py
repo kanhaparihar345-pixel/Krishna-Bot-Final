@@ -296,7 +296,6 @@ async def _create_request_locked(update,context,mode,amount,account=0):
         return
     minimum,_=limits(await shared_settings())
     if not minimum<=amount<=MAX_DEPOSIT_AMOUNT: await update.effective_message.reply_text(f"Minimum ₹{minimum:,}; maximum ₹{MAX_DEPOSIT_AMOUNT:,}."); return
-    if await active_request(update.effective_user.id): await update.effective_message.reply_text("Aapka payment session pehle se active hai. Existing QR par payment karein ya cancel/expire hone dein."); return
     settings=await shared_upi(); rid=uuid.uuid4().hex[:12].upper(); txn=""
     if mode=="auto":
         if not auto_available(settings,account): await update.effective_message.reply_text("AutoPay UPI/API account configured nahi hai."); return
@@ -400,6 +399,14 @@ async def verify_utr(update,context,utr):
     info=await read_request(rid)
     if not info or int(info.get("user_id",0))!=update.effective_user.id or info.get("status")!="pending": context.user_data.pop("access_utr_order",None); return
     if int(time.time()*1000)>=int(info.get("expires_ms",0)): await patch_request(rid,{"status":"expired"}); await update.effective_message.reply_text("Payment session expire ho gaya. /start karke naya deposit banayein."); context.user_data.pop("access_utr_order",None); return
+    if info.get("mode") == "manual":
+        try:
+            await patch_request(rid,{"utr":utr,"utr_submitted_at":datetime.now(timezone.utc)})
+            context.user_data["access_manual_wait_photo"] = True
+            await update.effective_message.reply_text("✅ UTR receive ho gaya. Ab payment receipt ka photo/screenshot bhejein:")
+        except Exception:
+            await update.effective_message.reply_text("⚠️ UTR save nahi ho paya. Thodi der baad dobara bhejein.")
+        return
     status=await update.effective_message.reply_text("Payment verify ho rahi hai, please wait...")
     try:
         if info.get("mode")=="auto":
@@ -410,11 +417,6 @@ async def verify_utr(update,context,utr):
             try: await status.delete()
             except Exception: pass
             await send_payment_success(context.bot,update.effective_user.id,rid,info)
-        else:
-            await patch_request(rid,{"utr":utr,"utr_submitted_at":datetime.now(timezone.utc)})
-            context.user_data["access_manual_wait_photo"] = True
-            await status.edit_text("✅ UTR receive ho gaya. Ab payment receipt ka photo/screenshot bhejein:")
-            return
     except Exception: await status.edit_text("⚠️ Payment verify nahi hui. UTR/payment details check karke active session mein dobara try karein.")
     context.user_data.pop("access_utr_order",None)
 

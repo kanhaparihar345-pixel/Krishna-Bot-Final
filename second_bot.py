@@ -11891,7 +11891,7 @@ async def handle_incoming_text_or_file(
             previous_info = copy.deepcopy(info)
             info["utr"] = utr
             info["utr_submitted_at"] = time.time()
-            if not await db_save_doc(col_deposits, "deposit_requests", deposit_requests):
+            if not await _persist_deposit_request_patch(request_id, info):
                 info.clear()
                 info.update(previous_info)
                 await update.message.reply_text(
@@ -11922,7 +11922,7 @@ async def handle_incoming_text_or_file(
             info["screenshot_file_id"] = update.message.photo[-1].file_id
             info["screenshot_submitted_at"] = time.time()
             info["status"] = "awaiting_approval"
-            if not await db_save_doc(col_deposits, "deposit_requests", deposit_requests):
+            if not await _persist_deposit_request_patch(request_id, info):
                 info.clear()
                 info.update(previous_info)
                 await update.message.reply_text(
