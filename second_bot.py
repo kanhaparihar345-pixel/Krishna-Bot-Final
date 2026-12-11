@@ -4733,6 +4733,39 @@ def format_referral_access_remaining(user_id: int) -> str:
     return " ".join(parts) or "less than 1m"
 
 
+async def admin_grant_access_bot_authorization(
+    target_user_id: int, actor_id: int,
+) -> Dict[str, Any]:
+    """Grant Access Bot authorization without requiring an Access Bot payment."""
+    if target_user_id <= 0 or target_user_id > 10**18:
+        return {"ok": False, "error": "invalid_input"}
+    user_key = str(int(target_user_id))
+    now = time.time()
+    try:
+        result = await col_users.update_one(
+            {"_id": "referral_data"},
+            {"$set": {
+                f"data.users.{user_key}.access_bot_authorized": True,
+                f"data.users.{user_key}.access_bot_authorized_by": int(actor_id),
+                f"data.users.{user_key}.access_bot_authorized_at": now,
+            }},
+        )
+        if (getattr(result, "acknowledged", True) is False
+                or getattr(result, "matched_count", 0) <= 0):
+            return {"ok": False, "error": "save_failed"}
+    except Exception as exc:
+        logger.error("Admin Access Bot authorization grant failed for %s (%s)",
+                     target_user_id, type(exc).__name__)
+        return {"ok": False, "error": "database_error"}
+
+    record = _ensure_user_record(referral_data, target_user_id)
+    record["access_bot_authorized"] = True
+    record["access_bot_authorized_by"] = int(actor_id)
+    record["access_bot_authorized_at"] = now
+    _access_bot_auth_cache.pop(int(target_user_id), None)
+    return {"ok": True, "already_authorized": False}
+
+
 async def admin_adjust_referral_access_time(
     target_user_id: int, duration_minutes: int, add_time: bool, actor_id: int,
     change_id: Optional[str] = None,
@@ -7063,6 +7096,7 @@ async def render_admin_panel_ui(query: Any, user_id: int) -> None:
         [InlineKeyboardButton(btn_fancy(title_case("Add Balance")), callback_data="admin_add_time_menu")],
         [InlineKeyboardButton(btn_fancy(title_case("Deduct Balance")), callback_data="admin_take_points_menu")],
         [InlineKeyboardButton(btn_fancy(title_case("Add Access Time")), callback_data="admin_add_access_time")],
+        [InlineKeyboardButton(btn_fancy(title_case("Grant Access (No Payment)")), callback_data="admin_grant_access")],
         [InlineKeyboardButton(btn_fancy(title_case("Reduce Access Time")), callback_data="admin_reduce_access_time")],
         [InlineKeyboardButton(btn_fancy(title_case("Broadcast Message")), callback_data="admin_broadcast_menu")],
         [InlineKeyboardButton(btn_fancy(title_case("Reset Balances")), callback_data="admin_reset_all_balances")],
@@ -10652,6 +10686,7 @@ async def handle_incoming_text_or_file(
             "waiting_leaderboard_payment_reference", "waiting_leaderboard_payment_date",
             "waiting_payment_analytics_date", "waiting_admin_payment_recovery_date",
             "waiting_admin_add_access_time_user", "waiting_admin_add_access_time_duration",
+            "waiting_admin_grant_access_user",
             "waiting_admin_reduce_access_time_user", "waiting_admin_reduce_access_time_duration",
             "waiting_admin_otp_period_start",
         }
@@ -12469,6 +12504,34 @@ async def handle_incoming_text_or_file(
                     ]])
                 await update.message.reply_text(
                     report_text, parse_mode="HTML", reply_markup=scan_markup
+                )
+                return
+            elif state == "waiting_admin_grant_access_user" and update.message.text:
+                raw_target = update.message.text.strip()
+                try:
+                    target_uid = int(raw_target)
+                    if not 1 <= target_uid <= 10**18:
+                        raise ValueError
+                except ValueError:
+                    await update.message.reply_text(
+                        "❌ Valid positive Telegram User ID bhejein.")
+                    return
+
+                result = await admin_grant_access_bot_authorization(target_uid, user_id)
+                if not result.get("ok"):
+                    user_search_state[user_id] = None
+                    context.user_data.pop("admin_grant_access_target", None)
+                    await update.message.reply_text(
+                        "❌ Access authorization save nahi ho saki. MongoDB/logs check karein.")
+                    return
+
+                user_search_state[user_id] = None
+                context.user_data.pop("admin_grant_access_target", None)
+                await update.message.reply_text(
+                    f"✅ User <code>{target_uid}</code> ko Access Bot purchase ke bina use karne ki permission de di gayi hai.",
+                    parse_mode="HTML",
+                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
+                        btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")]]),
                 )
                 return
             elif state in {
@@ -20218,6 +20281,33 @@ async def button_handler(
             "jo sabhi users ko broadcast karni hai:",
             InlineKeyboardMarkup(keyboard))
 
+    elif data == "admin_grant_access":
+        if not is_admin(user_id):
+            return
+        callback_chat = getattr(query.message, "chat", None)
+        if not callback_chat or getattr(callback_chat, "type", None) != "private":
+            await safe_query_answer(
+                query, "Grant Access sirf private admin chat mein use karein.", show_alert=True
+            )
+            return
+        user_search_state[user_id] = "waiting_admin_grant_access_user"
+        context.user_data.pop("admin_grant_access_target", None)
+        await safe_edit_message_html(
+            query,
+            "<b>Grant Access Without Payment</b>\n\n"
+            "Jis user ko Access Bot purchase ke bina second bot use karwana hai, "
+            "uski Telegram User ID bhejein.",
+            InlineKeyboardMarkup([[InlineKeyboardButton(
+                btn_fancy(title_case("Cancel")), callback_data="admin_cancel_grant_access")]]),
+            parse_mode="HTML")
+        return
+    elif data == "admin_cancel_grant_access":
+        if not is_admin(user_id):
+            return
+        user_search_state[user_id] = None
+        context.user_data.pop("admin_grant_access_target", None)
+        await render_admin_panel_ui(query, user_id)
+        return
     elif data in {"admin_add_access_time", "admin_reduce_access_time"}:
         if not is_admin(user_id):
             return
