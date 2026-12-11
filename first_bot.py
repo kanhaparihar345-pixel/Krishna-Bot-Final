@@ -121,7 +121,7 @@ def amount_keyboard(amounts, prefix):
     return InlineKeyboardMarkup(rows)
 
 def payment_keyboard(request_id):
-    return InlineKeyboardMarkup([[InlineKeyboardButton("Enter UTR / Send Screenshot", callback_data=f"access_utr_{request_id}")],[InlineKeyboardButton("Cancel Payment", callback_data=f"access_cancel_{request_id}")]])
+    return InlineKeyboardMarkup([[InlineKeyboardButton("Enter UTR", callback_data=f"access_utr_{request_id}")],[InlineKeyboardButton("Cancel Payment", callback_data=f"access_cancel_{request_id}")]])
 
 async def save_request(request_id, info):
     result = await deposit_collection.update_one({"_id":"deposit_requests",f"data.{request_id}":{"$exists":False}}, {"$set":{f"data.{request_id}":info}}, upsert=True)
@@ -370,7 +370,8 @@ async def enter_utr(query,context,rid):
     if not info or int(info.get("user_id",0))!=query.from_user.id or info.get("status")!="pending": await query.answer("Payment session nahi mila ya band hai.",show_alert=True); return
     if int(time.time()*1000)>=int(info.get("expires_ms",0)): await patch_request(rid,{"status":"expired"}); await query.answer("Payment session expire ho gaya.",show_alert=True); return
     context.user_data["access_utr_order"]=rid
-    await query.message.reply_text(f'{em("utr")} <b>𝐒ᴇɴᴅ 𝐘ᴏᴜʀ 𝐔𝐓𝐑 𝐎ʀ 𝐏ᴀʏᴍᴇɴᴛ 𝐒ᴄʀᴇᴇɴsʜᴏᴛ</b>',parse_mode="HTML",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Cancel Submission",callback_data="cancel_deposit_utr")]]))
+    context.user_data.pop("access_manual_wait_photo", None)
+    await query.message.reply_text(f'{em("utr")} <b>𝐄ɴᴛᴇʀ 𝐘ᴏᴜʀ 𝐔𝐓𝐑 𝐅ɪʀsᴛ</b>',parse_mode="HTML",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Cancel Submission",callback_data="cancel_deposit_utr")]]))
 async def send_payment_success(bot, user_id, rid, info):
     amount=int(info["amount"]); balance=int(info.get("new_balance",0)); txn=str(info.get("transaction_id","manual"))
     text=(f'{em("payment_received")} <b>𝐏ᴀʏᴍᴇɴᴛ 𝐑ᴇᴄᴇɪᴠᴇᴅ · ₹{amount:,}</b>\n\n'
@@ -410,9 +411,10 @@ async def verify_utr(update,context,utr):
             except Exception: pass
             await send_payment_success(context.bot,update.effective_user.id,rid,info)
         else:
-            await patch_request(rid,{"utr":utr,"status":"awaiting_approval"})
-            await context.bot.send_message(OWNER_ID,f'🧾 <b>Deposit Approval</b>\nUser: <code>{update.effective_user.id}</code>\nAmount: <b>₹{info["amount"]:,}</b>\nUTR: <code>{html.escape(utr)}</code>\nRequest: <code>{rid}</code>',parse_mode="HTML",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(f'✅ Approve +{info["amount"]}',callback_data=f"access_approve_{rid}"),InlineKeyboardButton("❌ Reject",callback_data=f"access_reject_{rid}")]]))
-            await status.edit_text("✅ UTR receive ho gaya. Admin verification ke baad balance add hoga.")
+            await patch_request(rid,{"utr":utr,"utr_submitted_at":datetime.now(timezone.utc)})
+            context.user_data["access_manual_wait_photo"] = True
+            await status.edit_text("✅ UTR receive ho gaya. Ab payment receipt ka photo/screenshot bhejein:")
+            return
     except Exception: await status.edit_text("⚠️ Payment verify nahi hui. UTR/payment details check karke active session mein dobara try karein.")
     context.user_data.pop("access_utr_order",None)
 
@@ -430,6 +432,9 @@ async def photo_handler(update, context):
         return
     if info.get("mode") != "manual":
         await message.reply_text("Screenshot submission sirf manual payment ke liye hai. Auto payment mein UTR bhejein.")
+        return
+    if not context.user_data.get("access_manual_wait_photo") or not info.get("utr"):
+        await message.reply_text("Pehle apna UTR bhejein; uske baad payment receipt ka photo maanga jayega.")
         return
     if int(time.time() * 1000) >= int(info.get("expires_ms", 0)):
         await patch_request(rid, {"status": "expired", "expired_at": datetime.now(timezone.utc)})
@@ -452,6 +457,7 @@ async def photo_handler(update, context):
         f'🧾 <b>Manual Deposit Screenshot</b>\n'
         f'User: <code>{int(info["user_id"])}</code>\n'
         f'Amount: <b>₹{int(info["amount"]):,}</b>\n'
+        f'UTR: <code>{html.escape(str(info.get("utr", "")))}</code>\n'
         f'Request: <code>{html.escape(str(rid))}</code>\n'
         f'UPI: <code>{html.escape(str(info.get("upi_id", "")))}</code>'
     )
@@ -465,8 +471,9 @@ async def photo_handler(update, context):
         await patch_request(rid, {"status": "pending", "proof_file_id": None, "proof_type": None})
         await message.reply_text("Screenshot admin tak nahi pahunchi. Thodi der baad dobara bhejein.")
         return
+    context.user_data.pop("access_manual_wait_photo", None)
     context.user_data.pop("access_utr_order", None)
-    await message.reply_text("✅ Screenshot admin ko bhej di. Verification ke baad balance add hoga.")
+    await message.reply_text("✅ Aapka UTR aur payment photo admin ko bhej diya gaya hai. Kripya verification ke liye pratiksha karein.")
 
 async def update_admin_review_message(query, text):
     if query.message and query.message.photo:
