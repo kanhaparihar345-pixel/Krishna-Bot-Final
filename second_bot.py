@@ -13755,7 +13755,12 @@ async def search_and_connect_device(
 
     if found_item:
         number = exact_source_clean_number(found_item.get("sim"))
-        if not number or number in unavailable_numbers:
+        query_digits = _search_number_digits(query_str)
+        reconnect_existing_number = bool(
+            number and query_digits and query_digits == number
+            and not any(char.isalpha() for char in query_str)
+        )
+        if not number or (number in unavailable_numbers and not reconnect_existing_number):
             await reply_target.reply_text(
                 "Yeh number aap pehle sync kar chuke hain; koi naya number select karein.")
             return
@@ -13769,7 +13774,8 @@ async def search_and_connect_device(
             await reply_target.reply_text(
                 "Yeh number abhi offline hai. Online number ke liye dobara try karein.")
             return
-        if not await mark_user_device_seen(user_id, found_item):
+        if (not reconnect_existing_number
+                and not await mark_user_device_seen(user_id, found_item)):
             await reply_target.reply_text(
                 "Yeh number pehle hi sync ho chuka hai; koi naya number select karein.")
             return
