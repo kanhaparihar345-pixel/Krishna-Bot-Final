@@ -252,14 +252,14 @@ FIREBASE_MIN_DEVICE_MESSAGES = 0
 REPEATED_NON_OTP_SPAM_MIN_COUNT = 5
 FIREBASE_SCAN_MAX_CONCURRENCY = _bounded_env_int(
     "FIREBASE_SCAN_WORKER_LIMIT", 15, 1, 32)
-# Normal discovery and startup use fifteen bounded workers. Live OTP polling
-# has its own worker pool and must not downgrade Firebase discovery.
+# Normal discovery and startup use up to fifteen bounded workers. Automatic
+# discovery drops to one worker during live OTP polling to preserve responsiveness.
 FIREBASE_SCAN_DURING_OTP_MAX_CONCURRENCY = _bounded_env_int(
     "FIREBASE_SCAN_DURING_OTP_WORKER_LIMIT", 15, 1, 24)
 FIREBASE_AUTO_SCAN_MAX_CONCURRENCY = _bounded_env_int(
-    "FIREBASE_AUTO_SCAN_WORKER_LIMIT", 3, 1, 32)
+    "FIREBASE_AUTO_SCAN_WORKER_LIMIT", 15, 1, 32)
 FIREBASE_STARTUP_SCAN_WORKER_LIMIT = _bounded_env_int(
-    "FIREBASE_STARTUP_SCAN_WORKER_LIMIT", 3, 1, 32)
+    "FIREBASE_STARTUP_SCAN_WORKER_LIMIT", 15, 1, 32)
 FIREBASE_FAST_SCAN_WORKER_LIMIT = _bounded_env_int(
     "FIREBASE_FAST_SCAN_WORKER_LIMIT", 30, 1, 50)
 # Full discovery repeats at a bounded cadence so it cannot monopolize the event loop.
