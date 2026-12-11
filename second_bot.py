@@ -219,6 +219,7 @@ col_app_requests = db["app_requests"]
 col_otps_count = db["otps_count"]
 col_user_number_history = db["user_number_history"]
 col_user_otp_number_usage = db["user_otp_number_usage"]
+col_user_synced_numbers = db["user_synced_numbers"]
 col_user_pinned_apps = db["user_pinned_apps"]
 
 BOT_USERNAME = os.getenv("BOT_USERNAME", "KrishnnnaaOtpBot")
@@ -751,6 +752,8 @@ async def ensure_performance_indexes() -> None:
     try:
         await col_user_otp_number_usage.create_index(
             "user_id", name="user_id_lookup")
+        await col_user_synced_numbers.create_index(
+            "user_id", name="synced_user_id_lookup")
     except Exception as exc:
         logger.warning("Performance index setup skipped (%s)", type(exc).__name__)
 
@@ -873,6 +876,9 @@ async def render_user_number_history(query: Any, user_id: int, page: int = 0) ->
 
 legacy_otp_history_seeded_users: set[int] = set()
 legacy_otp_history_seed_lock = asyncio.Lock()
+user_used_otp_numbers_cache: Dict[int, set[str]] = {}
+user_used_otp_numbers_loaded: set[int] = set()
+user_used_otp_numbers_locks: Dict[int, asyncio.Lock] = {}
 
 
 async def seed_legacy_otp_numbers(user_id: int) -> None:
@@ -905,14 +911,71 @@ async def seed_legacy_otp_numbers(user_id: int) -> None:
 
 async def get_user_used_otp_numbers(user_id: int) -> set[str]:
     """Return every normalized number that has already delivered an OTP to this user."""
-    await seed_legacy_otp_numbers(user_id)
-    rows = await col_user_otp_number_usage.find(
-        {"user_id": int(user_id)}, {"number": 1}).to_list(length=None)
-    return {
-        number for row in rows
-        if isinstance(row, dict)
-        and (number := exact_source_clean_number(row.get("number")))
-    }
+    user_id = int(user_id)
+    if user_id in user_used_otp_numbers_loaded:
+        return set(user_used_otp_numbers_cache.get(user_id, set()))
+    lock = user_used_otp_numbers_locks.setdefault(user_id, asyncio.Lock())
+    async with lock:
+        if user_id not in user_used_otp_numbers_loaded:
+            await seed_legacy_otp_numbers(user_id)
+            rows = await col_user_otp_number_usage.find(
+                {"user_id": user_id}, {"number": 1}).to_list(length=None)
+            user_used_otp_numbers_cache[user_id] = {
+                number for row in rows
+                if isinstance(row, dict)
+                and (number := exact_source_clean_number(row.get("number")))
+            }
+            user_used_otp_numbers_loaded.add(user_id)
+    return set(user_used_otp_numbers_cache.get(user_id, set()))
+
+
+async def get_user_seen_devices(user_id: int) -> set[str]:
+    """Load canonical phone numbers already synced to this user, once per process."""
+    user_id = int(user_id)
+    if user_id in user_seen_devices_loaded:
+        return user_seen_devices.setdefault(user_id, set())
+    lock = user_seen_devices_locks.setdefault(user_id, asyncio.Lock())
+    async with lock:
+        if user_id not in user_seen_devices_loaded:
+            rows = await col_user_synced_numbers.find(
+                {"user_id": user_id}, {"number": 1}).to_list(length=None)
+            seen = user_seen_devices.setdefault(user_id, set())
+            seen.update(
+                number for row in rows if isinstance(row, dict)
+                and (number := exact_source_clean_number(row.get("number")))
+            )
+            user_seen_devices_loaded.add(user_id)
+    return user_seen_devices.setdefault(user_id, set())
+
+
+async def mark_user_device_seen(user_id: int, item: Dict[str, Any]) -> bool:
+    """Persist a first-time synced phone atomically; return false if already seen."""
+    number = exact_source_clean_number(item.get("sim"))
+    if not number:
+        return False
+    seen = await get_user_seen_devices(user_id)
+    lock = user_seen_devices_locks.setdefault(int(user_id), asyncio.Lock())
+    async with lock:
+        if number in seen:
+            return False
+        try:
+            result = await col_user_synced_numbers.update_one(
+                {"_id": f"{int(user_id)}:{number}"},
+                {"$setOnInsert": {
+                    "user_id": int(user_id), "number": number,
+                    "device_key": str(item.get("key", "")),
+                    "synced_at": time.time(),
+                }}, upsert=True)
+        except Exception as exc:
+            if getattr(exc, "code", None) == 11000:
+                seen.add(number)
+                return False
+            raise
+        if getattr(result, "upserted_id", None) is None:
+            seen.add(number)
+            return False
+        seen.add(number)
+        return True
 
 
 async def reconcile_historical_otp_number_charges() -> None:
@@ -1190,15 +1253,17 @@ def build_otp_period_reconciliation_txt(result: Dict[str, Any]) -> str:
 
 
 async def get_user_available_device_pool(user_id: int, server: str) -> List[Dict[str, Any]]:
-    """Exclude numbers already used by this Telegram user; invalid phones fail closed."""
+    """Exclude every phone already OTP-used or synced to this Telegram user."""
     used_numbers = await get_user_used_otp_numbers(user_id)
+    synced_numbers = await get_user_seen_devices(user_id)
+    unavailable_numbers = used_numbers | synced_numbers
     available = []
     seen_numbers = set()
     for item in recent_otp_device_pool(server):
         if not isinstance(item, dict):
             continue
         number = exact_source_clean_number(item.get("sim"))
-        if not number or number in used_numbers or number in seen_numbers:
+        if not number or number in unavailable_numbers or number in seen_numbers:
             continue
         seen_numbers.add(number)
         available.append(item)
@@ -2366,6 +2431,9 @@ session_otp_deducted_keys: set = set()
 session_otp_deduction_lock = asyncio.Lock()
 otp_balance_charge_locks: Dict[int, asyncio.Lock] = {}
 user_seen_devices: Dict[int, set] = {}
+user_seen_devices_loaded: set[int] = set()
+user_seen_devices_locks: Dict[int, asyncio.Lock] = {}
+startup_access_migration_task: Optional[asyncio.Task] = None
 
 MEMBERSHIP_API_TIMEOUT_SECONDS = _bounded_env_float(
     "MEMBERSHIP_API_TIMEOUT_SECONDS", 5.0, 1.0, 8.0)
@@ -3050,12 +3118,13 @@ def user_access_clock_now(user_id: int, now: Optional[float] = None) -> float:
     return paused_at if paused_at > 0 else now
 
 
-async def initialize_unpurchased_access_time_freezes() -> None:
-    """Freeze existing unpaid expiries at rollout and recognize legacy purchases."""
+def prepare_unpurchased_access_time_freezes() -> tuple[float, list[tuple[str, Dict[str, Any], bool]]]:
+    """Apply rollout access-clock fixes in memory and prepare durable updates."""
     users = referral_data.get("users", {}) if isinstance(referral_data, dict) else {}
     ledger = referral_data.get("payment_ledger", {}) if isinstance(referral_data, dict) else {}
     if not isinstance(users, dict):
-        return
+        return time.time(), []
+
     purchased_ids = {}
     if isinstance(ledger, dict):
         for entry in ledger.values():
@@ -3069,13 +3138,38 @@ async def initialize_unpurchased_access_time_freezes() -> None:
                 purchased_ids.setdefault(uid, entry)
 
     now = time.time()
-    work = []
-    for user_key, record in users.items():
+    work: list[tuple[str, Dict[str, Any], bool]] = []
+    for raw_user_key, record in users.items():
         if not isinstance(record, dict) or record.get("access_bot_authorized"):
             continue
-        purchase = purchased_ids.get(str(user_key))
+        user_key = str(raw_user_key)
+        purchase = purchased_ids.get(user_key)
         if purchase:
-            work.append((str(user_key), record, purchase))
+            try:
+                paid_at = float(purchase.get("paid_at", now) or now)
+            except (TypeError, ValueError, OverflowError):
+                paid_at = now
+            try:
+                pause_at = float(record.get("access_time_paused_at", 0) or 0)
+            except (TypeError, ValueError, OverflowError):
+                pause_at = 0.0
+            update: Dict[str, Any] = {
+                "access_bot_authorized": True,
+                "access_bot_authorized_at": paid_at,
+            }
+            if pause_at > 0:
+                try:
+                    old_expiry = float(record.get("referral_access_until", 0) or 0)
+                except (TypeError, ValueError, OverflowError):
+                    old_expiry = 0.0
+                update.update({
+                    "referral_access_until": (
+                        old_expiry + max(0.0, paid_at - pause_at)
+                        if old_expiry > 0 else old_expiry),
+                    "access_time_paused_at": 0,
+                })
+            record.update(update)
+            work.append((user_key, update, True))
             continue
         try:
             expiry = float(record.get("referral_access_until", 0) or 0)
@@ -3083,80 +3177,60 @@ async def initialize_unpurchased_access_time_freezes() -> None:
         except (TypeError, ValueError, OverflowError):
             continue
         if expiry > 0 and pause_at <= 0:
-            work.append((str(user_key), record, None))
+            update = {"access_time_paused_at": now}
+            record.update(update)
+            work.append((user_key, update, False))
+    return now, work
+
+
+async def persist_unpurchased_access_time_freezes(
+    work: list[tuple[str, Dict[str, Any], bool]],
+) -> None:
+    """Persist precomputed access-clock migration updates in bounded workers."""
     if not work:
         return
 
-    semaphore = asyncio.Semaphore(32)
+    async def persist_one(user_key: str, update: Dict[str, Any], purchased: bool) -> None:
+        query = {"_id": "referral_data"}
+        if purchased:
+            query[f"data.users.{user_key}.access_bot_authorized"] = {"$ne": True}
+        else:
+            query.update({
+                f"data.users.{user_key}.access_bot_authorized": {"$ne": True},
+                "$or": [
+                    {f"data.users.{user_key}.access_time_paused_at": {"$exists": False}},
+                    {f"data.users.{user_key}.access_time_paused_at": {"$lte": 0}},
+                ],
+            })
+        await col_users.update_one(
+            query,
+            {"$set": {f"data.users.{user_key}.{key}": value
+                      for key, value in update.items()}},
+        )
 
-    async def migrate_one(user_key: str, record: dict, purchase: Optional[dict]) -> None:
-        async with semaphore:
-            if purchase:
-                # Old Access Bot ledger records predate the authorization marker.
-                try:
-                    paid_at = float(purchase.get("paid_at", now) or now)
-                except (TypeError, ValueError, OverflowError):
-                    paid_at = now
-                try:
-                    pause_at = float(record.get("access_time_paused_at", 0) or 0)
-                except (TypeError, ValueError, OverflowError):
-                    pause_at = 0.0
-                update = {"access_bot_authorized": True,
-                          "access_bot_authorized_at": paid_at}
-                if pause_at > 0:
-                    try:
-                        old_expiry = float(record.get("referral_access_until", 0) or 0)
-                    except (TypeError, ValueError, OverflowError):
-                        old_expiry = 0.0
-                    shifted_expiry = (
-                        old_expiry + max(0.0, paid_at - pause_at)
-                        if old_expiry > 0 else old_expiry)
-                    update.update({"referral_access_until": shifted_expiry,
-                                   "access_time_paused_at": 0})
-                result = await col_users.update_one(
-                    {"_id": "referral_data",
-                     f"data.users.{user_key}.access_bot_authorized": {"$ne": True}},
-                    {"$set": {f"data.users.{user_key}.{key}": value
-                              for key, value in update.items()}},
-                )
-                if getattr(result, "matched_count", 0) > 0:
-                    record.update(update)
-            else:
-                result = await col_users.update_one(
-                    {"_id": "referral_data",
-                     f"data.users.{user_key}.access_bot_authorized": {"$ne": True},
-                     "$or": [
-                         {f"data.users.{user_key}.access_time_paused_at": {"$exists": False}},
-                         {f"data.users.{user_key}.access_time_paused_at": {"$lte": 0}},
-                     ]},
-                    {"$set": {
-                        f"data.users.{user_key}.access_time_paused_at": now}},
-                )
-                if getattr(result, "matched_count", 0) > 0:
-                    record["access_time_paused_at"] = now
-
-    async def migrate_batch(batch: list) -> list[Exception]:
-        failures = []
-        for user_key, record, purchase in batch:
-            try:
-                await migrate_one(user_key, record, purchase)
-            except Exception as exc:
-                failures.append(exc)
-        return failures
-
-    started = time.monotonic()
-    worker_count = min(32, len(work))
-    batch_results = await asyncio.gather(
-        *(migrate_batch(work[index::worker_count])
-          for index in range(worker_count)),
-    )
-    failures = [failure for batch in batch_results for failure in batch]
+    failures = []
+    for offset in range(0, len(work), 8):
+        batch = work[offset:offset + 8]
+        results = await asyncio.gather(
+            *(persist_one(user_key, update, purchased)
+              for user_key, update, purchased in batch),
+            return_exceptions=True,
+        )
+        failures.extend(result for result in results
+                        if isinstance(result, Exception))
+        await asyncio.sleep(0)
     if failures:
         logger.error("Access-time startup migration failed for %s records (%s)",
                      len(failures), type(failures[0]).__name__)
         raise failures[0]
-    logger.info("Access-time freeze migration completed for %s records in %.2fs",
-                len(work), time.monotonic() - started)
+    logger.info("Access-time freeze migration completed for %s records",
+                len(work))
+
+
+async def initialize_unpurchased_access_time_freezes() -> None:
+    """Freeze existing unpaid expiries at rollout and recognize legacy purchases."""
+    _, work = prepare_unpurchased_access_time_freezes()
+    await persist_unpurchased_access_time_freezes(work)
 
 
 def is_free_mode_active() -> bool:
@@ -4921,6 +4995,15 @@ async def clear_user_session_sms_messages(
 
     await asyncio.gather(*(delete_one(message_id) for message_id in message_ids),
                          return_exceptions=True)
+
+
+def schedule_user_session_sms_cleanup(
+    context: Any, user_id: int, session_token: Optional[str],
+) -> None:
+    """Delete outgoing-session OTP messages without delaying Next rendering."""
+    task = asyncio.create_task(
+        clear_user_session_sms_messages(context, user_id, session_token))
+    task.add_done_callback(_consume_background_exception)
 
 
 def get_user_balance(user_id: int) -> int:
@@ -13627,16 +13710,15 @@ async def search_and_connect_device(
     found_item = None
     real_sim_found = "Not Found"
     matched_srv_name = "Server 1"
-    seen_for_user = user_seen_devices.setdefault(user_id, set())
+    seen_for_user = await get_user_seen_devices(user_id)
+    used_otp_numbers = await get_user_used_otp_numbers(user_id)
+    unavailable_numbers = seen_for_user | used_otp_numbers
     all_pools = {
         srv: [item for item in searchable_device_pool(srv)
-              if exact_source_clean_number(item.get("sim"))]
+              if (number := exact_source_clean_number(item.get("sim")))
+              and number not in unavailable_numbers]
         for srv in cached_servers_pool
     }
-    if all_pools and not any(
-            item.get("key") not in seen_for_user
-            for pool in all_pools.values() for item in pool):
-        seen_for_user.clear()
     best_match_rank: Optional[int] = None
     for srv_name, pool in all_pools.items():
         for idx, item in enumerate(pool):
@@ -13679,6 +13761,11 @@ async def search_and_connect_device(
             logger.warning("Watched-number search fallback failed (%s)", type(exc).__name__)
 
     if found_item:
+        number = exact_source_clean_number(found_item.get("sim"))
+        if not number or number in unavailable_numbers:
+            await reply_target.reply_text(
+                "Yeh number aap pehle sync kar chuke hain; koi naya number select karein.")
+            return
         try:
             live_latency = await check_device_ping(
                 await get_firebase_scan_session(),
@@ -13689,7 +13776,10 @@ async def search_and_connect_device(
             await reply_target.reply_text(
                 "Yeh number abhi offline hai. Online number ke liye dobara try karein.")
             return
-        user_seen_devices.setdefault(user_id, set()).add(found_item["key"])
+        if not await mark_user_device_seen(user_id, found_item):
+            await reply_target.reply_text(
+                "Yeh number pehle hi sync ho chuka hai; koi naya number select karein.")
+            return
         session_started_ms = time.time() * 1000
         otp_cache_key = f"{user_id}_{found_item['key']}"
         user_active_number.pop(user_id, None)
@@ -14435,41 +14525,49 @@ async def show_multiple_numbers_dashboard(query: Any, user_id: int,
     if not server_pool:
         await safe_query_answer(query, "Aapko OTP mil chuke numbers repeat nahi honge; is server par ab koi unused number nahi hai.", show_alert=True)
         return
-    bot_inst = getattr(query, "_bot", None) or getattr(query, "bot", None)
-    current_message_id = getattr(getattr(query, "message", None), "message_id", None)
-    await clear_user_previous_messages(
-        context=type("obj", (object,), {"bot": bot_inst})(), user_id=user_id,
-        keep_message_id=current_message_id)
-    user_active_number.pop(user_id, None)
-    user_multiple_numbers.pop(user_id, None)
-    user_session_expiry[user_id] = time.time() + 600
-    user_active_server_name[user_id] = srv_name
-    user_selection_mode[user_id] = "multiple"
-    user_current_screen[user_id] = "dashboard"
-    user_seen_devices.setdefault(user_id, set())
+    seen_for_user = await get_user_seen_devices(user_id)
 
     multiple_number_limit = (
         PREMIUM_MULTIPLE_NUMBER_MODE_LIMIT if is_premium(user_id)
         else MULTIPLE_NUMBER_MODE_LIMIT
     )
     unreserved_pool = await get_unreserved_session_devices(user_id, server_pool)
-    unseen_items = [item for item in unreserved_pool
-                    if item.get("key") not in user_seen_devices[user_id]]
-    if len(unseen_items) < multiple_number_limit:
-        user_seen_devices[user_id].clear()
-        unseen_items = list(unreserved_pool)
-    if len(unseen_items) < multiple_number_limit:
+    unseen_items = [
+        item for item in unreserved_pool
+        if exact_source_clean_number(item.get("sim")) not in seen_for_user
+    ]
+    if not unseen_items:
         await safe_query_answer(
-            query, session_allocation_message("number_in_use"), show_alert=True)
+            query,
+            "Aap is server ke saare unique numbers sync kar chuke hain. Naye scan numbers aane par dobara try karein.",
+            show_alert=True)
         return
-    selected_items = random.sample(unseen_items, multiple_number_limit)
+    selected_items = random.sample(
+        unseen_items, min(multiple_number_limit, len(unseen_items)))
     allocation_ok, allocation_reason = await reserve_session_devices(
         user_id, selected_items, allow_existing_session=allow_existing_session)
     if not allocation_ok:
         await safe_query_answer(
             query, session_allocation_message(allocation_reason), show_alert=True)
         return
-    user_seen_devices[user_id].update(item.get("key") for item in selected_items)
+    for item in selected_items:
+        if not await mark_user_device_seen(user_id, item):
+            await safe_query_answer(
+                query, "Ek number abhi kisi aur request mein sync ho gaya. Dobara try karein.",
+                show_alert=True)
+            return
+    if allow_existing_session:
+        previous_sms_token = active_user_session_sms_token(user_id)
+        if previous_sms_token:
+            schedule_user_session_sms_cleanup(
+                type("obj", (object,), {"bot": getattr(query, "_bot", None) or getattr(query, "bot", None)})(),
+                user_id, previous_sms_token)
+    user_active_number.pop(user_id, None)
+    user_multiple_numbers.pop(user_id, None)
+    user_session_expiry[user_id] = time.time() + 600
+    user_active_server_name[user_id] = srv_name
+    user_selection_mode[user_id] = "multiple"
+    user_current_screen[user_id] = "dashboard"
     user_multiple_numbers[user_id] = []
     multiple_numbers = user_multiple_numbers[user_id]
 
@@ -14570,7 +14668,8 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
                                 preserve_current: bool = False,
                                 selected_idx: Optional[int] = None,
                                 context: Any = None,
-                                allow_existing_session: bool = False) -> None:
+                                allow_existing_session: bool = False,
+                                fast_response: bool = False) -> None:
     session_request_started_ms = time.time() * 1000
     previous_active_for_selection = user_active_number.get(user_id, {})
     if not can_use_paid_service(user_id) and not preserve_current:
@@ -14648,13 +14747,18 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
             await safe_query_answer(
                 query, session_allocation_message("number_in_use"), show_alert=True)
             return
-        unseen_items = [it for it in unreserved_pool if it["key"] not in user_seen_devices[user_id]]
+        seen_numbers = await get_user_seen_devices(user_id)
+        unseen_items = [
+            candidate for candidate in unreserved_pool
+            if exact_source_clean_number(candidate.get("sim")) not in seen_numbers
+        ]
         if not unseen_items:
-            user_seen_devices[user_id].clear()
-            unseen_items = unreserved_pool
-        # Do not serve numbers in pool order. Keep each number seen once per
-        # user until the complete unseen pool is exhausted, then start a new
-        # randomized cycle.
+            await safe_query_answer(
+                query,
+                "Aap is server ke saare unique numbers sync kar chuke hain. Naye scan numbers aane par dobara try karein.",
+                show_alert=True)
+            return
+        # Each candidate is sampled randomly and permanently consumed per user.
         item = random.choice(unseen_items)
     if not preserve_current:
         allocation_ok, allocation_reason = await reserve_session_devices(
@@ -14663,7 +14767,16 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
             await safe_query_answer(
                 query, session_allocation_message(allocation_reason), show_alert=True)
             return
-    user_seen_devices[user_id].add(item["key"])
+        if not await mark_user_device_seen(user_id, item):
+            await safe_query_answer(
+                query, "Yeh number pehle hi sync ho chuka hai. Dobara Next dabayein.",
+                show_alert=True)
+            return
+        if allow_existing_session:
+            previous_sms_token = active_user_session_sms_token(user_id)
+            if previous_sms_token:
+                schedule_user_session_sms_cleanup(
+                    context, user_id, previous_sms_token)
     idx = server_pool.index(item)
     user_active_index[user_id] = (srv_name, idx)
     ist = timezone(timedelta(hours=5, minutes=30))
@@ -14715,52 +14828,56 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
         # if it arrives during this history request.
         last_seen_msg_id[otp_cache_key] = ""
     latest_history_loaded = False
-    try:
-        session = await get_http_session()
-        history_url = (
-            f"{str(item['url']).rstrip('/')}/messages/"
-            f"{quote(str(item['key']), safe='')}.json"
-        )
-        current_messages = await fetch_json_async(
-            session, history_url, timeout=4.0, retries=1,
-            source="otp.dashboard_baseline")
-        if history_has_sim_replacement_request(current_messages):
-            logger.info(
-                "Filtered cached dashboard node %s on %s: SIM/eSIM replacement request found",
-                str(item.get("key", ""))[:32], srv_name)
-            await remove_cached_device_from_pool(srv_name, item)
-            await clear_user_session_sms_messages(context, user_id)
-            user_active_number.pop(user_id, None)
-            user_session_expiry.pop(user_id, None)
-            user_active_server_name.pop(user_id, None)
-            user_custom_app_session.pop(user_id, None)
-            try:
-                await safe_query_answer(query,
-                    "Yeh number SIM/eSIM replacement request wali SMS ki wajah se skip kar diya gaya hai. Doosra number lein.",
-                    show_alert=True)
-            except Exception:
-                pass
-            return
-        if isinstance(current_messages, (dict, list)) and len(current_messages) > 0:
-            latest_history_loaded = True
-            limit_message_ms = latest_verified_sms_limit_timestamp_ms(current_messages)
-            limit_exceeded_today = limit_message_ms is not None
-        if new_otp_baseline and isinstance(current_messages, (dict, list)):
-            record_otp_session_baseline(
-                current_messages, otp_cache_key, session_started_ms)
-            baseline_items = (
-                [(str(k), v) for k, v in current_messages.items() if isinstance(v, dict)]
-                if isinstance(current_messages, dict)
-                else [(str(i), v) for i, v in enumerate(current_messages) if isinstance(v, dict)]
-            )
-            if baseline_items:
-                last_seen_msg_id[otp_cache_key] = session_baseline_cursor(
-                    current_messages, session_started_ms)
-        elif new_otp_baseline:
-            otp_session_baseline_pending.add(otp_cache_key)
-    except Exception:
+    if fast_response:
         if new_otp_baseline:
             otp_session_baseline_pending.add(otp_cache_key)
+    else:
+        try:
+            session = await get_http_session()
+            history_url = (
+                f"{str(item['url']).rstrip('/')}/messages/"
+                f"{quote(str(item['key']), safe='')}.json"
+            )
+            current_messages = await fetch_json_async(
+                session, history_url, timeout=4.0, retries=1,
+                source="otp.dashboard_baseline")
+            if history_has_sim_replacement_request(current_messages):
+                logger.info(
+                    "Filtered cached dashboard node %s on %s: SIM/eSIM replacement request found",
+                    str(item.get("key", ""))[:32], srv_name)
+                await remove_cached_device_from_pool(srv_name, item)
+                await clear_user_session_sms_messages(context, user_id)
+                user_active_number.pop(user_id, None)
+                user_session_expiry.pop(user_id, None)
+                user_active_server_name.pop(user_id, None)
+                user_custom_app_session.pop(user_id, None)
+                try:
+                    await safe_query_answer(query,
+                        "Yeh number SIM/eSIM replacement request wali SMS ki wajah se skip kar diya gaya hai. Doosra number lein.",
+                        show_alert=True)
+                except Exception:
+                    pass
+                return
+            if isinstance(current_messages, (dict, list)) and len(current_messages) > 0:
+                latest_history_loaded = True
+                limit_message_ms = latest_verified_sms_limit_timestamp_ms(current_messages)
+                limit_exceeded_today = limit_message_ms is not None
+            if new_otp_baseline and isinstance(current_messages, (dict, list)):
+                record_otp_session_baseline(
+                    current_messages, otp_cache_key, session_started_ms)
+                baseline_items = (
+                    [(str(k), v) for k, v in current_messages.items() if isinstance(v, dict)]
+                    if isinstance(current_messages, dict)
+                    else [(str(i), v) for i, v in enumerate(current_messages) if isinstance(v, dict)]
+                )
+                if baseline_items:
+                    last_seen_msg_id[otp_cache_key] = session_baseline_cursor(
+                        current_messages, session_started_ms)
+            elif new_otp_baseline:
+                otp_session_baseline_pending.add(otp_cache_key)
+        except Exception:
+            if new_otp_baseline:
+                otp_session_baseline_pending.add(otp_cache_key)
     is_hidden_by_limit_warning = (
         limit_warning_is_suppressed(limit_message_ms)
         if latest_history_loaded else has_suppressed_verified_limit_message(item)
@@ -21279,7 +21396,6 @@ async def button_handler(
             return
         srv_name = user_active_server_name.get(user_id)
         if srv_name:
-            await clear_user_session_sms_messages(context, user_id)
             await show_multiple_numbers_dashboard(
                 query, user_id, srv_name, allow_existing_session=True)
         return
@@ -21298,11 +21414,11 @@ async def button_handler(
                 # passing an index is only for compatibility with its API.
                 is_grid_mode = user_selection_mode.get(user_id) == "grid"
                 g_page = user_grid_page.get(user_id, 0)
-                await clear_user_session_sms_messages(context, user_id)
                 await show_device_dashboard(
                     query, user_id, srv_name, 0,
                     return_to_grid=is_grid_mode, page_idx=g_page,
-                    context=context, allow_existing_session=True)
+                    context=context, allow_existing_session=True,
+                    fast_response=True)
                 return
 
     elif data == "refresh":
@@ -21834,6 +21950,16 @@ async def startup_bootstrap_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         when=10.0,
         name="cached_node_health_loop",
         job_kwargs={"max_instances": 1, "coalesce": True, "misfire_grace_time": 30})
+def _log_startup_access_migration_result(task: asyncio.Task) -> None:
+    try:
+        task.result()
+    except asyncio.CancelledError:
+        return
+    except Exception as exc:
+        logger.error("Background access-time migration failed (%s)",
+                     type(exc).__name__)
+
+
 async def post_init(application: ApplicationBuilder) -> None:
     global automatic_scan_job_queue, application_stopping
     job_queue = application.job_queue
@@ -21897,9 +22023,18 @@ async def post_init(application: ApplicationBuilder) -> None:
         raise RuntimeError(
             "MongoDB is reachable, but users.referral_data is missing or invalid; "
             "check the configured MongoDB database before starting the bot")
-    await initialize_unpurchased_access_time_freezes()
-    logger.info("Startup readiness: loaded durable state for %s users in %.1fs",
-                len(referral_data["users"]), time.monotonic() - load_started)
+    migration_now, migration_work = prepare_unpurchased_access_time_freezes()
+    global startup_access_migration_task
+    if migration_work:
+        startup_access_migration_task = asyncio.create_task(
+            persist_unpurchased_access_time_freezes(migration_work),
+            name="startup_access_time_migration")
+        startup_access_migration_task.add_done_callback(
+            _log_startup_access_migration_result)
+    logger.info("Startup readiness: loaded durable state for %s users in %.1fs; "
+                "queued %s access-clock repairs in background (anchor %.0f)",
+                len(referral_data["users"]), time.monotonic() - load_started,
+                len(migration_work), migration_now)
 
     # Legacy negative-balance cleanup is non-critical once the durable user
     # state is loaded and is therefore handled by startup maintenance after
@@ -22329,6 +22464,12 @@ async def has_access_bot_purchase(user_id: int) -> bool:
     if cached and now - cached[1] < (300 if cached[0] else 15):
         return cached[0]
     user_key = str(int(user_id))
+    loaded_users = referral_data.get("users", {}) if isinstance(referral_data, dict) else {}
+    loaded_record = loaded_users.get(user_key) if isinstance(loaded_users, dict) else None
+    if isinstance(loaded_record, dict) and "access_bot_authorized" in loaded_record:
+        allowed = bool(loaded_record.get("access_bot_authorized"))
+        _access_bot_auth_cache[int(user_id)] = (allowed, now)
+        return allowed
     try:
         doc = await col_users.find_one(
             {"_id": "referral_data"},
