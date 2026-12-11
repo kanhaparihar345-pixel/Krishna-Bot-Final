@@ -94,6 +94,43 @@ def payment_keyboard(request_id):
 async def save_request(request_id, info):
     result = await deposit_collection.update_one({"_id":"deposit_requests",f"data.{request_id}":{"$exists":False}}, {"$set":{f"data.{request_id}":info}}, upsert=True)
     if getattr(result,"matched_count",0)==0 and getattr(result,"upserted_id",None) is None: raise RuntimeError("DEPOSIT_REQUEST_COLLISION")
+async def notify_owner_access_payment(context, request_id, info):
+    """Send the owner the same Payment Approved-style alert used by the main bot."""
+    if info.get("owner_notification_sent"):
+        return
+    try:
+        user_id = int(info.get("user_id", 0) or 0)
+        amount = int(info.get("amount", 0) or 0)
+    except (TypeError, ValueError, OverflowError):
+        user_id, amount = 0, 0
+    display_name = html.escape(
+        " ".join(str(info.get(k, "") or "").strip() for k in ("first_name", "last_name")).strip()
+        or "User"
+    )
+    txn = html.escape(str(info.get("transaction_id", "N/A")))
+    payment_mode = "Manual" if info.get("mode") == "manual" else "Auto"
+    upi_display = html.escape(str(info.get("upi_id") or "N/A"))
+    alert = (
+        f'{em("verified")} <b>𝐏ᴀʏᴍᴇɴᴛ 𝐀ᴘᴘʀᴏᴠᴇᴅ</b>\n\n'
+        f'{em("detail")} <b>𝐔ꜱᴇʀ:</b> <a href="tg://user?id={user_id}">{display_name}</a> (<code>{user_id}</code>)\n'
+        f'{em("detail")} <b>𝐃ᴇᴘᴏꜱɪᴛ:</b> <b>₹{amount:,}</b>\n'
+        f'{em("detail")} <b>𝐑ᴇǫᴜᴇsᴛ 𝐈ᴅ:</b> <code>{html.escape(str(request_id))}</code>\n'
+        f'{em("detail")} <b>𝐏ᴀʏᴍᴇɴᴛ 𝐌ᴏᴅᴇ:</b> {payment_mode}\n'
+        f'{em("detail")} <b>𝐔𝐏𝐈:</b> <code>{upi_display}</code>\n'
+        f'{em("detail")} <b>𝐓ʀᴀɴꜱᴀᴄᴛɪᴏɴ 𝐈ᴅ:</b> <code>{txn}</code>'
+    )
+    try:
+        await context.bot.send_message(chat_id=OWNER_ID, text=alert, parse_mode="HTML")
+    except Exception as exc:
+        print(f"Owner Bot Access payment alert failed for {request_id}: {type(exc).__name__}")
+        return
+    info["owner_notification_sent"] = True
+    try:
+        await patch_request(request_id, {"owner_notification_sent": True})
+    except Exception as exc:
+        print(f"Owner Bot Access alert marker save failed for {request_id}: {type(exc).__name__}")
+
+
 async def read_request(request_id):
     doc=await deposit_collection.find_one({"_id":"deposit_requests"},{f"data.{request_id}":1}) or {}
     item=(doc.get("data",{}) or {}).get(request_id)
@@ -239,6 +276,7 @@ async def verify_utr(update,context,utr):
             payment=await verify_auto_payment(info,utr); balance=await credit_balance({**info,"_id":rid},payment)
             await patch_request(rid,{"status":"paid","utr":utr,"transaction_id":payment["transaction_id"],"payment_reference":utr,"new_balance":balance,"paid_at":datetime.now(timezone.utc)})
             info.update({"transaction_id":payment["transaction_id"],"new_balance":balance})
+            await notify_owner_access_payment(context, rid, info)
             try: await status.delete()
             except Exception: pass
             await send_payment_success(context.bot,update.effective_user.id,rid,info)
@@ -257,6 +295,7 @@ async def admin_action(query,context,rid,approve):
     await patch_request(rid,{"status":"paid","transaction_id":payment["transaction_id"],"payment_reference":info.get("utr",""),"new_balance":balance,"paid_at":datetime.now(timezone.utc)})
     await query.edit_message_text(f'✅ Approved. User credited +₹{info["amount"]:,}. Balance: {balance}')
     info.update({"transaction_id":payment["transaction_id"],"new_balance":balance})
+    await notify_owner_access_payment(context, rid, info)
     await send_payment_success(context.bot,info["user_id"],rid,info)
 async def callback(update,context):
     q=update.callback_query
