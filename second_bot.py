@@ -1876,6 +1876,18 @@ def get_autopay_upi_id(account: Any) -> str:
     return str(configured or "").strip()
 
 
+def get_manual_upi_id(account: Any = 1) -> str:
+    """Return a shared manual UPI slot, migrating old single-ID config in memory."""
+    try:
+        account_id = int(account)
+    except (TypeError, ValueError, OverflowError):
+        return ""
+    if account_id not in (1, 2):
+        return ""
+    fallback = upi_settings.get("manual_upi_id", upi_settings.get("upi_id", "")) if account_id == 1 else ""
+    return str(upi_settings.get(f"manual_upi_id_{account_id}") or fallback or "").strip()
+
+
 def autopay_account_available(account: Any) -> bool:
     account_id = _normalize_autopay_account(account)
     return bool(os.getenv(_autopay_api_key_env(account_id), "").strip()) and bool(
@@ -1994,12 +2006,14 @@ def build_autopay_account_keyboard(
 
 def build_deposit_amount_keyboard(
     manual: bool = False, provider_account: Optional[int] = None,
+    manual_upi_slot: Optional[int] = None,
 ) -> InlineKeyboardMarkup:
     min_amount = get_minimum_deposit_amount()
-    prefix = "manual_amt_" if manual else (
+    prefix = (f"manual_amt_{manual_upi_slot}_" if manual and manual_upi_slot in (1, 2)
+              else "manual_amt_" if manual else (
         f"autodep_{_normalize_autopay_account(provider_account)}_"
         if provider_account is not None else "dep_amt_"
-    )
+    ))
     amounts = [amount for amount in get_deposit_preset_amounts() if amount >= min_amount]
     rows = [
         [InlineKeyboardButton(deposit_button_label(f"₹{amount}"), callback_data=f"{prefix}{amount}")
@@ -2009,6 +2023,23 @@ def build_deposit_amount_keyboard(
     rows.append([InlineKeyboardButton(
         deposit_button_label("Other Amount"), callback_data=f"{prefix}other")])
     rows.append([InlineKeyboardButton(deposit_button_label("Back"), callback_data="deposit_menu")])
+    return InlineKeyboardMarkup(rows)
+
+
+def build_manual_upi_keyboard(flow: str = "points", amount: Optional[int] = None,
+                              time_minutes: Optional[int] = None) -> InlineKeyboardMarkup:
+    rows = []
+    for slot in (1, 2):
+        if not get_manual_upi_id(slot):
+            continue
+        if flow == "time" and amount is not None and time_minutes is not None:
+            callback = f"manual_upi_time_{slot}_{amount}_{time_minutes}"
+        else:
+            callback = f"manual_upi_select_{slot}"
+        rows.append([InlineKeyboardButton(
+            deposit_button_label(f"UPI {slot}"), callback_data=callback)])
+    rows.append([InlineKeyboardButton(
+        deposit_button_label("Back"), callback_data=("deposit_time" if flow == "time" else "deposit_points"))])
     return InlineKeyboardMarkup(rows)
 
 
@@ -2024,6 +2055,7 @@ def is_payment_flow_callback(data: str) -> bool:
         "deposit_time_offer_", "deposit_auto_time_", "deposit_manual_time_",
         "manual_utr_", "manual_approve_", "manual_reject_", "generate_invoice_",
         "autopay_select_", "autopay_time_", "autodep_",
+        "manual_upi_select_", "manual_upi_time_",
     ))
 
 
@@ -2113,6 +2145,8 @@ async def load_all_from_mongodb():
     bot_settings["deposit_preset_amounts"] = normalize_deposit_preset_amounts(
         bot_settings.get("deposit_preset_amounts", DEFAULT_DEPOSIT_PRESET_AMOUNTS))
     upi_settings.setdefault("manual_upi_id", upi_settings.get("upi_id", "merchant@upi"))
+    upi_settings.setdefault("manual_upi_id_1", upi_settings.get("manual_upi_id", upi_settings.get("upi_id", "merchant@upi")))
+    upi_settings.setdefault("manual_upi_id_2", "")
     upi_settings.setdefault("autopay_upi_1", upi_settings.get("upi_id", ""))
     upi_settings.setdefault("autopay_upi_2", "")
     upi_settings.setdefault("autopay_upi_3", "")
@@ -7265,7 +7299,8 @@ async def render_admin_panel_ui(query: Any, user_id: int) -> None:
         f"(<code>{'key ready' if os.getenv('NOBELOTS_API_KEY_2', '').strip() else 'key missing'}</code>)\n"
         f"💳 <b>{fancy('AutoPay UPI 3:')}</b> <code>{html.escape(get_autopay_upi_id(3) or 'Not set')}</code> "
         f"(<code>{'key ready' if os.getenv('NOBELOTS_API_KEY_3', '').strip() else 'key missing'}</code>)\n"
-        f"🧾 <b>{fancy('Manual UPI ID:')}</b> <code>{html.escape(str(upi_settings.get('manual_upi_id', upi_settings.get('upi_id', ''))))}</code>\n"
+        f"🧾 <b>{fancy('Manual UPI 1:')}</b> <code>{html.escape(get_manual_upi_id(1) or 'Not set')}</code>\n"
+        f"🧾 <b>{fancy('Manual UPI 2:')}</b> <code>{html.escape(get_manual_upi_id(2) or 'Not set')}</code>\n"
         f"💰 <b>{fancy('Minimum Deposit:')}</b> <code>₹{minimum_deposit:,}</code>\n"
         f"🔘 <b>{fancy('Deposit Buttons:')}</b> <code>{deposit_presets}</code>\n"
         f"🌐 <b>{fancy('Active Servers:')}</b> <code>{total_servers}</code>\n"
@@ -7287,7 +7322,8 @@ async def render_admin_panel_ui(query: Any, user_id: int) -> None:
         [InlineKeyboardButton(btn_fancy(title_case("Set AutoPay UPI 1")), callback_data="admin_set_upi")],
         [InlineKeyboardButton(btn_fancy(title_case("Set AutoPay UPI 2")), callback_data="admin_set_autopay_upi_2")],
         [InlineKeyboardButton(btn_fancy(title_case("Set AutoPay UPI 3")), callback_data="admin_set_autopay_upi_3")],
-        [InlineKeyboardButton(btn_fancy(title_case("Set Manual UPI")), callback_data="admin_set_manual_upi")],
+        [InlineKeyboardButton(btn_fancy(title_case("Set Manual UPI 1")), callback_data="admin_set_manual_upi")],
+        [InlineKeyboardButton(btn_fancy(title_case("Set Manual UPI 2")), callback_data="admin_set_manual_upi_2")],
         [InlineKeyboardButton(btn_fancy(title_case("Custom Apps")), callback_data="admin_manage_custom_apps")],
         [InlineKeyboardButton(btn_fancy(title_case("Set Minimum Deposit")), callback_data="admin_set_deposit_minimum")],
         [InlineKeyboardButton(btn_fancy(title_case("Set Deposit + Time Buttons (3)")), callback_data="admin_set_deposit_presets")],
@@ -12051,7 +12087,9 @@ async def handle_incoming_text_or_file(
                     await update.message.reply_text(
                         fancy(f"❌ Amount ₹{minimum:,} se ₹{MAX_DEPOSIT_AMOUNT:,} ke beech hona chahiye."))
                     return
-                await process_custom_deposit_amount(update, context, amt, manual=True)
+                await process_custom_deposit_amount(
+                    update, context, amt, manual=True,
+                    manual_upi_slot=int(context.user_data.get("manual_upi_slot", 1)))
             except ValueError:
                 await update.message.reply_text(fancy("❌ Valid amount bhejein:"))
             return
@@ -12114,17 +12152,36 @@ async def handle_incoming_text_or_file(
             )
             return
 
-        elif state == "waiting_set_manual_upi" and update.message.text:
+        elif state in {"waiting_set_manual_upi", "waiting_set_manual_upi_2"} and update.message.text:
             new_upi = update.message.text.strip()
             if not re.fullmatch(r"[A-Za-z0-9.\-_]{2,256}@[A-Za-z0-9.\-_]{2,64}", new_upi):
                 await update.message.reply_text(fancy("❌ Valid Manual UPI ID bhejein, jaise name@upi:"))
                 return
-            upi_settings["manual_upi_id"] = new_upi
+            slot = 2 if state == "waiting_set_manual_upi_2" else 1
+            setting_key = f"manual_upi_id_{slot}"
+            old_value = upi_settings.get(setting_key)
+            old_legacy_value = upi_settings.get("manual_upi_id")
+            upi_settings[setting_key] = new_upi
+            if slot == 1:
+                upi_settings["manual_upi_id"] = new_upi
             async with json_lock:
-                await db_save_doc(col_upi, "upi_settings", upi_settings)
+                saved = await db_save_doc(col_upi, "upi_settings", upi_settings)
+            if not saved:
+                if old_value is None:
+                    upi_settings.pop(setting_key, None)
+                else:
+                    upi_settings[setting_key] = old_value
+                if slot == 1:
+                    if old_legacy_value is None:
+                        upi_settings.pop("manual_upi_id", None)
+                    else:
+                        upi_settings["manual_upi_id"] = old_legacy_value
+                user_search_state[user_id] = None
+                await update.message.reply_text("❌ Manual UPI save nahi hui; purani value unchanged hai.")
+                return
             user_search_state[user_id] = None
             await update.message.reply_text(
-                f"✅ <b>Manual UPI updated</b>\n\n💳 <code>{html.escape(new_upi)}</code>",
+                f"✅ <b>Manual UPI {slot} updated</b>\n\n💳 <code>{html.escape(new_upi)}</code>",
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(btn_fancy("Admin Panel"), callback_data="admin_panel")]]),
                 parse_mode="HTML")
             return
@@ -16954,6 +17011,7 @@ async def deposit_countdown_job(context: ContextTypes.DEFAULT_TYPE) -> None:
 async def process_custom_deposit_amount(
     update: Update, context: ContextTypes.DEFAULT_TYPE, amount: int,
     manual: bool = False, provider_account: int = 1,
+    manual_upi_slot: int = 1,
 ) -> bool:
     user_id = int(update.effective_user.id)
     retry_state = "waiting_manual_custom_amount" if manual else "waiting_deposit_custom_amount"
@@ -16965,7 +17023,8 @@ async def process_custom_deposit_amount(
             fancy("⏳ Amount mil gaya. Payment QR bana raha hoon; please wait.")
         )
         if manual:
-            completed = await send_manual_deposit_prompt(update, context, amount)
+            completed = await send_manual_deposit_prompt(
+                update, context, amount, manual_upi_slot=manual_upi_slot)
         else:
             completed = await send_deposit_qr_prompt(
                 update, context, amount, provider_account=provider_account)
@@ -17001,7 +17060,7 @@ async def process_custom_deposit_amount(
 async def send_manual_deposit_prompt(
     update: Update, context: ContextTypes.DEFAULT_TYPE, amount: int,
     topup_type: str = "points", time_hours: Optional[float] = None,
-    time_minutes: Optional[int] = None,
+    time_minutes: Optional[int] = None, manual_upi_slot: int = 1,
 ) -> bool:
     amount = int(amount)
     topup_type = "time" if topup_type == "time" else "points"
@@ -17035,7 +17094,12 @@ async def send_manual_deposit_prompt(
         await update.effective_message.reply_text(
             active_deposit_message(active_request[0]), parse_mode="HTML")
         return False
-    upi_id = str(upi_settings.get("manual_upi_id", upi_settings.get("upi_id", "merchant@upi"))).strip()
+    manual_upi_slot = int(manual_upi_slot) if int(manual_upi_slot) in (1, 2) else 1
+    upi_id = get_manual_upi_id(manual_upi_slot)
+    if not upi_id:
+        await update.effective_message.reply_text(
+            fancy(f"❌ Manual UPI {manual_upi_slot} admin panel mein configure nahi hai."))
+        return False
     request_id = "M" + uuid.uuid4().hex[:11].upper()
     created_ms = int(time.time() * 1000)
     qr_uri = f"upi://pay?pa={quote(upi_id)}&pn={quote(upi_settings.get('name', 'Krishna Store'))}&am={amount}&cu=INR"
@@ -17050,7 +17114,7 @@ async def send_manual_deposit_prompt(
         f'{payment_premium_emoji("upi")} <b>𝐔𝐏𝐈 𝐃ᴇᴘᴏꜱɪᴛ</b>\n\n'
         f'{payment_premium_emoji("field")} <b>𝐑ᴇǫᴜᴇsᴛ 𝐈ᴅ:</b> <code>{request_id}</code>\n'
         f'{payment_premium_emoji("field")} <b>𝐀ᴍᴏᴜɴᴛ:</b> <b>₹{amount} ~ {html.escape(reward_caption)}</b>\n'
-        f'{payment_premium_emoji("field")} <b>𝐌ᴇᴛʜᴏᴅ:</b> Manual\n'
+        f'{payment_premium_emoji("field")} <b>𝐌ᴇᴛʜᴏᴅ:</b> Manual UPI {manual_upi_slot}\n'
         f'{payment_premium_emoji("field")} <b>𝐔𝐏𝐈:</b> <code>{html.escape(upi_id)}</code>\n'
         f'{payment_premium_emoji("field")} <b>𝐓ɪᴍᴇ 𝐋ᴇꜰᴛ:</b> <b>05:00</b>\n\n'
         f'{payment_premium_emoji("scan")} <b>𝐒ᴄᴀɴ 𝐓ʜᴇ 𝐐𝐑 𝐂ᴏᴅᴇ 𝐀ɴᴅ 𝐂ᴏᴍᴘʟᴇᴛᴇ 𝐘ᴏᴜʀ 𝐏ᴀʏᴍᴇɴᴛ.</b>\n'
@@ -17065,7 +17129,7 @@ async def send_manual_deposit_prompt(
         "expires_ms": created_ms + PAYMENT_SESSION_SECONDS * 1000,
         "topup_type": topup_type, "time_minutes": time_minutes, "time_hours": time_hours,
         "message_id": sent.message_id, "chat_id": int(update.effective_chat.id), "caption_template": caption,
-        "upi_id": upi_id,
+        "upi_id": upi_id, "manual_upi_slot": manual_upi_slot,
     }
     try:
         saved = await db_save_doc(col_deposits, "deposit_requests", deposit_requests)
@@ -18879,8 +18943,10 @@ async def button_handler(
             await safe_query_answer(query, "Offer unavailable; refresh Time Top-up.", show_alert=True)
             return
         if is_manual_time:
-            await send_manual_deposit_prompt(
-                update, context, offer_amount, topup_type="time", time_minutes=offer_minutes)
+            await safe_edit_message_html(
+                query, payment_upi_selection_prompt(),
+                build_manual_upi_keyboard("time", offer_amount, offer_minutes),
+                parse_mode="HTML")
         else:
             await safe_edit_message_html(
                 query,
@@ -18938,9 +19004,10 @@ async def button_handler(
         return
 
     elif data == "deposit_manual_time":
-        await send_manual_deposit_prompt(
-            update, context, get_time_topup_package_price(),
-            topup_type="time", time_minutes=get_time_topup_package_minutes())
+        amount, minutes = get_time_topup_package_price(), get_time_topup_package_minutes()
+        await safe_edit_message_html(
+            query, payment_upi_selection_prompt(),
+            build_manual_upi_keyboard("time", amount, minutes), parse_mode="HTML")
         return
 
     elif data == "deposit_auto":
@@ -18962,18 +19029,52 @@ async def button_handler(
     elif data == "deposit_manual":
         await safe_edit_message_html(
             query,
-            f'{payment_premium_emoji("amount")} <b>𝐂ʜᴏᴏsᴇ 𝐘ᴏᴜʀ 𝐃ᴇᴘᴏꜱɪᴛ 𝐀ᴍᴏᴜɴᴛ</b>\n\n'
-            f'{payment_premium_emoji("below_amount")} <b>𝐒ᴇʟᴇᴄᴛ 𝐘ᴏᴜʀ 𝐏ʀᴇғᴇʀʀᴇᴅ 𝐀ᴍᴏᴜɴᴛ 𝐁ᴇʟᴏᴡ</b>',
-            build_deposit_amount_keyboard(manual=True),
+            payment_upi_selection_prompt(), build_manual_upi_keyboard(),
+            parse_mode="HTML",
         )
+        return
+    elif data.startswith("manual_upi_select_"):
+        try:
+            slot = int(data.rsplit("_", 1)[1])
+        except ValueError:
+            await safe_query_answer(query, "Manual UPI option invalid hai.", show_alert=True)
+            return
+        if slot not in (1, 2) or not get_manual_upi_id(slot):
+            await safe_query_answer(query, f"Manual UPI {slot} configure nahi hai.", show_alert=True)
+            return
+        context.user_data["manual_upi_slot"] = slot
+        await safe_edit_message_html(
+            query, payment_amount_selection_prompt(),
+            build_deposit_amount_keyboard(manual=True, manual_upi_slot=slot),
+            parse_mode="HTML")
+        return
+    elif data.startswith("manual_upi_time_"):
+        try:
+            _, _, _, slot_text, amount_text, minutes_text = data.split("_", 5)
+            slot, amount, minutes = int(slot_text), int(amount_text), int(minutes_text)
+        except (ValueError, IndexError):
+            await safe_query_answer(query, "Manual UPI time offer invalid hai.", show_alert=True)
+            return
+        if slot not in (1, 2) or not get_manual_upi_id(slot) or (amount, minutes) not in get_time_topup_offers():
+            await safe_query_answer(query, "Manual UPI ya time offer unavailable hai.", show_alert=True)
+            return
+        await send_manual_deposit_prompt(
+            update, context, amount, topup_type="time", time_minutes=minutes,
+            manual_upi_slot=slot)
         return
     elif data.startswith("manual_amt_"):
         amt_str = data.replace("manual_amt_", "")
+        manual_upi_slot = 1
+        if amt_str.startswith(("1_", "2_")):
+            manual_upi_slot_text, amt_str = amt_str.split("_", 1)
+            manual_upi_slot = int(manual_upi_slot_text)
+            context.user_data["manual_upi_slot"] = manual_upi_slot
         if amt_str == "other":
             user_search_state[user_id] = "waiting_manual_custom_amount"
             await safe_edit_message_html(query, f"➕ <b>{fancy('Enter Manual Deposit Amount')}</b>\n\n{fancy(f'Minimum ₹{get_minimum_deposit_amount():,} (maximum ₹{MAX_DEPOSIT_AMOUNT:,}):')}", InlineKeyboardMarkup([[InlineKeyboardButton(deposit_button_label("Back"), callback_data="deposit_manual")]]))
             return
-        await send_manual_deposit_prompt(update, context, int(amt_str))
+        await send_manual_deposit_prompt(
+            update, context, int(amt_str), manual_upi_slot=manual_upi_slot)
         return
     elif data.startswith("autodep_"):
         try:
@@ -19016,7 +19117,13 @@ async def button_handler(
         if not is_admin(user_id):
             return
         user_search_state[user_id] = "waiting_set_manual_upi"
-        await safe_edit_message_html(query, f"💳 <b>{fancy('Set Manual UPI ID')}</b>\n\nCurrent: <code>{html.escape(str(upi_settings.get('manual_upi_id', upi_settings.get('upi_id'))))}</code>\n\n{fancy('Nayi UPI ID type karke bhejein:')}", InlineKeyboardMarkup([[InlineKeyboardButton(btn_fancy("Admin Panel"), callback_data="admin_panel")]]), parse_mode="HTML")
+        await safe_edit_message_html(query, f"💳 <b>{fancy('Set Manual UPI 1')}</b>\n\nCurrent: <code>{html.escape(get_manual_upi_id(1) or 'Not set')}</code>\n\n{fancy('Nayi UPI ID type karke bhejein:')}", InlineKeyboardMarkup([[InlineKeyboardButton(btn_fancy("Admin Panel"), callback_data="admin_panel")]]), parse_mode="HTML")
+        return
+    elif data == "admin_set_manual_upi_2":
+        if not is_admin(user_id):
+            return
+        user_search_state[user_id] = "waiting_set_manual_upi_2"
+        await safe_edit_message_html(query, f"💳 <b>{fancy('Set Manual UPI 2')}</b>\n\nCurrent: <code>{html.escape(get_manual_upi_id(2) or 'Not set')}</code>\n\n{fancy('Nayi UPI ID type karke bhejein:')}", InlineKeyboardMarkup([[InlineKeyboardButton(btn_fancy("Admin Panel"), callback_data="admin_panel")]]), parse_mode="HTML")
         return
     elif data == "admin_set_upi":
         if not is_admin(user_id):

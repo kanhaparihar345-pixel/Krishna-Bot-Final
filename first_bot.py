@@ -99,7 +99,12 @@ def auto_upi(settings, account):
     if not upi and account == 1: upi = settings.get("upi_id", "")
     return str(upi or "").strip()
 def auto_available(settings, account): return bool(os.getenv(key_env(account), "").strip() and auto_upi(settings, account))
-def manual_upi(settings): return str(settings.get("manual_upi_id") or settings.get("upi_id") or "").strip()
+def manual_upi(settings, slot=1):
+    try: slot = int(slot)
+    except (TypeError, ValueError, OverflowError): return ""
+    if slot not in (1, 2): return ""
+    legacy = (settings.get("manual_upi_id") or settings.get("upi_id") or "") if slot == 1 else ""
+    return str(settings.get(f"manual_upi_id_{slot}") or legacy or "").strip()
 
 def main_menu(): return InlineKeyboardMarkup([[InlineKeyboardButton("𝐆ᴇᴛ 𝐀ᴄᴄᴇꜱꜱ", callback_data="access_buy")]])
 def intro():
@@ -297,9 +302,10 @@ async def _create_request_locked(update,context,mode,amount,account=0):
         if not auto_available(settings,account): await update.effective_message.reply_text("AutoPay UPI/API account configured nahi hai."); return
         upi=auto_upi(settings,account); txn,qr_bytes=await generate_auto_qr(amount,account); method=f"Auto (UPI {account})"
     else:
-        upi=manual_upi(settings)
-        if not upi: await update.effective_message.reply_text("Manual UPI abhi configured nahi hai."); return
-        uri=f"upi://pay?pa={quote(upi)}&pn={quote(str(settings.get('name','Krishna Store')))}&am={amount}&cu=INR"; image=qrcode.make(uri); out=BytesIO(); image.save(out,format="PNG"); qr_bytes=out.getvalue(); method="Manual"
+        account = int(account) if int(account) in (1, 2) else 1
+        upi=manual_upi(settings,account)
+        if not upi: await update.effective_message.reply_text(f"Manual UPI {account} abhi configured nahi hai."); return
+        uri=f"upi://pay?pa={quote(upi)}&pn={quote(str(settings.get('name','Krishna Store')))}&am={amount}&cu=INR"; image=qrcode.make(uri); out=BytesIO(); image.save(out,format="PNG"); qr_bytes=out.getvalue(); method=f"Manual UPI {account}"
     created=int(time.time()*1000)
     caption=(f'{em("upi")} <b>𝐔𝐏𝐈 𝐃ᴇᴘᴏꜱɪᴛ</b>\n\n{em("field")} <b>𝐑ᴇǫᴜᴇsᴛ 𝐈ᴅ:</b> <code>{rid}</code>\n{em("field")} <b>𝐀ᴍᴏᴜɴᴛ:</b> <b>₹{amount:,} ~ {amount:,} points</b>\n{em("field")} <b>𝐌ᴇᴛʜᴏᴅ:</b> {html.escape(method)}\n{em("field")} <b>𝐔𝐏𝐈:</b> <code>{html.escape(upi)}</code>\n{em("field")} <b>𝐓ɪᴍᴇ 𝐋ᴇғᴛ:</b> <b>03:00</b>\n\n{em("scan")} <b>𝐒ᴄᴀɴ 𝐓ʜᴇ 𝐐𝐑 𝐂ᴏᴅᴇ 𝐀ɴᴅ 𝐂ᴏᴍᴘʟᴇᴛᴇ 𝐘ᴏᴜʀ 𝐏ᴀʏᴍᴇɴᴛ.</b>\n{em("warning")} <b>𝐏ᴀʏᴍᴇɴᴛ 𝐊ᴇ 𝐁ᴀᴀᴅ 𝐔𝐓𝐑 𝐘ᴀ 𝐏ᴀʏᴍᴇɴᴛ 𝐒ᴄʀᴇᴇɴsʜᴏᴛ 𝐒ᴜʙᴍɪᴛ 𝐊ᴀʀᴇɪɴ.</b>\n{em("warning")} <b>𝐂ᴏᴍᴘʟᴇᴛᴇ 𝐏ᴀʏᴍᴇɴᴛ 𝐖ɪᴛʜɪɴ 𝐓ʜᴇ 𝐓ɪᴍᴇ 𝐋ɪᴍɪᴛ.</b>')
     info={"user_id":update.effective_user.id,"username":update.effective_user.username or "","first_name":update.effective_user.first_name or "","amount":amount,"status":"pending","mode":mode,"created_ms":created,"expires_ms":created+PAYMENT_SESSION_SECONDS*1000,"provider_transaction_id":txn,"provider_account":account if mode=="auto" else None,"autopay_upi_id":upi if mode=="auto" else "","upi_id":upi,"topup_type":"points","time_minutes":0,"time_hours":0,"chat_id":update.effective_chat.id,"caption_template":caption}
@@ -319,7 +325,7 @@ async def _create_request_locked(update,context,mode,amount,account=0):
 async def show_methods(query):
     settings=await shared_upi(); rows=[]
     if any(auto_available(settings,a) for a in (1,2,3)): rows.append([InlineKeyboardButton("𝐀ᴜᴛᴏ 𝐃ᴇᴘᴏꜱɪᴛ",callback_data="access_auto")])
-    if manual_upi(settings): rows.append([InlineKeyboardButton("𝐌ᴀɴᴜᴀʟ 𝐃ᴇᴘᴏꜱɪᴛ",callback_data="access_manual")])
+    if any(manual_upi(settings,slot) for slot in (1,2)): rows.append([InlineKeyboardButton("𝐌ᴀɴᴜᴀʟ 𝐃ᴇᴘᴏꜱɪᴛ",callback_data="access_manual")])
     rows.append([InlineKeyboardButton("Main Menu",callback_data="access_home")])
     await query.edit_message_text(method_prompt(),parse_mode="HTML",reply_markup=InlineKeyboardMarkup(rows))
 
@@ -494,15 +500,27 @@ async def callback(update,context):
     if data in ("access_buy","access_home"): await show_methods(q)
     elif data=="access_auto":
         s=await shared_upi(); rows=[[InlineKeyboardButton(f"UPI {a}",callback_data=f"access_account_{a}")] for a in (1,2,3) if auto_available(s,a)]; rows.append([InlineKeyboardButton("Back",callback_data="access_buy")]); await q.edit_message_text(upi_prompt(),parse_mode="HTML",reply_markup=InlineKeyboardMarkup(rows))
-    elif data=="access_manual": await show_amounts(q,"manual_amt_")
+    elif data=="access_manual":
+        s=await shared_upi()
+        rows=[[InlineKeyboardButton(f"𝐔𝐏𝐈 {slot}",callback_data=f"access_manual_{slot}")] for slot in (1,2) if manual_upi(s,slot)]
+        rows.append([InlineKeyboardButton("Back",callback_data="access_buy")])
+        await q.edit_message_text("Choose Manual UPI:",reply_markup=InlineKeyboardMarkup(rows))
+    elif data in ("access_manual_1","access_manual_2"):
+        slot=int(data.rsplit("_",1)[1]); s=await shared_upi()
+        if not manual_upi(s,slot): await q.answer(f"Manual UPI {slot} unavailable",show_alert=True); return
+        context.user_data["manual_upi_slot"]=slot
+        await show_amounts(q,f"manual_amt_{slot}_")
     elif data.startswith("access_account_"):
         a=int(data.rsplit("_",1)[1]); s=await shared_upi()
         if not auto_available(s,a): await q.answer("UPI/API account unavailable",show_alert=True); return
         await show_amounts(q,f"autodep_{a}_")
     elif data.startswith("manual_amt_"):
         value=data.removeprefix("manual_amt_")
-        if value=="other": context.user_data["access_custom_mode"]="manual"; low,_=limits(await shared_settings()); await q.edit_message_text(f"➕ <b>Enter Manual Deposit Amount</b>\nMinimum ₹{low:,}; maximum ₹{MAX_DEPOSIT_AMOUNT:,}:",parse_mode="HTML")
-        else: await create_request(update,context,"manual",int(value))
+        slot=1
+        if value.startswith(("1_","2_")):
+            slot_text,value=value.split("_",1); slot=int(slot_text)
+        if value=="other": context.user_data["access_custom_mode"]=f"manual:{slot}"; context.user_data["manual_upi_slot"]=slot; low,_=limits(await shared_settings()); await q.edit_message_text(f"➕ <b>Enter Manual Deposit Amount (UPI {slot})</b>\nMinimum ₹{low:,}; maximum ₹{MAX_DEPOSIT_AMOUNT:,}:",parse_mode="HTML")
+        else: await create_request(update,context,"manual",int(value),slot)
     elif data.startswith("autodep_"):
         _,a,v=data.split("_",2); a=int(a)
         if v=="other": context.user_data["access_custom_mode"]=f"auto:{a}"; low,_=limits(await shared_settings()); await q.edit_message_text(f"➕ <b>Enter Custom Deposit Amount</b>\nMinimum ₹{low:,}; maximum ₹{MAX_DEPOSIT_AMOUNT:,}:",parse_mode="HTML")
@@ -528,7 +546,9 @@ async def text_handler(update,context):
         value=re.sub(r"[\s,₹]","",m.text); minimum,_=limits(await shared_settings())
         if not value.isdigit() or not minimum<=int(value)<=MAX_DEPOSIT_AMOUNT: await m.reply_text(f"Whole number ₹{minimum:,} se ₹{MAX_DEPOSIT_AMOUNT:,} ke beech bhejein."); return
         context.user_data.pop("access_custom_mode",None)
-        if mode=="manual": await create_request(update,context,"manual",int(value))
+        if mode.startswith("manual"):
+            slot=int(mode.split(":",1)[1]) if ":" in mode else 1
+            await create_request(update,context,"manual",int(value),slot)
         else: await create_request(update,context,"auto",int(value),int(mode.split(":",1)[1]))
         return
     await verify_utr(update,context,re.sub(r"\s+","",m.text).upper())
