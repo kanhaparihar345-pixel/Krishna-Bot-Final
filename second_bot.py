@@ -9557,15 +9557,17 @@ async def _execute_full_cumulative_scan_unlocked(
                             # health checker, not rescanned or removed here.
                             by_identity[identity] = item
                             continue
-                        if (item_url in successful_urls
-                                and identity not in transient_history_refresh):
-                            continue
                         if identity in transient_history_refresh:
                             refreshed_item = dict(item)
                             current_ping = transient_history_refresh[identity].get("last_ping_ms")
                             if current_ping is not None:
                                 refreshed_item["last_ping_ms"] = current_ping
                             item = refreshed_item
+                        # Full scans are additive too: keep every existing
+                        # identity unless an explicit deactivation/invalid URL
+                        # or the eligibility filters above remove it. A fresh
+                        # result below replaces matching metadata and adds new
+                        # identities without discarding the rest of the pool.
                         by_identity[identity] = item
                     for item in new_fresh_pool.get(server, []):
                         if device_matches_24h_text_filter(item):
