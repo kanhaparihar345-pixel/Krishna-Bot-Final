@@ -14029,7 +14029,7 @@ async def show_active_multiple_session_dashboard(query: Any, user_id: int) -> No
     numbers = user_multiple_numbers.get(user_id) or []
     srv_name = user_active_server_name.get(user_id, "Server 1")
     if not numbers or not has_active_user_session(user_id):
-        await safe_query_answer(query, "Active session nahi mila ya expire ho gaya hai.", show_alert=True)
+        await safe_query_answer(query, fancy(title_case("You Have No Active Session")), show_alert=True)
         await cancel_user_active_session(
             type("obj", (object,), {"bot": getattr(query, "_bot", None) or getattr(query, "bot", None)})(),
             user_id, clear_messages=False)
@@ -20614,7 +20614,7 @@ async def button_handler(
 
     elif data == "active_session":
         if not has_active_user_session(user_id):
-            await safe_query_answer(query, "Active session nahi hai ya expire ho gaya hai.", show_alert=True)
+            await safe_query_answer(query, fancy(title_case("You Have No Active Session")), show_alert=True)
             await show_main_menu(query, context, user_id, user_full_names.get(user_id, "User"), is_callback=True)
             return
         if user_selection_mode.get(user_id) == "multiple" or user_multiple_numbers.get(user_id):
@@ -20623,7 +20623,7 @@ async def button_handler(
             active_position = user_active_index.get(user_id)
             active_obj = user_active_number.get(user_id)
             if not active_obj or not active_position:
-                await safe_query_answer(query, "Active session nahi mila.", show_alert=True)
+                await safe_query_answer(query, fancy(title_case("You Have No Active Session")), show_alert=True)
                 return
             srv_name, idx = active_position
             await show_device_dashboard(
