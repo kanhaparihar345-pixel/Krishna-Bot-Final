@@ -1580,6 +1580,46 @@ async def refund_watch_number_async(user_id: int) -> None:
     except Exception as exc:
         logger.error("Watch number charge refund failed for user %s (%s)", user_id, type(exc).__name__)
 
+async def _notify_owner_watch_purchase(
+    context: ContextTypes.DEFAULT_TYPE, watch_id: str, watch: Dict[str, Any],
+) -> None:
+    """Notify the owner once when a user successfully purchases an Access Watch."""
+    if watch.get("owner_notification_sent"):
+        return
+    try:
+        user_id = int(watch.get("user_id", 0) or 0)
+        number = html.escape(str(watch.get("number", "N/A")))
+        charge = WATCH_NUMBER_COST
+        balance_after = int(watch.get("balance_after", 0) or 0)
+        status = html.escape(str(watch.get("status", "offline")).title())
+        display_name = html.escape(_watch_request_owner_label(watch))
+    except (TypeError, ValueError, OverflowError):
+        logger.warning("Invalid Access Watch purchase record %s", watch_id)
+        return
+
+    alert = (
+        f'{payment_premium_emoji("verified")} <b>𝐀ᴄᴄᴇss 𝐖ᴀᴛᴄʜ 𝐏ᴜʀᴄʜᴀsᴇᴅ</b>\n\n'
+        f'{payment_premium_emoji("detail")} <b>𝐔ꜱᴇʀ:</b> <a href="tg://user?id={user_id}">{display_name}</a> (<code>{user_id}</code>)\n'
+        f'{payment_premium_emoji("detail")} <b>𝐖ᴀᴛᴄʜᴇᴅ 𝐍ᴜᴍʙᴇʀ:</b> <code>{number}</code>\n'
+        f'{payment_premium_emoji("detail")} <b>𝐂ʜᴀʀɢᴇ:</b> <b>{charge} points</b>\n'
+        f'{payment_premium_emoji("detail")} <b>𝐖ᴀᴛᴄʜ 𝐈ᴅ:</b> <code>{html.escape(str(watch_id))}</code>\n'
+        f'{payment_premium_emoji("detail")} <b>𝐒ᴛᴀᴛᴜꜱ:</b> {status}\n'
+        f'{payment_premium_emoji("new_balance")} <b>𝐍ᴇᴡ 𝐁ᴀʟᴀɴᴄᴇ:</b> {balance_after}\n'
+        '━━━━━━━━━━━━━━━━━━'
+    )
+    try:
+        await context.bot.send_message(chat_id=OWNER_ID, text=alert, parse_mode="HTML")
+    except Exception as exc:
+        logger.error("Owner Access Watch alert failed for %s (%s)", watch_id, type(exc).__name__)
+        return
+
+    watch["owner_notification_sent"] = True
+    async with json_lock:
+        if not await save_number_watch_requests():
+            watch["owner_notification_sent"] = False
+            logger.warning("Owner Access Watch alert sent but marker was not saved for %s", watch_id)
+
+
 def _watch_request_owner_label(watch: Dict[str, Any]) -> str:
     uid = int(watch.get("user_id", 0) or 0)
     record = referral_data.get("users", {}).get(str(uid), {})
@@ -13059,6 +13099,7 @@ async def handle_incoming_text_or_file(
                 break
         number_watch_requests[watch_id] = {
             "user_id": user_id, "number": number,
+            "balance_after": balance_after,
             "status": "online" if live else "offline",
             "server": live[0] if live else None,
             "url": live[1].get("url") if live else None,
@@ -13078,6 +13119,7 @@ async def handle_incoming_text_or_file(
             await refund_watch_number_async(user_id)
             await update.message.reply_text("❌ Watch request save nahi hui; charge refund kar diya gaya hai.")
             return
+        await _notify_owner_watch_purchase(context, watch_id, number_watch_requests[watch_id])
         status_text = "online hai; offline hone ke baad return notification milegi" if live else "abhi offline hai; wapas online aate hi notification milegi"
         await update.message.reply_text(
             f"✅ <b>ᴡᴀᴛᴄʜ ɴᴜᴍʙᴇʀ added</b>: <code>{number}</code>\n"
