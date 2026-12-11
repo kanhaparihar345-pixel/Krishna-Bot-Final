@@ -2336,6 +2336,7 @@ PREMIUM_MULTIPLE_NUMBER_MODE_LIMIT = 10
 user_session_expiry: Dict[int, float] = {}
 zero_balance_notified_users: set = set()
 user_sent_msg_ids: Dict[int, List[int]] = {}
+user_session_sms_msg_ids: Dict[int, List[int]] = {}
 user_full_names: Dict[int, str] = {}
 user_active_dashboard_msg: Dict[int, int] = {}
 dashboard_edit_retry_after_until: Dict[int, float] = {}
@@ -4074,6 +4075,7 @@ async def deliver_otp_notifications(
     state["dm"] = True
     if isinstance(result, int):
         user_sent_msg_ids.setdefault(user_id, []).append(result)
+        user_session_sms_msg_ids.setdefault(user_id, []).append(result)
     otp_notification_delivery_state.pop(delivery_key, None)
     return True
 
@@ -4124,6 +4126,7 @@ async def deliver_session_sms_notification(
         result = await _send_otp_destination(context.bot, user_id, private_text)
         if isinstance(result, int):
             user_sent_msg_ids.setdefault(user_id, []).append(result)
+            user_session_sms_msg_ids.setdefault(user_id, []).append(result)
             return True
         return False
     return await deliver_otp_notifications(
@@ -4816,6 +4819,37 @@ async def clear_user_previous_messages(
             await asyncio.gather(*(delete_one(message_id) for message_id in msg_ids),
                                  return_exceptions=True)
     user_active_dashboard_msg.pop(user_id, None)
+
+
+async def clear_user_session_sms_messages(context: Any, user_id: int) -> None:
+    """Delete only SMS/OTP notifications delivered during the active session."""
+    message_ids = list(dict.fromkeys(user_session_sms_msg_ids.pop(user_id, [])))
+    if not message_ids:
+        return
+
+    tracked_ids = set(message_ids)
+    remaining_ids = [
+        message_id for message_id in user_sent_msg_ids.get(user_id, [])
+        if message_id not in tracked_ids
+    ]
+    if remaining_ids:
+        user_sent_msg_ids[user_id] = remaining_ids
+    else:
+        user_sent_msg_ids.pop(user_id, None)
+
+    bot = getattr(context, "bot", None)
+    if bot is None:
+        return
+
+    async def delete_one(message_id: int) -> None:
+        async with message_cleanup_semaphore:
+            try:
+                await bot.delete_message(chat_id=user_id, message_id=message_id)
+            except Exception:
+                pass
+
+    await asyncio.gather(*(delete_one(message_id) for message_id in message_ids),
+                         return_exceptions=True)
 
 
 def get_user_balance(user_id: int) -> int:
@@ -20968,6 +21002,7 @@ async def button_handler(
 
     elif data == "cancel_active_session":
         bot_inst = getattr(query, "_bot", None) or getattr(query, "bot", None)
+        await clear_user_session_sms_messages(context, user_id)
         await cancel_user_active_session(
             type("obj", (object,), {"bot": bot_inst})(), user_id, clear_messages=False)
         await show_main_menu(query, context, user_id, user_full_names.get(user_id, "User"), is_callback=True)
@@ -21176,6 +21211,7 @@ async def button_handler(
             return
         srv_name = user_active_server_name.get(user_id)
         if srv_name:
+            await clear_user_session_sms_messages(context, user_id)
             await show_multiple_numbers_dashboard(
                 query, user_id, srv_name, allow_existing_session=True)
         return
@@ -21194,6 +21230,7 @@ async def button_handler(
                 # passing an index is only for compatibility with its API.
                 is_grid_mode = user_selection_mode.get(user_id) == "grid"
                 g_page = user_grid_page.get(user_id, 0)
+                await clear_user_session_sms_messages(context, user_id)
                 await show_device_dashboard(
                     query, user_id, srv_name, 0,
                     return_to_grid=is_grid_mode, page_idx=g_page,
