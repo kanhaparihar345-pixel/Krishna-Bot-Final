@@ -221,7 +221,6 @@ col_user_number_history = db["user_number_history"]
 col_user_otp_number_usage = db["user_otp_number_usage"]
 col_user_pinned_apps = db["user_pinned_apps"]
 
-ALERT_GROUP_USERNAME = os.getenv("ALERT_GROUP_USERNAME", "@KrishnaaAlerts")
 BOT_USERNAME = os.getenv("BOT_USERNAME", "KrishnnnaaOtpBot")
 OTP_RECONCILIATION_VERSION = "otp_number_charge_v1"
 NUMBER_ALERT_CHANNEL_ID = -1004335927455
@@ -593,12 +592,10 @@ admin_lookup_http_semaphore = asyncio.Semaphore(ADMIN_LOOKUP_HTTP_CONCURRENCY)
 BROADCAST_MAX_CONCURRENCY = _bounded_env_int(
     "BROADCAST_WORKER_LIMIT", 64, 1, 64)
 broadcast_send_semaphore = asyncio.Semaphore(BROADCAST_MAX_CONCURRENCY)
-# DM delivery is the critical path. Alert-channel delivery is isolated because
-# a slow/degraded alert group must not fill the user DM queue.
+# OTP messages are DM-only. Keep concurrent sends bounded while avoiding
+# Telegram flood-control sleeps inside the global SMS poll cycle.
 otp_dm_send_semaphore = asyncio.Semaphore(32)
-# Alert sends remain bounded, but must not serialize every user's DM behind a
-# single slow group request during a busy OTP poll cycle.
-otp_alert_send_semaphore = asyncio.Semaphore(8)
+otp_dm_retry_after_until: Dict[str, float] = {}
 broadcast_rate_lock = asyncio.Lock()
 broadcast_active = False
 broadcast_next_send_at = 0.0
@@ -3964,6 +3961,11 @@ async def _send_otp_destination(
     bot: Any, chat_id: Any, text: str, reply_markup: Any = None,
     semaphore: Optional[asyncio.Semaphore] = None,
 ) -> Any:
+    cooldown_key = str(chat_id)
+    loop = asyncio.get_running_loop()
+    if otp_dm_retry_after_until.get(cooldown_key, 0.0) > loop.time():
+        return RuntimeError("Telegram DM is waiting for RetryAfter cooldown")
+    otp_dm_retry_after_until.pop(cooldown_key, None)
     send_semaphore = semaphore or otp_dm_send_semaphore
     async with send_semaphore:
         try:
@@ -3971,20 +3973,18 @@ async def _send_otp_destination(
                 chat_id=chat_id, text=text, parse_mode="HTML",
                 reply_markup=reply_markup, disable_notification=False,
             )
+            otp_dm_retry_after_until.pop(cooldown_key, None)
             return getattr(sent, "message_id", None)
         except RetryAfter as first_exc:
             retry_after = first_exc.retry_after
             if isinstance(retry_after, timedelta):
                 retry_after = retry_after.total_seconds()
             try:
-                await asyncio.sleep(max(0.0, float(retry_after)))
-                sent = await bot.send_message(
-                    chat_id=chat_id, text=text, parse_mode="HTML",
-                    reply_markup=reply_markup, disable_notification=False,
-                )
-                return getattr(sent, "message_id", None)
-            except Exception as retry_exc:
-                return retry_exc
+                delay = min(3600.0, max(0.1, float(retry_after)))
+            except (TypeError, ValueError, OverflowError):
+                delay = 5.0
+            otp_dm_retry_after_until[cooldown_key] = loop.time() + delay
+            return first_exc
         except NetworkError as first_exc:
             # Bad Gateway and short Telegram flaps are transient. Retry with
             # bounded backoff so the first OTP is not lost, while keeping the
@@ -4027,8 +4027,7 @@ async def _send_otp_destination(
 
 
 async def deliver_otp_notifications(
-    bot: Any, user_id: int, alert_chat_id: Any, private_text: str,
-    group_text: str, reply_markup: Any, delivery_key: str,
+    bot: Any, user_id: int, private_text: str, delivery_key: str,
 ) -> bool:
     """Deliver OTP notifications only to the user's private Telegram DM."""
     state = otp_notification_delivery_state.setdefault(
@@ -4063,7 +4062,6 @@ async def deliver_session_sms_notification(
     raw_sim = active_obj.get("sim", "N/A")
     private_sim = exact_source_clean_number(raw_sim) or raw_sim
     safe_private_sim = html.escape(str(private_sim), quote=False)
-    safe_group_sim = html.escape(str(mask_number(raw_sim)), quote=False)
     safe_sender = html.escape(sender, quote=False)
     safe_time = html.escape(str(time_value), quote=False)
     safe_body = html.escape(body, quote=False)
@@ -4072,9 +4070,6 @@ async def deliver_session_sms_notification(
     service_line_private = (
         f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> "
         f"<b>{fancy('Service:')}</b> <code>{safe_service}</code>\n")
-    service_line_group = (
-        f"<tg-emoji emoji-id=\"6262736541534131955\">👉</tg-emoji>"
-        f"{fancy('Service:')}<code>{safe_service}</code>\n")
     private_text = (
         f"{premium_prefix}"
         '<tg-emoji emoji-id="6260027284753750258">⬇️</tg-emoji> '
@@ -4086,36 +4081,6 @@ async def deliver_session_sms_notification(
         f"➡️ <b>𝐃ᴀᴛᴇ &amp; 𝐓ɪᴍᴇ:</b> <code>{safe_time}</code>\n\n"
         f"✉️ <b>𝐌ᴇssᴀɢᴇ:</b>\n<code>{safe_body}</code>"
     )
-    user_name = user_full_names.get(user_id, "User")
-    user_mention = (
-        f'<a href="tg://user?id={user_id}">'
-        f'{html.escape(fancy(user_name), quote=True)}</a>')
-    server_name = user_active_server_name.get(user_id, "Server 1")
-    group_text = (
-        '<tg-emoji emoji-id="6066777159710548393">🔔</tg-emoji> '
-        f"<b>{fancy('New SMS Received')}</b> "
-        '<tg-emoji emoji-id="6260500268027222082">🔔</tg-emoji>\n\n'
-        f"<tg-emoji emoji-id=\"6262736541534131955\">👉</tg-emoji> "
-        f"<b>{fancy('User:')}</b> {user_mention}\n"
-        f"<tg-emoji emoji-id=\"6262736541534131955\">👉</tg-emoji> "
-        f"<b>{fancy('ID:')}</b> <code>{user_id}</code>\n"
-        f"{service_line_group}\n"
-        f"<tg-emoji emoji-id=\"6242168853686653607\">✅</tg-emoji> "
-        f"<b>{fancy('Server Name')}</b> {fancy(server_name)}\n\n"
-        f"<tg-emoji emoji-id=\"6262491371915973196\">🚨</tg-emoji> "
-        f"<code>{safe_group_sim}</code>\n"
-        f"<tg-emoji emoji-id=\"5253742260054409879\">✉️</tg-emoji> "
-        f"<code>{safe_sender}</code>\n"
-        f"<tg-emoji emoji-id=\"5440621591387980068\">🔜</tg-emoji> "
-        f"<code>{safe_time}</code>\n\n"
-        f"<tg-emoji emoji-id=\"5040036030414062506\">💬</tg-emoji> "
-        f"<code>{safe_body}</code>"
-    )
-    keyboard = InlineKeyboardMarkup([[
-        InlineKeyboardButton(
-            btn_fancy(title_case("Get Otp")),
-            url=f"https://t.me/{BOT_USERNAME}?start=getotp")
-    ]])
     delivery_key = (
         f"{user_id}:{active_obj.get('key', '')}:{message_key}:"
         f"{otp_message_fingerprint(message)}")
@@ -4123,16 +4088,14 @@ async def deliver_session_sms_notification(
         "New session SMS notification queued for user %s/device %s/message %s",
         user_id, str(active_obj.get("key", ""))[:32], str(message_key)[:32])
     if dm_only:
-        # Keyword-only App notifications are private-only; never send them to
-        # the alert group/channel. Track the DM message for normal cleanup.
+        # Track keyword-only App DM messages for normal cleanup.
         result = await _send_otp_destination(context.bot, user_id, private_text)
         if isinstance(result, int):
             user_sent_msg_ids.setdefault(user_id, []).append(result)
             return True
         return False
     return await deliver_otp_notifications(
-        context.bot, user_id, ALERT_GROUP_USERNAME, private_text, group_text,
-        keyboard, delivery_key)
+        context.bot, user_id, private_text, delivery_key)
 
 
 def history_has_sim_replacement_request(messages: Any) -> bool:
@@ -14031,7 +13994,6 @@ async def background_sms_checker(
 
                         priv_sim = exact_source_clean_number(raw_sim) or raw_sim
                         safe_priv_sim = html.escape(str(priv_sim), quote=False)
-                        safe_group_sim = html.escape(str(mask_number(raw_sim)), quote=False)
                         safe_sender = html.escape(sender, quote=False)
                         safe_time = html.escape(str(time_str), quote=False)
                         safe_body = html.escape(str(text_body), quote=False)
@@ -14042,10 +14004,6 @@ async def background_sms_checker(
                         )
 
                         service_line_priv = f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> <b>{fancy('Service:')}</b> <code>{safe_service_name}</code>\n" if custom_app_name else ""
-                        service_line_group = (
-                            f"<tg-emoji emoji-id=\"6262736541534131955\">👉</tg-emoji>"
-                            f"{fancy('Service:')}<code>{safe_service_name}</code>\n")
-
                         is_multiple_number = any(
                             str(item.get("key")) == str(num_key)
                             for item in user_multiple_numbers.get(user_id, [])
@@ -14088,50 +14046,16 @@ async def background_sms_checker(
                             '<tg-emoji emoji-id="6219558848760383033">⚡️</tg-emoji>━━━'
                         )
 
-                        group_sim = mask_number(raw_sim)
-                        user_name = user_full_names.get(user_id, "User")
-                        user_mention = f"<a href=\"tg://user?id={user_id}\">{html.escape(fancy(user_name), quote=True)}</a>"
-                        srv_used = user_active_server_name.get(user_id, "Server 1")
-
-                        alert_text_group = (
-                            '<tg-emoji emoji-id="6066777159710548393">🔔</tg-emoji> '
-                            f"<b>{fancy('New Sms Found')}</b> "
-                            '<tg-emoji emoji-id="6260500268027222082">🔔</tg-emoji>\n\n'
-                            f"<tg-emoji emoji-id=\"6262736541534131955\">👉</tg-emoji> "
-                            f"<b>{fancy('User:')}</b> {user_mention}\n"
-                            f"<tg-emoji emoji-id=\"6262736541534131955\">👉</tg-emoji> "
-                            f"<b>{fancy('ID:')}</b> <code>{user_id}</code>\n"
-                            f"{service_line_group}\n"
-                            f"<tg-emoji emoji-id=\"6242168853686653607\">✅</tg-emoji> "
-                            f"<b>{fancy('Server Name')}</b> {fancy(srv_used)}\n\n"
-                            f"<tg-emoji emoji-id=\"6262491371915973196\">🚨</tg-emoji> "
-                            f"<code>{safe_group_sim}</code>\n"
-                            f"<tg-emoji emoji-id=\"5253742260054409879\">✉️</tg-emoji> "
-                            f"<code>{safe_sender}</code>\n"
-                            f"<tg-emoji emoji-id=\"5440621591387980068\">🔜</tg-emoji> "
-                            f"<code>{safe_time}</code>\n\n"
-                            f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> "
-                            f"<b>{fancy('OTP:')}</b> <code>{extracted_otp}</code>\n\n"
-                            f"<tg-emoji emoji-id=\"5040036030414062506\">😀</tg-emoji> "
-                            f"<code>{safe_body}</code>"
-                        )
-
-                        btn_markup = InlineKeyboardMarkup([
-                            [InlineKeyboardButton(btn_fancy(title_case("Get Otp")), url=f"https://t.me/{BOT_USERNAME}?start=getotp")]
-                        ])
-
                         delivery_key = (
                             f"{user_id}:{num_key}:{latest_key}:"
                             f"{otp_message_fingerprint(latest_val)}")
                         logger.info(
-                            "OTP detected; starting DM/alert delivery for user %s/device %s/message %s",
+                            "OTP detected; starting DM delivery for user %s/device %s/message %s",
                             user_id, str(num_key)[:32], str(latest_key)[:32])
                         if is_blocked_phone_number(active_obj.get("sim")):
                             return
                         delivered = await deliver_otp_notifications(
-                            context.bot, user_id, ALERT_GROUP_USERNAME,
-                            alert_text_priv, alert_text_group, btn_markup,
-                            delivery_key)
+                            context.bot, user_id, alert_text_priv, delivery_key)
                         if not delivered:
                             if new_number_claim:
                                 try:
