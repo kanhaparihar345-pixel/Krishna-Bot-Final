@@ -6126,6 +6126,33 @@ async def _refresh_one_user_balance_cache(
         return None
 
 
+start_wallet_refresh_pending_users: set = set()
+
+
+def schedule_start_wallet_refresh(context: Any, user_id: int) -> None:
+    """Refresh the wallet without blocking /start, coalescing duplicate requests."""
+    if user_id in start_wallet_refresh_pending_users:
+        return
+    start_wallet_refresh_pending_users.add(user_id)
+
+    async def refresh() -> None:
+        try:
+            await _refresh_one_user_balance_cache(
+                user_id, refresh_access_state=True)
+        finally:
+            start_wallet_refresh_pending_users.discard(user_id)
+
+    refresh_coro = refresh()
+    try:
+        create_background_task(
+            context, refresh_coro, name=f"start-wallet-refresh-{user_id}")
+    except Exception as exc:
+        refresh_coro.close()
+        start_wallet_refresh_pending_users.discard(user_id)
+        logger.warning("Could not schedule /start wallet refresh for %s (%s)",
+                       user_id, type(exc).__name__)
+
+
 async def deduct_user_balance_async(
     user_id: int, cost_override: Optional[int] = None,
     require_sufficient_balance: bool = False,
@@ -7484,11 +7511,6 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not isinstance(users, dict):
         users = {}
         referral_data["users"] = users
-    # Payment credit is committed atomically in MongoDB, while this process
-    # keeps a lightweight in-memory user cache. Refresh the wallet before
-    # rendering /start so a successful payment is visible immediately even if
-    # another handler/process performed the credit.
-    await _refresh_one_user_balance_cache(user_id, refresh_access_state=True)
     users = referral_data.setdefault("users", {})
     is_new_user = user_str not in users
     if user_str not in users:
@@ -7513,6 +7535,10 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if is_new_user or username_changed or profile_changed:
         asyncio.create_task(
             persist_referral_user_entry(user_str, copy.deepcopy(referral_data["users"][user_str])))
+    # Do not make the user wait for MongoDB before seeing the menu. The local
+    # wallet snapshot is rendered immediately; authoritative balance/access
+    # state is refreshed in the background for subsequent actions.
+    schedule_start_wallet_refresh(context, user_id)
 
     # Retain a referral deep link durably even during maintenance, but defer
     # reward completion until the user can pass the normal menu/join checks.
