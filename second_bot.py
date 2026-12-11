@@ -251,10 +251,8 @@ FIREBASE_MIN_DEVICE_MESSAGES = 0
 REPEATED_NON_OTP_SPAM_MIN_COUNT = 5
 FIREBASE_SCAN_MAX_CONCURRENCY = _bounded_env_int(
     "FIREBASE_SCAN_WORKER_LIMIT", 15, 1, 32)
-# Normal discovery and startup use up to fifteen bounded workers. Automatic
-# discovery drops to one worker during live OTP polling to preserve responsiveness.
-FIREBASE_SCAN_DURING_OTP_MAX_CONCURRENCY = _bounded_env_int(
-    "FIREBASE_SCAN_DURING_OTP_WORKER_LIMIT", 15, 1, 24)
+# Automatic Firebase discovery stays at its configured bounded concurrency
+# during live OTP polling so scans do not stall at a single worker.
 FIREBASE_AUTO_SCAN_MAX_CONCURRENCY = 15
 FIREBASE_STARTUP_SCAN_WORKER_LIMIT = 15
 ZERO_POOL_RESCAN_WORKERS = 50
@@ -21345,16 +21343,8 @@ def build_automatic_firebase_cycle_report(
 
 
 def adaptive_automatic_scan_workers() -> int:
-    """Use one worker during live SMS polling; otherwise use the low scan cap."""
-    configured = max(1, int(FIREBASE_AUTO_SCAN_MAX_CONCURRENCY))
-    try:
-        active_sms_workers = int(
-            metrics_telemetry.get("sms_poller_active_workers", 0) or 0)
-    except (TypeError, ValueError, OverflowError):
-        active_sms_workers = 0
-    if active_sms_workers > 0:
-        return 1
-    return configured
+    """Keep automatic Firebase scans at the configured bounded worker count."""
+    return max(1, int(FIREBASE_AUTO_SCAN_MAX_CONCURRENCY))
 
 
 async def hourly_device_scan_job(context: ContextTypes.DEFAULT_TYPE) -> None:
