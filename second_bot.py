@@ -7401,7 +7401,7 @@ async def render_admin_panel_ui(query: Any, user_id: int) -> None:
         [InlineKeyboardButton(btn_fancy(title_case(f"Pending Issues ({pending_count})")), callback_data="admin_pending_issues")],
         [InlineKeyboardButton(btn_fancy(title_case("Scan Devices Now")), callback_data="admin_scan_devices")],
         [InlineKeyboardButton(btn_fancy(title_case("⚡ Fast Scan (30 Workers)")), callback_data="admin_fast_scan_devices")],
-        [InlineKeyboardButton(btn_fancy(title_case("♻️ Full Replacement Scan (50 Workers)")), callback_data="admin_zero_pool_rescan")],
+        [InlineKeyboardButton(btn_fancy(title_case("➕ Full Additive Scan (50 Workers)")), callback_data="admin_zero_pool_rescan")],
         [InlineKeyboardButton(btn_fancy(title_case("Lookup Number / ID")), callback_data="admin_lookup_prompt")],
         [InlineKeyboardButton(btn_fancy(title_case("Upload Firebase .txt")), callback_data="admin_upload_firebase_txt")],
         [InlineKeyboardButton(btn_fancy(title_case("Remove Firebase URL")), callback_data="admin_remove_firebase")],
@@ -7698,7 +7698,7 @@ async def firebasestatus_command(
         keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton(btn_fancy(title_case("🔄 Scan Devices Now")), callback_data="admin_scan_devices")],
             [InlineKeyboardButton(btn_fancy(title_case("⚡ Fast Scan (30 Workers)")), callback_data="admin_fast_scan_devices")],
-            [InlineKeyboardButton(btn_fancy(title_case("♻️ Full Replacement Scan (50 Workers)")), callback_data="admin_zero_pool_rescan")],
+            [InlineKeyboardButton(btn_fancy(title_case("➕ Full Additive Scan (50 Workers)")), callback_data="admin_zero_pool_rescan")],
             [InlineKeyboardButton(btn_fancy(title_case("📊 Firebase Stats & Filters")), callback_data="admin_firebase_stats")],
             [InlineKeyboardButton(btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")],
         ])
@@ -10280,7 +10280,7 @@ async def run_manual_scan_and_report(
     keyboard = InlineKeyboardMarkup([
         [InlineKeyboardButton(btn_fancy(title_case("🔄 Scan Devices Now")), callback_data="admin_scan_devices")],
         [InlineKeyboardButton(btn_fancy(title_case("⚡ Fast Scan (30 Workers)")), callback_data="admin_fast_scan_devices")],
-        [InlineKeyboardButton(btn_fancy(title_case("♻️ Full Replacement Scan (50 Workers)")), callback_data="admin_zero_pool_rescan")],
+        [InlineKeyboardButton(btn_fancy(title_case("➕ Full Additive Scan (50 Workers)")), callback_data="admin_zero_pool_rescan")],
         [InlineKeyboardButton(btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")],
     ])
     try:
@@ -10399,28 +10399,8 @@ async def reset_all_server_data() -> tuple[bool, str]:
     return True, "All server configuration, Firebase URLs, cached nodes, and scan state were reset."
 
 
-async def clear_cached_device_pool_for_rescan() -> bool:
-    """Persist an empty cache and reset pool indexes before a full replacement scan."""
-    global cached_device_pool_initialized, node_health_check_cursor
-    async with json_lock:
-        async with pool_lock:
-            empty_pool = {
-                str(server): [] for server in
-                (set(cached_servers_pool) | set(servers_data))
-            }
-            if not await db_save_doc(col_servers, "cached_device_pool", empty_pool):
-                return False
-            cached_servers_pool.clear()
-            cached_servers_pool.update(empty_pool)
-            cached_device_pool_initialized = False
-            node_health_check_cursor = 0
-            recent_pool_cache.clear()
-            node_failure_counts.clear()
-    return True
-
-
 async def cancel_active_scan_for_zero_rescan() -> bool:
-    """Cancel the active Firebase scan so the 50-worker replacement can start."""
+    """Cancel the active scan so the 50-worker additive scan can start."""
     return await cancel_active_scan_for_fast_scan()
 
 
@@ -10428,47 +10408,26 @@ async def run_zero_pool_rescan_and_report(
     bot: Any, chat_id: int, message_id: int,
     skip_existing_devices: bool = False,
 ) -> None:
-    """Clear the device pool, then rebuild it through a complete 50-worker scan."""
+    """Run a 50-worker full scan while merging results into the existing pool."""
     global manual_scan_pending, zero_pool_rescan_active
     zero_pool_rescan_active = True
     begin_access_time_pause("zero_scan")
     try:
         await stop_active_broadcast_for_fast_scan()
-        if not await clear_cached_device_pool_for_rescan():
-            try:
-                await bot.edit_message_text(
-                    chat_id=chat_id,
-                    message_id=message_id,
-                    text=(
-                        "⚠️ <b>Zero Scan stopped</b>\n\n"
-                        "Device pool clear nahi ho saka, isliye fresh scan start nahi kiya gaya. "
-                        "Existing pool ko safe rakha gaya hai."
-                    ),
-                    parse_mode="HTML",
-                    reply_markup=InlineKeyboardMarkup([[
-                        InlineKeyboardButton(
-                            btn_fancy(title_case("Admin Panel")),
-                            callback_data="admin_panel",
-                        )
-                    ]]),
-                )
-            except Exception:
-                logger.warning("Could not report Zero Scan pool-clear failure")
-            return
         await run_manual_scan_and_report(
             bot, chat_id, message_id,
-            report_label="Full replacement",
+            report_label="Full additive",
             scan_concurrency=ZERO_POOL_RESCAN_WORKERS,
             skip_existing_devices=False,
         )
     except Exception as exc:
-        logger.exception("Full replacement Firebase scan failed (%s)",
+        logger.exception("Full additive Firebase scan failed (%s)",
                          type(exc).__name__)
         try:
             await bot.edit_message_text(
                 chat_id=chat_id, message_id=message_id,
                 text=(
-                    "⚠️ <b>Full Replacement scan failed</b>\n\n"
+                    "⚠️ <b>Full additive scan failed</b>\n\n"
                     f"Error: <code>{html.escape(type(exc).__name__)}</code>\n"
                     "Check the bot logs for details; any already-saved pool state remains persisted."
                 ),
@@ -10481,7 +10440,7 @@ async def run_zero_pool_rescan_and_report(
                 ]]),
             )
         except Exception as report_exc:
-            logger.warning("Could not report full-replacement scan failure (%s)",
+            logger.warning("Could not report full-additive scan failure (%s)",
                            type(report_exc).__name__)
     finally:
         zero_pool_rescan_active = False
@@ -18251,9 +18210,9 @@ async def button_handler(
         )
         await safe_edit_message_html(
             query,
-            "♻️ <b>Full Replacement Firebase scan starting (50 workers).</b>\n\n"
+            "➕ <b>Full Additive Firebase scan starting (50 workers).</b>\n\n"
             f"{restart_note}\n"
-            "Pehle current device pool clear hoga. Uske baad sabhi configured Firebase devices ko fresh scan karke eligible devices dobara add kiye jayenge.",
+            "Existing device pool safe rahega. Sabhi configured Firebase devices scan honge; naye eligible numbers add honge aur matching numbers ka data refresh hoga.",
             InlineKeyboardMarkup([[
                 InlineKeyboardButton(btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")
             ]]),
