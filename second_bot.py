@@ -4643,7 +4643,12 @@ async def safe_edit_message_html(query_or_message: Any, text: str,
 async def clear_user_previous_messages(
     context: ContextTypes.DEFAULT_TYPE, user_id: int,
     keep_message_id: Optional[int] = None,
+    delete_messages: bool = False,
 ) -> None:
+    # Session/menu callbacks must never delete chat posts. Only /start opts in
+    # to this cleanup; all other callers intentionally leave messages intact.
+    if not delete_messages:
+        return
     if user_id in user_sent_msg_ids:
         msg_ids = list(user_sent_msg_ids[user_id])
         user_sent_msg_ids[user_id] = (
@@ -7219,7 +7224,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     # /start is a visual reset, not a session cancellation. Remove the old
     # dashboard/menu messages, but keep the active number and its expiry so
     # the user can recover it through the Active Session button.
-    await clear_user_previous_messages(context, user_id)
+    await clear_user_previous_messages(context, user_id, delete_messages=True)
     user_current_screen[user_id] = "menu"
 
     user_str = str(user_id)
@@ -18864,9 +18869,9 @@ async def button_handler(
         return
 
     elif data in ["next_dev", "refresh", "multiple_next"] or data.startswith("grid_page_") or data.startswith("select_srv_"):
-        await clear_user_previous_messages(context, user_id)
-        user_active_number.pop(user_id, None)
-        user_multiple_numbers.pop(user_id, None)
+        # Navigation must not close the active session. The session remains
+        # recoverable until its timer expires or the user taps Cancel Session.
+        pass
 
     if data.startswith("resolve_ticket_"):
         if user_id != OWNER_ID:
