@@ -1272,6 +1272,8 @@ async def cancel_user_active_session(
 ) -> bool:
     """Close the user's active session and release its process-local ownership."""
     had_session = bool(user_active_number.get(user_id) or user_multiple_numbers.get(user_id))
+    if had_session:
+        await clear_user_session_sms_messages(context, user_id)
     user_active_number.pop(user_id, None)
     user_multiple_numbers.pop(user_id, None)
     user_active_index.pop(user_id, None)
@@ -2336,7 +2338,8 @@ PREMIUM_MULTIPLE_NUMBER_MODE_LIMIT = 10
 user_session_expiry: Dict[int, float] = {}
 zero_balance_notified_users: set = set()
 user_sent_msg_ids: Dict[int, List[int]] = {}
-user_session_sms_msg_ids: Dict[int, List[int]] = {}
+user_session_sms_msg_ids: Dict[Tuple[int, str], List[int]] = {}
+closed_session_sms_tokens: Dict[str, float] = {}
 user_full_names: Dict[int, str] = {}
 user_active_dashboard_msg: Dict[int, int] = {}
 dashboard_edit_retry_after_until: Dict[int, float] = {}
@@ -4061,6 +4064,7 @@ async def _send_otp_destination(
 
 async def deliver_otp_notifications(
     bot: Any, user_id: int, private_text: str, delivery_key: str,
+    session_token: Optional[str] = None,
 ) -> bool:
     """Deliver OTP notifications only to the user's private Telegram DM."""
     state = otp_notification_delivery_state.setdefault(
@@ -4075,7 +4079,8 @@ async def deliver_otp_notifications(
     state["dm"] = True
     if isinstance(result, int):
         user_sent_msg_ids.setdefault(user_id, []).append(result)
-        user_session_sms_msg_ids.setdefault(user_id, []).append(result)
+        await track_user_session_sms_message(
+            bot, user_id, session_token, result)
     otp_notification_delivery_state.pop(delivery_key, None)
     return True
 
@@ -4118,6 +4123,7 @@ async def deliver_session_sms_notification(
     delivery_key = (
         f"{user_id}:{active_obj.get('key', '')}:{message_key}:"
         f"{otp_message_fingerprint(message)}")
+    session_token = str(active_obj.get("_session_token", "") or "")
     logger.info(
         "New session SMS notification queued for user %s/device %s/message %s",
         user_id, str(active_obj.get("key", ""))[:32], str(message_key)[:32])
@@ -4126,11 +4132,12 @@ async def deliver_session_sms_notification(
         result = await _send_otp_destination(context.bot, user_id, private_text)
         if isinstance(result, int):
             user_sent_msg_ids.setdefault(user_id, []).append(result)
-            user_session_sms_msg_ids.setdefault(user_id, []).append(result)
+            await track_user_session_sms_message(
+                context.bot, user_id, session_token, result)
             return True
         return False
     return await deliver_otp_notifications(
-        context.bot, user_id, private_text, delivery_key)
+        context.bot, user_id, private_text, delivery_key, session_token)
 
 
 def history_has_sim_replacement_request(messages: Any) -> bool:
@@ -4821,16 +4828,80 @@ async def clear_user_previous_messages(
     user_active_dashboard_msg.pop(user_id, None)
 
 
-async def clear_user_session_sms_messages(context: Any, user_id: int) -> None:
-    """Delete only SMS/OTP notifications delivered during the active session."""
-    message_ids = list(dict.fromkeys(user_session_sms_msg_ids.pop(user_id, [])))
+def active_user_session_sms_token(user_id: int) -> Optional[str]:
+    active = user_active_number.get(user_id)
+    if isinstance(active, dict) and active.get("_session_token"):
+        return str(active["_session_token"])
+    multiple_active = user_multiple_numbers.get(user_id, [])
+    if not isinstance(multiple_active, (list, tuple)):
+        return None
+    for active in multiple_active:
+        if isinstance(active, dict) and active.get("_session_token"):
+            return str(active["_session_token"])
+    return None
+
+
+async def track_user_session_sms_message(
+    bot: Any, user_id: int, session_token: Optional[str], message_id: int,
+) -> None:
+    """Track a delivered notification or immediately remove it if its session ended."""
+    token = str(session_token or active_user_session_sms_token(user_id) or "")
+    if not token:
+        return
+
+    now = time.monotonic()
+    for closed_token, expires_at in list(closed_session_sms_tokens.items()):
+        if expires_at <= now:
+            closed_session_sms_tokens.pop(closed_token, None)
+    if (closed_session_sms_tokens.get(token, 0.0) > now
+            or active_user_session_sms_token(user_id) != token):
+        async with message_cleanup_semaphore:
+            try:
+                await bot.delete_message(chat_id=user_id, message_id=message_id)
+                user_sent_msg_ids[user_id] = [
+                    item for item in user_sent_msg_ids.get(user_id, [])
+                    if item != message_id
+                ]
+                if not user_sent_msg_ids[user_id]:
+                    user_sent_msg_ids.pop(user_id, None)
+            except Exception:
+                pass
+        return
+
+    key = (user_id, token)
+    tracked = user_session_sms_msg_ids.setdefault(key, [])
+    if message_id not in tracked:
+        tracked.append(message_id)
+
+
+async def clear_user_session_sms_messages(
+    context: Any, user_id: int, session_token: Optional[str] = None,
+) -> None:
+    """Delete every OTP/SMS notification belonging to the specified session."""
+    token = str(session_token or active_user_session_sms_token(user_id) or "")
+    if token:
+        tokens = [token]
+    else:
+        tokens = [
+            tracked_token for tracked_user, tracked_token in user_session_sms_msg_ids
+            if tracked_user == user_id
+        ]
+    now = time.monotonic()
+    message_ids = []
+    for closed_token, expires_at in list(closed_session_sms_tokens.items()):
+        if expires_at <= now:
+            closed_session_sms_tokens.pop(closed_token, None)
+    for token in tokens:
+        closed_session_sms_tokens[token] = now + 900.0
+        message_ids.extend(user_session_sms_msg_ids.pop((user_id, token), []))
+    message_ids = list(dict.fromkeys(message_ids))
     if not message_ids:
         return
 
     tracked_ids = set(message_ids)
     remaining_ids = [
-        message_id for message_id in user_sent_msg_ids.get(user_id, [])
-        if message_id not in tracked_ids
+        item for item in user_sent_msg_ids.get(user_id, [])
+        if item not in tracked_ids
     ]
     if remaining_ids:
         user_sent_msg_ids[user_id] = remaining_ids
@@ -13697,6 +13768,7 @@ async def search_and_connect_device(
                 return
             await _refresh_one_user_balance_cache(user_id)
         active_copy = dict(found_item)
+        active_copy["_session_token"] = str(uuid.uuid4())
         active_copy["daily_sms_limit_exceeded_today"] = limit_exceeded_today
         active_copy["daily_sms_limit_date"] = today_ist if limit_exceeded_today else None
         active_copy["daily_sms_limit_message_ms"] = limit_message_ms
@@ -14131,7 +14203,8 @@ async def background_sms_checker(
                         if is_blocked_phone_number(active_obj.get("sim")):
                             return
                         delivered = await deliver_otp_notifications(
-                            context.bot, user_id, alert_text_priv, delivery_key)
+                            context.bot, user_id, alert_text_priv, delivery_key,
+                            str(active_obj.get("_session_token", "") or ""))
                         if not delivered:
                             if new_number_claim:
                                 try:
@@ -14401,6 +14474,7 @@ async def show_multiple_numbers_dashboard(query: Any, user_id: int,
     multiple_numbers = user_multiple_numbers[user_id]
 
     session_started_ms = time.time() * 1000
+    session_sms_token = str(uuid.uuid4())
     session = await get_http_session()
     for item in selected_items:
         active = {
@@ -14411,6 +14485,7 @@ async def show_multiple_numbers_dashboard(query: Any, user_id: int,
             "last_message_sender": item.get("last_message_sender", ""),
             "last_message_timestamp_ms": item.get("last_message_timestamp_ms"),
             "last_otp_ms": item.get("last_otp_ms"),
+            "_session_token": session_sms_token,
         }
         multiple_numbers.append(active)
         cache_key = f"{user_id}_{active['key']}"
@@ -14608,6 +14683,10 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
         otp_session_started_ms.get(otp_cache_key, session_request_started_ms)
         if preserve_current else session_request_started_ms
     )
+    session_sms_token = (
+        str(user_active_number.get(user_id, {}).get("_session_token") or uuid.uuid4())
+        if preserve_current else str(uuid.uuid4())
+    )
     if not preserve_current:
         otp_session_started_ms[otp_cache_key] = session_started_ms
         otp_processed_message_keys[otp_cache_key] = set()
@@ -14626,7 +14705,8 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
             "last_message": item.get("last_message", ""),
             "last_message_sender": item.get("last_message_sender", ""),
             "last_message_timestamp_ms": item.get("last_message_timestamp_ms"),
-            "last_otp_ms": item.get("last_otp_ms")}
+            "last_otp_ms": item.get("last_otp_ms"),
+            "_session_token": session_sms_token}
     if new_otp_baseline:
         otp_session_initial_keys[otp_cache_key] = set()
         otp_session_initial_fingerprints[otp_cache_key] = {}
@@ -14649,6 +14729,7 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
                 "Filtered cached dashboard node %s on %s: SIM/eSIM replacement request found",
                 str(item.get("key", ""))[:32], srv_name)
             await remove_cached_device_from_pool(srv_name, item)
+            await clear_user_session_sms_messages(context, user_id)
             user_active_number.pop(user_id, None)
             user_session_expiry.pop(user_id, None)
             user_active_server_name.pop(user_id, None)
@@ -14702,7 +14783,8 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
         "last_otp_ms": item.get("last_otp_ms"),
         "daily_sms_limit_exceeded_today": limit_exceeded_today,
         "daily_sms_limit_date": today_ist if limit_exceeded_today else None,
-        "daily_sms_limit_message_ms": limit_message_ms}
+        "daily_sms_limit_message_ms": limit_message_ms,
+        "_session_token": session_sms_token}
 
     custom_app_name = user_custom_app_session.get(user_id)
     if custom_app_name:
@@ -20989,7 +21071,6 @@ async def button_handler(
 
     elif data == "cancel_active_session":
         bot_inst = getattr(query, "_bot", None) or getattr(query, "bot", None)
-        await clear_user_session_sms_messages(context, user_id)
         await cancel_user_active_session(
             type("obj", (object,), {"bot": bot_inst})(), user_id, clear_messages=False)
         await show_main_menu(query, context, user_id, user_full_names.get(user_id, "User"), is_callback=True)
@@ -21361,11 +21442,7 @@ async def button_handler(
 
 
     elif data == "main_menu":
-        user_active_number.pop(user_id, None)
-        user_multiple_numbers.pop(user_id, None)
-        user_active_server_name.pop(user_id, None)
-        user_session_expiry.pop(user_id, None)
-        user_custom_app_session.pop(user_id, None)
+        await cancel_user_active_session(context, user_id, clear_messages=False)
 
         user_search_state[user_id] = None
         context.user_data.pop("deposit_amt", None)
