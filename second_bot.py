@@ -258,13 +258,13 @@ FIREBASE_SCAN_DURING_OTP_MAX_CONCURRENCY = _bounded_env_int(
     "FIREBASE_SCAN_DURING_OTP_WORKER_LIMIT", 15, 1, 24)
 FIREBASE_AUTO_SCAN_MAX_CONCURRENCY = 15
 FIREBASE_STARTUP_SCAN_WORKER_LIMIT = 15
+ZERO_POOL_RESCAN_WORKERS = 50
 FIREBASE_FAST_SCAN_WORKER_LIMIT = _bounded_env_int(
     "FIREBASE_FAST_SCAN_WORKER_LIMIT", 30, 1, 50)
 # Full discovery repeats at a bounded cadence so it cannot monopolize the event loop.
 FIREBASE_AUTO_SCAN_INTERVAL_SECONDS = _bounded_env_int(
     "FIREBASE_AUTO_SCAN_INTERVAL_SECONDS", 300, 30, 3600)
-FIREBASE_AUTO_SCAN_ENABLED = os.getenv(
-    "FIREBASE_AUTO_SCAN_ENABLED", "1").strip().lower() in {"1", "true", "yes", "on"}
+FIREBASE_AUTO_SCAN_ENABLED = True
 OWNER_SCAN_REVIEW_MAX_RECORDS = 1000
 OWNER_SCAN_REVIEW_PAGE_SIZE = 5
 FIREBASE_JSON_DECODE_OFFLOAD_THRESHOLD_BYTES = 64 * 1024
@@ -9675,6 +9675,7 @@ def schedule_next_automatic_scan(delay_seconds: Optional[float] = None) -> None:
     global automatic_scan_next_run_at
     job_queue = automatic_scan_job_queue
     if not FIREBASE_AUTO_SCAN_ENABLED or application_stopping or job_queue is None:
+        automatic_scan_next_run_at = None
         return
     try:
         if asyncio.get_running_loop().is_closed():
@@ -9682,7 +9683,13 @@ def schedule_next_automatic_scan(delay_seconds: Optional[float] = None) -> None:
     except RuntimeError:
         return
     automatic_scan_next_run_at = None
-    if job_queue.get_jobs_by_name("continuous_firebase_discovery"):
+    existing_jobs = job_queue.get_jobs_by_name("continuous_firebase_discovery")
+    if existing_jobs:
+        next_run = getattr(existing_jobs[0], "next_t", None)
+        if isinstance(next_run, datetime):
+            automatic_scan_next_run_at = next_run.timestamp()
+        elif isinstance(next_run, (int, float)):
+            automatic_scan_next_run_at = float(next_run)
         return
     delay = (FIREBASE_AUTO_SCAN_INTERVAL_SECONDS if delay_seconds is None
              else max(0.0, float(delay_seconds)))
@@ -9693,6 +9700,7 @@ def schedule_next_automatic_scan(delay_seconds: Optional[float] = None) -> None:
         job_kwargs={"max_instances": 1, "coalesce": True,
                     "misfire_grace_time": 120},
     )
+    automatic_scan_next_run_at = time.time() + delay
 
 
 def snapshot_cached_numbers_by_server() -> Dict[str, set[str]]:
@@ -10424,6 +10432,28 @@ async def run_zero_pool_rescan_and_report(
             scan_concurrency=ZERO_POOL_RESCAN_WORKERS,
             skip_existing_devices=False,
         )
+    except Exception as exc:
+        logger.exception("Full replacement Firebase scan failed (%s)",
+                         type(exc).__name__)
+        try:
+            await bot.edit_message_text(
+                chat_id=chat_id, message_id=message_id,
+                text=(
+                    "⚠️ <b>Full Replacement scan failed</b>\n\n"
+                    f"Error: <code>{html.escape(type(exc).__name__)}</code>\n"
+                    "Check the bot logs for details; any already-saved pool state remains persisted."
+                ),
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton(
+                        btn_fancy(title_case("Admin Panel")),
+                        callback_data="admin_panel",
+                    )
+                ]]),
+            )
+        except Exception as report_exc:
+            logger.warning("Could not report full-replacement scan failure (%s)",
+                           type(report_exc).__name__)
     finally:
         zero_pool_rescan_active = False
         manual_scan_pending = False
@@ -21330,6 +21360,8 @@ async def button_handler(
 async def startup_device_scan_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     """Refresh Firebase devices once after every successful bot startup."""
     global manual_scan_pending, cached_device_pool_initialized
+    global automatic_scan_next_run_at
+    automatic_scan_next_run_at = None
     try:
         if application_stopping:
             return
@@ -21576,12 +21608,20 @@ async def continuous_firebase_scan_job(context: ContextTypes.DEFAULT_TYPE) -> No
 async def resume_interrupted_scan_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     """Resume one scan that was interrupted by a server/process restart."""
     global scan_recovery_pending, manual_scan_pending, scan_recovery_attempts
-    global scan_recovery_exhausted
+    global scan_recovery_exhausted, automatic_scan_next_run_at
     if not FIREBASE_AUTO_SCAN_ENABLED:
         logger.info("Skipping interrupted Firebase scan recovery because auto-scan is disabled")
+        automatic_scan_next_run_at = None
         return
-    if not scan_recovery_pending or manual_scan_pending or rescan_lock.locked():
+    if not scan_recovery_pending:
         return
+    if manual_scan_pending or rescan_lock.locked():
+        logger.warning(
+            "Interrupted Firebase scan recovery deferred (manual_pending=%s, lock=%s)",
+            manual_scan_pending, rescan_lock.locked())
+        schedule_next_automatic_scan(delay_seconds=15.0)
+        return
+    automatic_scan_next_run_at = None
     scan_recovery_pending = False
     manual_scan_pending = True
     scan_recovery_attempts += 1
@@ -21651,7 +21691,16 @@ async def startup_bootstrap_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     # Reconcile a broadcast that was running when the previous process was
     # replaced. Never auto-send after a restart; require an explicit admin
     # Resume/Stop/Discard action before Firebase discovery proceeds normally.
-    await reconcile_orphaned_broadcast_checkpoint()
+    try:
+        await asyncio.wait_for(
+            reconcile_orphaned_broadcast_checkpoint(), timeout=5.0)
+    except asyncio.TimeoutError:
+        logger.warning(
+            "Broadcast checkpoint reconciliation timed out; continuing scan startup")
+    except Exception as exc:
+        logger.exception(
+            "Broadcast checkpoint reconciliation failed (%s); continuing scan startup",
+            type(exc).__name__)
     job_queue.run_once(
         startup_maintenance_job,
         when=0.1,
@@ -21661,6 +21710,7 @@ async def startup_bootstrap_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     )
     if FIREBASE_AUTO_SCAN_ENABLED:
         if scan_recovery_pending:
+            automatic_scan_next_run_at = time.time() + 3.0
             job_queue.run_once(
                 resume_interrupted_scan_job,
                 when=3.0,
@@ -21674,6 +21724,7 @@ async def startup_bootstrap_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                     "Previous scan recovery was exhausted; starting a fresh startup scan")
             global manual_scan_pending
             manual_scan_pending = True
+            automatic_scan_next_run_at = time.time() + 3.0
             job_queue.run_once(
                 startup_device_scan_job,
                 when=3.0,
