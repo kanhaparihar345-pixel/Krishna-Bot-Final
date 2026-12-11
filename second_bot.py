@@ -10405,6 +10405,7 @@ async def _live_ticker_background_job_impl(
                             [InlineKeyboardButton(btn_fancy(title_case("Back")), callback_data=back_cb)],
                             [InlineKeyboardButton(btn_fancy(title_case("Next Number")), callback_data="next_dev")],
                             [InlineKeyboardButton(btn_fancy(title_case("Main Menu")), callback_data="main_menu")],
+                            [InlineKeyboardButton(btn_fancy(title_case("Cancel Session")), callback_data="cancel_active_session")],
                         ]
                     else:
                         keyboard = [
@@ -10417,6 +10418,7 @@ async def _live_ticker_background_job_impl(
                                 InlineKeyboardButton(btn_fancy(title_case("Back")), callback_data=back_cb),
                                 InlineKeyboardButton(btn_fancy(title_case("Main Menu")), callback_data="main_menu")
                             ],
+                            [InlineKeyboardButton(btn_fancy(title_case("Cancel Session")), callback_data="cancel_active_session")],
                         ]
 
                     service_line = f"<b>{fancy('Service:')}</b> <code>{custom_app_name}</code>\n" if custom_app_name else ""
