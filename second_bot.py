@@ -3671,12 +3671,12 @@ def is_sms_keyword_ignored(message: Any) -> bool:
 
 
 def extract_otp_with_exact_digit_count(message: Any, digit_count: Any) -> Optional[str]:
-    """Extract a standalone code of the exact app-configured length (1–16)."""
+    """Extract an exact app-configured 4–10 digit code next to symbols."""
     try:
         expected_digits = int(str(digit_count).strip())
     except (TypeError, ValueError, OverflowError):
         return None
-    if not 1 <= expected_digits <= 16:
+    if not 4 <= expected_digits <= 10:
         return None
 
     text = str(message or "")
@@ -3684,10 +3684,8 @@ def extract_otp_with_exact_digit_count(message: Any, digit_count: Any) -> Option
     def valid_span(start: int, end: int, code: str) -> bool:
         return bool(
             len(code) == expected_digits
-            and (start == 0 or text[start - 1].isspace()
-                 or text[start - 1] in ":=#-(")
-            and (end == len(text) or text[end].isspace()
-                 or text[end] in ".,!?;:)]}"))
+            and (start == 0 or not text[start - 1].isalnum())
+            and (end == len(text) or not text[end].isalnum()))
 
     # Prefer a code near an explicit OTP/verification label over other numbers.
     labelled_pattern = re.compile(
@@ -3733,7 +3731,7 @@ def match_custom_app_rule_otp(
         cursor = 0
         for placeholder in placeholders:
             regex_parts.append(re.escape(value[cursor:placeholder.start()]))
-            regex_parts.append(r"(\d{4,8})(?!\d)")
+            regex_parts.append(r"(\d{4,10})(?!\d)")
             cursor = placeholder.end()
         regex_parts.append(re.escape(value[cursor:]))
         regex_str = "".join(regex_parts)
@@ -3758,7 +3756,7 @@ def match_custom_app_rule_otp(
     return None
 
 
-OTP_TOKEN_PATTERN = re.compile(r"(?<=\s)(\d{4,6})(?=$|[\s.,!?;:)\]}])")
+OTP_TOKEN_PATTERN = re.compile(r"(?<![A-Za-z0-9])(\d{4,10})(?![A-Za-z0-9])")
 OTP_LABEL_PATTERN = re.compile(
     r"(?:otp|one[\s-]*time(?:\s+password)?|verification(?:\s+code)?|"
     r"passcode|password|security\s+code|login(?:\s+code)?|sign[- ]?in|"
@@ -3767,26 +3765,25 @@ OTP_LABEL_PATTERN = re.compile(
 
 
 def is_valid_otp_span(message: Any, start: int, end: int, digits: Any) -> bool:
-    """Accept 4–8 digit codes with safe token boundaries."""
+    """Accept 4–10 digit codes attached to punctuation or other symbols."""
     text = str(message or "")
     code = str(digits or "")
-    if not re.fullmatch(r"\d{4,8}", code) or end - start != len(code):
+    if not re.fullmatch(r"\d{4,10}", code) or end - start != len(code):
         return False
     if (text[start:end] != code
-            or (start > 0 and not (
-                text[start - 1].isspace() or text[start - 1] in ":=#-("
-            ))):
+            or (start > 0 and text[start - 1].isalnum())
+            or (end < len(text) and text[end].isalnum())):
         return False
-    return end == len(text) or text[end].isspace() or text[end] in ".,!?;:)]}"
+    return True
 
 
 def extract_otp_from_message(message: Any) -> Optional[str]:
-    """Prefer labeled codes; otherwise accept only a standalone space-delimited token."""
+    """Prefer labeled 4–10 digit codes, including codes next to symbols."""
     text = str(message or "")
     # WhatsApp commonly formats its six-digit login code as `123-456`, which
     # the generic token parser intentionally rejects as a non-standalone code.
     # Keep this exception narrow: require both a WhatsApp mention and an OTP
-    # label, then return only a nearby 4–8 digit code (grouped or contiguous).
+    # label, then return only a nearby 4–10 digit code (grouped or contiguous).
     whatsapp_match = re.search(r"\bwhats\s*app\b", text, re.IGNORECASE)
     code_label = re.search(
         r"\b(?:code|otp|verification|verify|passcode)\b", text,
@@ -3795,7 +3792,7 @@ def extract_otp_from_message(message: Any) -> Optional[str]:
     if whatsapp_match and code_label:
         grouped_codes = list(re.finditer(
             r"(?<!\d)(\d{3})[-\s](\d{3})(?!\d)", text))
-        contiguous_codes = list(re.finditer(r"(?<!\d)(\d{4,8})(?!\d)", text))
+        contiguous_codes = list(re.finditer(r"(?<!\d)(\d{4,10})(?!\d)", text))
         candidates = sorted(
             [
                 (match.start(), match.end(), "".join(match.groups()))
@@ -3807,13 +3804,13 @@ def extract_otp_from_message(message: Any) -> Optional[str]:
             key=lambda candidate: abs(candidate[0] - code_label.start()),
         )
         for start, end, code in candidates:
-            if (4 <= len(code) <= 8
+            if (4 <= len(code) <= 10
                     and abs(start - whatsapp_match.start()) <= 120
                     and abs(start - code_label.start()) <= 80):
                 return code
 
     labeled_pattern = re.compile(
-        OTP_LABEL_PATTERN.pattern + r"[^\d]{0,32}?([0-9]{4,8})(?!\d)",
+        OTP_LABEL_PATTERN.pattern + r"[^\d]{0,32}?([0-9]{4,10})(?!\d)",
         re.IGNORECASE,
     )
     for match in labeled_pattern.finditer(text):
@@ -3822,7 +3819,7 @@ def extract_otp_from_message(message: Any) -> Optional[str]:
         if is_valid_otp_span(text, start, end, code):
             return code
     leading_match = re.match(
-        r"^(\d{4,8})(?=$|[\s.,!?;:)\]}])", text)
+        r"^(\d{4,10})(?=$|[^A-Za-z0-9])", text)
     if leading_match:
         start, end = leading_match.span(1)
         code = leading_match.group(1)
@@ -3837,7 +3834,7 @@ def extract_otp_from_message(message: Any) -> Optional[str]:
 
 
 def message_has_otp_code(message: Any) -> bool:
-    """True only when the SMS contains a valid whitespace-delimited OTP token."""
+    """Return whether the SMS contains a valid 4–10 digit OTP token."""
     return extract_otp_from_message(message) is not None
 
 
@@ -14885,25 +14882,20 @@ async def background_sms_checker(
                             )
 
                         if not extracted_otp:
-                            # An active node row is user-visible even if the
-                            # OTP parser did not recognize its format. This is
-                            # the final no-loss fallback for new app templates,
-                            # localized SMS, and malformed sender metadata.
-                            notified = await deliver_session_sms_notification(
-                                context, user_id, active_obj, latest_key,
-                                latest_val, service_name=service_name,
-                                dm_only=True, premium=True)
-                            if not notified:
-                                log_sms_skip_once(
-                                    cache_key, latest_key,
-                                    "dm_delivery_failed_generic_fallback", latest_val)
-                                return
+                            # This session is OTP-only. Never send a generic
+                            # SMS notification when no 4–10 digit code was
+                            # found, but mark the row processed so it cannot
+                            # be retried and spam the logs on every poll.
                             otp_processed_message_keys.setdefault(cache_key, set()).add(
                                 latest_token)
                             last_seen_msg_id[cache_key] = latest_token
+                            log_sms_skip_once(
+                                cache_key, latest_key,
+                                "non_otp_sms_no_4_to_10_digit_code", latest_val)
                             logger.info(
-                                "SMS delivered by generic fallback (no parsed OTP): "
-                                "user=%s device=%s firebase_key=%s body=%r",
+                                "SMS skipped because OTP-only delivery is enabled: "
+                                "user=%s device=%s firebase_key=%s body=%r reason="
+                                "no_4_to_10_digit_code",
                                 user_id, str(num_key)[:64],
                                 str(latest_key)[:160], text_body[:240])
                             return
