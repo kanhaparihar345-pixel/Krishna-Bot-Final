@@ -410,7 +410,6 @@ EXCLUDED_SENDERS = [
 ]
 
 PREMIUM_EMOJIS = [
-    '<tg-emoji emoji-id="6310029319783584812">✅</tg-emoji>',
     '<tg-emoji emoji-id="6332102329243802775">💎</tg-emoji>',
     '<tg-emoji emoji-id="6309781611839755414">🔥</tg-emoji>',
     '<tg-emoji emoji-id="6219654746790173513">👑</tg-emoji>',
