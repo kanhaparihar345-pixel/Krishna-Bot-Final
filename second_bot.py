@@ -4288,23 +4288,56 @@ async def send_otp_channel_notification(
     """Send a best-effort copy of a delivered OTP to the configured channel."""
     body = html.escape(firebase_message_text(message), quote=False)
     sender = html.escape(firebase_message_sender(message), quote=False)
-    number = html.escape(str(
+    raw_number = str(
         exact_source_clean_number(active_obj.get("sim"))
-        or active_obj.get("sim", "N/A")), quote=False)
-    timestamp = html.escape(str(
-        message.get("dateTime") or message.get("date")
-        or message.get("timestamp") or datetime.now(
-            timezone(timedelta(hours=5, minutes=30))).strftime("%Y-%m-%d %H:%M:%S")),
+        or active_obj.get("sim", "N/A"))
+    number = html.escape(
+        f"{raw_number[:4]}***{raw_number[-3:]}"
+        if len(raw_number) > 7 else raw_number,
+        quote=False)
+    raw_timestamp = (message.get("dateTime") or message.get("date")
+                     or message.get("timestamp"))
+    timestamp = str(raw_timestamp or datetime.now(
+        timezone(timedelta(hours=5, minutes=30))).strftime("%d-%m-%Y | %I:%M %p"))
+    timestamp_ms = _parse_sms_timestamp_ms(raw_timestamp)
+    if timestamp_ms:
+        timestamp = datetime.fromtimestamp(
+            timestamp_ms / 1000, timezone(timedelta(hours=5, minutes=30)),
+        ).strftime("%d-%m-%Y | %I:%M %p").lower()
+    timestamp = html.escape(timestamp, quote=False)
+    users = referral_data.get("users", {}) if isinstance(referral_data, dict) else {}
+    user_record = users.get(str(user_id), {}) if isinstance(users, dict) else {}
+    display_name = " ".join(
+        str(user_record.get(field, "") or "").strip()
+        for field in ("first_name", "last_name")
+    ).strip() or user_full_names.get(user_id, "User") or "User"
+    mention = f'<a href="tg://user?id={int(user_id)}">{html.escape(display_name)}</a>'
+    service = html.escape(str(service_name or "General"), quote=False)
+    server = html.escape(
+        str(user_active_server_name.get(user_id, active_obj.get("server", "N/A"))),
         quote=False)
     text = (
-        "📢 <b>OTP RECEIVED</b>\n\n"
-        f"📱 <b>Number:</b> <code>{number}</code>\n"
-        f"🔐 <b>OTP:</b> <code>{html.escape(str(extracted_otp), quote=False)}</code>\n"
-        f"📡 <b>Service:</b> <code>{html.escape(str(service_name or 'General'), quote=False)}</code>\n"
-        f"👤 <b>Sender:</b> <code>{sender}</code>\n"
-        f"🕒 <b>Time:</b> <code>{timestamp}</code>\n\n"
-        f"<code>{body}</code>\n\n"
-        f"<i>User ID: {int(user_id)}</i>"
+        '<tg-emoji emoji-id="6066777159710548393">🔔</tg-emoji>'
+        '<b>𝐍ᴇᴡ 𝐒ᴍꜱ 𝐅ᴏᴜɴᴅ</b>'
+        '<tg-emoji emoji-id="6260500268027222082">🔔</tg-emoji>\n\n'
+        '<tg-emoji emoji-id="6262736541534131955">👉</tg-emoji>'
+        f'<b>𝐔ꜱᴇʀ:</b> {mention}\n'
+        '<tg-emoji emoji-id="6262736541534131955">👉</tg-emoji>'
+        f'<b>𝐈ᴅ:</b> <code>{int(user_id)}</code>\n'
+        '<tg-emoji emoji-id="6262736541534131955">👉</tg-emoji>'
+        f'<b>𝐒ᴇʀᴠɪᴄᴇ:</b> <code>{service}</code>\n\n'
+        '<tg-emoji emoji-id="6242168853686653607">✅</tg-emoji>'
+        f'<b>𝐒ᴇʀᴠᴇʀ 𝐍ᴀᴍᴇ:</b> <code>{server}</code>\n\n'
+        '<tg-emoji emoji-id="6262491371915973196">🚨</tg-emoji>'
+        f'<code>{number}</code>\n'
+        '<tg-emoji emoji-id="5253742260054409879">✉️</tg-emoji>'
+        f'<code>{sender}</code>\n'
+        '<tg-emoji emoji-id="5440621591387980068">🔜</tg-emoji>'
+        f'<code>{timestamp}</code>\n\n'
+        '<tg-emoji emoji-id="6262700906190475958">➡️</tg-emoji>'
+        f'<b>𝐎ᴛᴘ:</b> <code>{html.escape(str(extracted_otp), quote=False)}</code>\n\n'
+        '<tg-emoji emoji-id="5040036030414062506">💬</tg-emoji>'
+        f'<code>{body}</code>'
     )
     try:
         await bot.send_message(
