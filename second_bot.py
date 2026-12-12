@@ -231,7 +231,8 @@ try:
 except (TypeError, ValueError):
     NUMBER_ALERT_CHANNEL_ID = -1004335927455
 OTP_ALERT_BOT_LINK = "https://t.me/KrishnaAcessApp"
-OTP_ALERT_GROUP_LINK = "https://t.me/KrishnaaAlerts"
+OTP_ALERT_GROUP_CHAT_ID = os.getenv(
+    "OTP_ALERT_GROUP_CHAT_ID", "@KrishnaaAlerts").strip() or "@KrishnaaAlerts"
 
 # Keep discovery traffic in its own connector so scan requests do not consume
 # live OTP-poller HTTP slots.
@@ -4307,12 +4308,11 @@ async def send_otp_channel_notification(
     )
     try:
         await bot.send_message(
-            chat_id=NUMBER_ALERT_CHANNEL_ID,
+            chat_id=OTP_ALERT_GROUP_CHAT_ID,
             text=text,
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([[
                 InlineKeyboardButton("🤖 Get OTP Bot", url=OTP_ALERT_BOT_LINK),
-                InlineKeyboardButton("👥 Already Group", url=OTP_ALERT_GROUP_LINK),
             ]]),
             disable_notification=False,
         )
