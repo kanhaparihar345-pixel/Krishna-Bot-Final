@@ -221,10 +221,15 @@ col_user_number_history = db["user_number_history"]
 col_user_otp_number_usage = db["user_otp_number_usage"]
 col_user_synced_numbers = db["user_synced_numbers"]
 col_user_pinned_apps = db["user_pinned_apps"]
+col_locked_otp_numbers = db["locked_otp_numbers"]
 
 BOT_USERNAME = os.getenv("BOT_USERNAME", "KrishnnnaaOtpBot")
 OTP_RECONCILIATION_VERSION = "otp_number_charge_v1"
-NUMBER_ALERT_CHANNEL_ID = -1004335927455
+try:
+    NUMBER_ALERT_CHANNEL_ID = int(
+        os.getenv("OTP_ALERT_CHANNEL_ID", "-1004335927455"))
+except (TypeError, ValueError):
+    NUMBER_ALERT_CHANNEL_ID = -1004335927455
 
 # Keep discovery traffic in its own connector so scan requests do not consume
 # live OTP-poller HTTP slots.
@@ -1483,6 +1488,51 @@ async def release_user_otp_number_claim(user_id: int, number: str,
     if cleaned:
         await col_user_otp_number_usage.delete_one({
             "_id": f"{user_id}:{cleaned}", "event_key": str(event_key),
+        })
+
+
+async def claim_global_otp_number(
+    user_id: int, number: str, session_key: str, event_key: str,
+) -> tuple[bool, bool]:
+    """Atomically reserve a number globally before its first OTP delivery."""
+    cleaned = exact_source_clean_number(number)
+    if not cleaned:
+        raise ValueError("Cannot globally lock an invalid phone number")
+    doc = {
+        "_id": cleaned,
+        "number": cleaned,
+        "user_id": int(user_id),
+        "session_key": str(session_key),
+        "event_key": str(event_key),
+        "locked_at": time.time(),
+        "source": "delivered_otp",
+    }
+    try:
+        await col_locked_otp_numbers.insert_one(doc)
+        return True, True
+    except Exception as exc:
+        if getattr(exc, "code", None) != 11000:
+            raise
+        existing = await col_locked_otp_numbers.find_one({"_id": cleaned})
+        if not existing:
+            return False, False
+        same_session = (
+            int(existing.get("user_id", -1)) == int(user_id)
+            and str(existing.get("session_key", "")) == str(session_key))
+        return same_session, False
+
+
+async def release_global_otp_number_claim(
+    user_id: int, number: str, session_key: str, event_key: str,
+) -> None:
+    """Release only an in-flight global lock created by this failed delivery."""
+    cleaned = exact_source_clean_number(number)
+    if cleaned:
+        await col_locked_otp_numbers.delete_one({
+            "_id": cleaned,
+            "user_id": int(user_id),
+            "session_key": str(session_key),
+            "event_key": str(event_key),
         })
 
 
@@ -4226,6 +4276,42 @@ async def _send_otp_destination(
             return fallback_exc
     except Exception as send_exc:
         return send_exc
+
+
+async def send_otp_channel_notification(
+    bot: Any, user_id: int, active_obj: Dict[str, Any],
+    message: Dict[str, Any], extracted_otp: str, service_name: str,
+) -> None:
+    """Send a best-effort copy of a delivered OTP to the configured channel."""
+    body = html.escape(firebase_message_text(message), quote=False)
+    sender = html.escape(firebase_message_sender(message), quote=False)
+    number = html.escape(str(
+        exact_source_clean_number(active_obj.get("sim"))
+        or active_obj.get("sim", "N/A")), quote=False)
+    timestamp = html.escape(str(
+        message.get("dateTime") or message.get("date")
+        or message.get("timestamp") or datetime.now(
+            timezone(timedelta(hours=5, minutes=30))).strftime("%Y-%m-%d %H:%M:%S")),
+        quote=False)
+    text = (
+        "📢 <b>OTP RECEIVED</b>\n\n"
+        f"📱 <b>Number:</b> <code>{number}</code>\n"
+        f"🔐 <b>OTP:</b> <code>{html.escape(str(extracted_otp), quote=False)}</code>\n"
+        f"📡 <b>Service:</b> <code>{html.escape(str(service_name or 'General'), quote=False)}</code>\n"
+        f"👤 <b>Sender:</b> <code>{sender}</code>\n"
+        f"🕒 <b>Time:</b> <code>{timestamp}</code>\n\n"
+        f"<code>{body}</code>\n\n"
+        f"<i>User ID: {int(user_id)}</i>"
+    )
+    try:
+        await bot.send_message(
+            chat_id=NUMBER_ALERT_CHANNEL_ID,
+            text=text,
+            parse_mode="HTML",
+            disable_notification=False,
+        )
+    except Exception as exc:
+        logger.warning("OTP channel notification failed (%s)", type(exc).__name__)
 
 
 async def deliver_otp_notifications(
@@ -14462,10 +14548,29 @@ async def background_sms_checker(
                         claim_session_key = (
                             f"{user_id}:{str(url).rstrip('/')}:{num_key}:"
                             f"{otp_session_started_ms.get(cache_key, current_time)}")
-                        claim_allowed, new_number_claim = await claim_user_otp_number(
-                            user_id, str(active_obj.get("sim", "")), claim_event_key,
-                            str(latest_val.get("dateTime") or latest_val.get("date") or time.time()),
-                            claim_session_key, cache_key)
+                        global_claim_allowed, new_global_claim = (
+                            await claim_global_otp_number(
+                                user_id, str(active_obj.get("sim", "")),
+                                claim_session_key, claim_event_key))
+                        if not global_claim_allowed:
+                            otp_processed_message_keys.setdefault(cache_key, set()).add(
+                                latest_token)
+                            last_seen_msg_id[cache_key] = latest_token
+                            log_sms_skip_once(
+                                cache_key, latest_key,
+                                "number_globally_locked_by_previous_session")
+                            return
+                        try:
+                            claim_allowed, new_number_claim = await claim_user_otp_number(
+                                user_id, str(active_obj.get("sim", "")), claim_event_key,
+                                str(latest_val.get("dateTime") or latest_val.get("date") or time.time()),
+                                claim_session_key, cache_key)
+                        except Exception:
+                            if new_global_claim:
+                                await release_global_otp_number_claim(
+                                    user_id, str(active_obj.get("sim", "")),
+                                    claim_session_key, claim_event_key)
+                            raise
                         if not claim_allowed:
                             # Number reuse must not cause a new SMS to disappear.
                             # Keep duplicate-number billing suppressed, but still
@@ -14576,10 +14681,27 @@ async def background_sms_checker(
                                     logger.warning(
                                         "Could not release undelivered OTP number claim for user %s (%s)",
                                         user_id, type(release_exc).__name__)
+                            if new_global_claim:
+                                try:
+                                    await release_global_otp_number_claim(
+                                        user_id, str(active_obj.get("sim", "")),
+                                        claim_session_key, claim_event_key)
+                                except Exception as release_exc:
+                                    logger.warning(
+                                        "Could not release undelivered global number lock for user %s (%s)",
+                                        user_id, type(release_exc).__name__)
                             logger.warning(
                                 "OTP delivery pending for user %s/device %s/message %s; cursor held for retry",
                                 user_id, str(num_key)[:32], str(latest_key)[:32])
                             return
+
+                        create_background_task(
+                            context,
+                            send_otp_channel_notification(
+                                context.bot, user_id, active_obj, latest_val,
+                                str(extracted_otp), str(service_name)),
+                            name="otp-channel-notification",
+                        )
 
                         # Notification is the first user-visible commitment.
                         # Charge after the user's DM has been confirmed, using
