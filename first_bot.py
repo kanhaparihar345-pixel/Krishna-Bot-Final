@@ -93,8 +93,8 @@ def limits(settings):
     if len(amounts) != 3 or len(set(amounts)) != 3 or any(not 1 <= x <= MAX_DEPOSIT_AMOUNT for x in amounts): amounts = list(DEFAULT_DEPOSIT_PRESETS)
     return minimum, [x for x in amounts if x >= minimum]
 def key_env(account):
-    if account not in (1,2,3): raise ValueError("invalid AutoPay account")
-    return {1:"NOBELOTS_API_KEY",2:"NOBELOTS_API_KEY_2",3:"NOBELOTS_API_KEY_3"}[account]
+    if account not in (1,2,3,4): raise ValueError("invalid AutoPay account")
+    return {1:"NOBELOTS_API_KEY",2:"NOBELOTS_API_KEY_2",3:"NOBELOTS_API_KEY_3",4:"NOBELOTS_API_KEY_4"}[account]
 def auto_upi(settings, account):
     upi = settings.get(f"autopay_upi_{account}")
     if not upi and account == 1: upi = settings.get("upi_id", "")
@@ -324,7 +324,7 @@ async def _create_request_locked(update,context,mode,amount,account=0):
 
 async def show_methods(query):
     settings=await shared_upi(); rows=[]
-    if any(auto_available(settings,a) for a in (1,2,3)): rows.append([InlineKeyboardButton("𝐀ᴜᴛᴏ 𝐃ᴇᴘᴏꜱɪᴛ",callback_data="access_auto")])
+    if any(auto_available(settings,a) for a in (1,2,3,4)): rows.append([InlineKeyboardButton("𝐀ᴜᴛᴏ 𝐃ᴇᴘᴏꜱɪᴛ",callback_data="access_auto")])
     if any(manual_upi(settings,slot) for slot in (1,2)): rows.append([InlineKeyboardButton("𝐌ᴀɴᴜᴀʟ 𝐃ᴇᴘᴏꜱɪᴛ",callback_data="access_manual")])
     rows.append([InlineKeyboardButton("Main Menu",callback_data="access_home")])
     await query.edit_message_text(method_prompt(),parse_mode="HTML",reply_markup=InlineKeyboardMarkup(rows))
@@ -527,7 +527,7 @@ async def callback(update,context):
         await q.answer()
     if data in ("access_buy","access_home"): await show_methods(q)
     elif data=="access_auto":
-        s=await shared_upi(); rows=[[InlineKeyboardButton(f"UPI {a}",callback_data=f"access_account_{a}")] for a in (1,2,3) if auto_available(s,a)]; rows.append([InlineKeyboardButton("Back",callback_data="access_buy")]); await q.edit_message_text(upi_prompt(),parse_mode="HTML",reply_markup=InlineKeyboardMarkup(rows))
+        s=await shared_upi(); rows=[[InlineKeyboardButton(f"UPI {a}",callback_data=f"access_account_{a}")] for a in (1,2,3,4) if auto_available(s,a)]; rows.append([InlineKeyboardButton("Back",callback_data="access_buy")]); await q.edit_message_text(upi_prompt(),parse_mode="HTML",reply_markup=InlineKeyboardMarkup(rows))
     elif data=="access_manual":
         s=await shared_upi()
         rows=[[InlineKeyboardButton(f"𝐔𝐏𝐈 {slot}",callback_data=f"access_manual_{slot}")] for slot in (1,2) if manual_upi(s,slot)]
