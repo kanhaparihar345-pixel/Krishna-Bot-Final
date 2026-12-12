@@ -270,6 +270,10 @@ FIREBASE_SCAN_JSON_DECODE_OFFLOAD_THRESHOLD_BYTES = 32 * 1024
 FIREBASE_HISTORY_SORT_OFFLOAD_THRESHOLD = 2000
 FIREBASE_HISTORY_COOPERATIVE_YIELD_EVERY = 32
 FIREBASE_SCAN_HISTORY_MESSAGE_LIMIT = 300
+FIREBASE_SCAN_RETRY_ATTEMPTS = _bounded_env_int(
+    "FIREBASE_SCAN_RETRY_ATTEMPTS", 4, 1, 8)
+FIREBASE_SCAN_RETRY_BACKOFF_SECONDS = _bounded_env_float(
+    "FIREBASE_SCAN_RETRY_BACKOFF_SECONDS", 0.75, 0.1, 10.0)
 FIREBASE_SCAN_24H_FILTER_MESSAGE_LIMIT = 20
 # Nodes whose last OTP is 48 hours old or older are excluded from the number
 # pool. Missing or invalid OTP timestamps are rejected too.
@@ -7563,6 +7567,7 @@ async def render_admin_panel_ui(query: Any, user_id: int) -> None:
         [InlineKeyboardButton(btn_fancy(title_case("Scan Devices Now")), callback_data="admin_scan_devices")],
         [InlineKeyboardButton(btn_fancy(title_case("⚡ Fast Scan (30 Workers)")), callback_data="admin_fast_scan_devices")],
         [InlineKeyboardButton(btn_fancy(title_case("➕ Full Additive Scan (50 Workers)")), callback_data="admin_zero_pool_rescan")],
+        [InlineKeyboardButton(btn_fancy(title_case("♻️ Replace & Rescan (50 Workers)")), callback_data="admin_replace_pool_rescan")],
         [InlineKeyboardButton(btn_fancy(title_case("Lookup Number / ID")), callback_data="admin_lookup_prompt")],
         [InlineKeyboardButton(btn_fancy(title_case("Upload Firebase .txt")), callback_data="admin_upload_firebase_txt")],
         [InlineKeyboardButton(btn_fancy(title_case("Remove Firebase URL")), callback_data="admin_remove_firebase")],
@@ -7860,6 +7865,7 @@ async def firebasestatus_command(
             [InlineKeyboardButton(btn_fancy(title_case("🔄 Scan Devices Now")), callback_data="admin_scan_devices")],
             [InlineKeyboardButton(btn_fancy(title_case("⚡ Fast Scan (30 Workers)")), callback_data="admin_fast_scan_devices")],
             [InlineKeyboardButton(btn_fancy(title_case("➕ Full Additive Scan (50 Workers)")), callback_data="admin_zero_pool_rescan")],
+            [InlineKeyboardButton(btn_fancy(title_case("♻️ Replace & Rescan (50 Workers)")), callback_data="admin_replace_pool_rescan")],
             [InlineKeyboardButton(btn_fancy(title_case("📊 Firebase Stats & Filters")), callback_data="admin_firebase_stats")],
             [InlineKeyboardButton(btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")],
         ])
@@ -9134,6 +9140,7 @@ async def _execute_full_cumulative_scan_unlocked(
     url_subset: Optional[set] = None,
     skip_existing_devices: bool = False,
     cap_workers_during_otp: bool = False,
+    replace_pool: bool = False,
 ) -> None:
     global cached_servers_pool, servers_data, scan_telemetry_status
     global cached_device_pool_initialized
@@ -9361,9 +9368,22 @@ async def _execute_full_cumulative_scan_unlocked(
                         return None
                     async with device_inspect_limit:
                         await wait_for_otp_poll_idle()
-                        return await inspect_firebase_for_node(
-                            session, url_clean, d_id, d_val
-                        )
+                        last_error = None
+                        for attempt in range(FIREBASE_SCAN_RETRY_ATTEMPTS):
+                            try:
+                                return await inspect_firebase_for_node(
+                                    session, url_clean, d_id, d_val)
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception as exc:
+                                last_error = exc
+                                if attempt + 1 < FIREBASE_SCAN_RETRY_ATTEMPTS:
+                                    await asyncio.sleep(
+                                        FIREBASE_SCAN_RETRY_BACKOFF_SECONDS
+                                        * (2 ** attempt))
+                        raise RuntimeError(
+                            f"device inspection exhausted retries for {url_clean}/{d_id}"
+                        ) from last_error
 
                 client_items = iter(valid_clients.items())
                 while True:
@@ -9384,7 +9404,7 @@ async def _execute_full_cumulative_scan_unlocked(
                         break
                     dev_results = await asyncio.gather(
                         *(inspect_one(d_id, d_val) for d_id, d_val in batch),
-                        return_exceptions=True,
+                        return_exceptions=False,
                     )
                     for node in dev_results:
                         if isinstance(node, dict):
@@ -9428,26 +9448,28 @@ async def _execute_full_cumulative_scan_unlocked(
     processed_scan_nodes = 0
 
     async def scan_named_firebase_url(srv_name: str, url_clean: str):
-        try:
-            # This deadline was previously configured but never enforced. A
-            # single slow Firebase root must not hold a scan slot forever.
-            result = await asyncio.wait_for(
-                scan_single_firebase_url(url_clean),
-                timeout=FIREBASE_DATABASE_SCAN_TIMEOUT_SECONDS,
-            )
-        except asyncio.CancelledError:
-            raise
-        except asyncio.TimeoutError:
-            return srv_name, (None, {
-                "url": url_clean, "outcome": "failed",
-                "reason": "database_scan_timeout",
-            })
-        except Exception as exc:
-            return srv_name, (None, {
-                "url": url_clean, "outcome": "exception",
-                "reason": type(exc).__name__,
-            })
-        return srv_name, result
+        last_error = None
+        for attempt in range(FIREBASE_SCAN_RETRY_ATTEMPTS):
+            try:
+                # A single slow Firebase root must not hold a scan slot forever.
+                result = await asyncio.wait_for(
+                    scan_single_firebase_url(url_clean),
+                    timeout=FIREBASE_DATABASE_SCAN_TIMEOUT_SECONDS,
+                )
+                return srv_name, result
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                last_error = exc
+                logger.warning(
+                    "Firebase URL scan attempt %s/%s failed for %s (%s)",
+                    attempt + 1, FIREBASE_SCAN_RETRY_ATTEMPTS,
+                    url_clean, type(exc).__name__)
+                if attempt + 1 < FIREBASE_SCAN_RETRY_ATTEMPTS:
+                    await asyncio.sleep(
+                        FIREBASE_SCAN_RETRY_BACKOFF_SECONDS * (2 ** attempt))
+        raise RuntimeError(
+            f"Firebase URL scan exhausted retries for {url_clean}") from last_error
 
     seen_in_scan_by_server: Dict[str, set] = {}
     scan_targets: List[tuple[str, str]] = []
@@ -9702,7 +9724,7 @@ async def _execute_full_cumulative_scan_unlocked(
                         continue
                     successful_urls = successful_urls_by_server.get(server, set())
                     by_identity = {}
-                    for item in updated_pool.get(server, []):
+                    for item in ([] if replace_pool else updated_pool.get(server, [])):
                         if not isinstance(item, dict):
                             continue
                         item_url = str(item.get("url", "")).rstrip("/")
@@ -10017,6 +10039,7 @@ async def execute_full_cumulative_scan(
     url_subset: Optional[set] = None,
     skip_existing_devices: bool = False,
     cap_workers_during_otp: bool = False,
+    replace_pool: bool = False,
 ) -> None:
     """Serialize full scans; duplicate requests wait for the active pass."""
     global scan_recovery_attempts, scan_recovery_exhausted
@@ -10040,7 +10063,8 @@ async def execute_full_cumulative_scan(
                 bot_inst, scan_concurrency=scan_concurrency,
                 url_subset=url_subset,
                 skip_existing_devices=skip_existing_devices,
-                cap_workers_during_otp=cap_workers_during_otp)
+                cap_workers_during_otp=cap_workers_during_otp,
+                replace_pool=replace_pool)
         except Exception as exc:
             scan_telemetry_status["is_scanning"] = False
             scan_telemetry_status["current_pass"] = f"Scan failed ({type(exc).__name__})"
@@ -10398,7 +10422,8 @@ async def run_manual_scan_and_report(
     scan_concurrency: Optional[int] = None,
     report_label: str = "Manual",
     skip_existing_devices: bool = True,
-) -> None:
+    replace_pool: bool = False,
+) -> bool:
     """Run one admin-requested discovery pass with a bounded worker count."""
     global manual_scan_pending
     before_count = sum(len(pool) for pool in cached_servers_pool.values())
@@ -10406,7 +10431,8 @@ async def run_manual_scan_and_report(
     try:
         await execute_full_cumulative_scan(
             bot, scan_concurrency=scan_concurrency,
-            skip_existing_devices=skip_existing_devices)
+            skip_existing_devices=skip_existing_devices,
+            replace_pool=replace_pool)
         scan_completed = True
         after_count = sum(len(pool) for pool in cached_servers_pool.values())
         detected = scan_telemetry_status.get("deactivated_firebase_detected", [])
@@ -10442,6 +10468,7 @@ async def run_manual_scan_and_report(
         [InlineKeyboardButton(btn_fancy(title_case("🔄 Scan Devices Now")), callback_data="admin_scan_devices")],
         [InlineKeyboardButton(btn_fancy(title_case("⚡ Fast Scan (30 Workers)")), callback_data="admin_fast_scan_devices")],
         [InlineKeyboardButton(btn_fancy(title_case("➕ Full Additive Scan (50 Workers)")), callback_data="admin_zero_pool_rescan")],
+        [InlineKeyboardButton(btn_fancy(title_case("♻️ Replace & Rescan (50 Workers)")), callback_data="admin_replace_pool_rescan")],
         [InlineKeyboardButton(btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")],
     ])
     try:
@@ -10468,6 +10495,7 @@ async def run_manual_scan_and_report(
             )
         except Exception as exc:
             logger.warning("Could not send Firebase scan audit TXT report (%s)", type(exc).__name__)
+    return scan_completed
 
 
 async def stop_active_broadcast_for_fast_scan() -> bool:
@@ -10607,6 +10635,110 @@ async def run_zero_pool_rescan_and_report(
         zero_pool_rescan_active = False
         manual_scan_pending = False
         await end_access_time_pause("zero_scan")
+
+
+async def _zero_cached_number_pool() -> Dict[str, Any]:
+    """Persist an empty number pool while retaining configured Firebase URLs."""
+    global cached_device_pool_initialized
+    async with json_lock:
+        async with pool_lock:
+            authoritative_pool = await db_load_authoritative_doc(
+                col_servers, "cached_device_pool", allow_missing=True)
+            if not isinstance(authoritative_pool, dict):
+                raise RuntimeError("MongoDB cached device pool has invalid shape")
+            snapshot = copy.deepcopy(authoritative_pool)
+            empty_pool = {
+                str(server): [] for server in servers_data
+                if isinstance(servers_data.get(server), (list, tuple))
+            }
+            if not await db_save_doc(col_servers, "cached_device_pool", empty_pool):
+                raise RuntimeError("could not persist zeroed number pool")
+            cached_servers_pool.clear()
+            cached_servers_pool.update(empty_pool)
+            recent_pool_cache.clear()
+            node_failure_counts.clear()
+            cached_device_pool_initialized = True
+            return snapshot
+
+
+async def _restore_cached_number_pool(snapshot: Dict[str, Any]) -> bool:
+    """Restore the pre-replace pool after cancellation or an exhausted retry."""
+    global cached_device_pool_initialized
+    try:
+        async with json_lock:
+            async with pool_lock:
+                restored = copy.deepcopy(snapshot)
+                if not await db_save_doc(
+                        col_servers, "cached_device_pool", restored):
+                    return False
+                cached_servers_pool.clear()
+                cached_servers_pool.update(restored)
+                recent_pool_cache.clear()
+                cached_device_pool_initialized = True
+        return True
+    except Exception:
+        logger.exception("Failed to restore cached number pool after replace scan")
+        return False
+
+
+async def run_replace_pool_rescan_and_report(
+    bot: Any, chat_id: int, message_id: int,
+) -> None:
+    """Zero the durable pool, then rebuild it with strict retries."""
+    global manual_scan_pending, zero_pool_rescan_active
+    zero_pool_rescan_active = True
+    begin_access_time_pause("replace_scan")
+    snapshot = None
+    restored = False
+    try:
+        await stop_active_broadcast_for_fast_scan()
+        snapshot = await _zero_cached_number_pool()
+        completed = await run_manual_scan_and_report(
+            bot, chat_id, message_id,
+            report_label="Replace & rescan",
+            scan_concurrency=ZERO_POOL_RESCAN_WORKERS,
+            skip_existing_devices=False,
+            replace_pool=True,
+        )
+        if not completed:
+            restored = await _restore_cached_number_pool(snapshot)
+            await bot.send_message(
+                chat_id=chat_id,
+                text=(
+                    "⚠️ <b>Replace & rescan did not complete</b>\n\n"
+                    f"Previous pool restored: <b>{'Yes' if restored else 'No'}</b>."
+                ),
+                parse_mode="HTML",
+            )
+    except asyncio.CancelledError:
+        if snapshot is not None:
+            await _restore_cached_number_pool(snapshot)
+        raise
+    except Exception as exc:
+        logger.exception("Replace Firebase scan failed (%s)", type(exc).__name__)
+        if snapshot is not None:
+            restored = await _restore_cached_number_pool(snapshot)
+        try:
+            await bot.edit_message_text(
+                chat_id=chat_id, message_id=message_id,
+                text=(
+                    "⚠️ <b>Replace & rescan failed after retries</b>\n\n"
+                    f"Error: <code>{html.escape(type(exc).__name__)}</code>\n"
+                    f"Previous pool restored: <b>{'Yes' if restored else 'No'}</b>."
+                ),
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton(
+                        btn_fancy(title_case("Admin Panel")),
+                        callback_data="admin_panel")
+                ]]),
+            )
+        except Exception:
+            logger.warning("Could not report replace scan failure")
+    finally:
+        zero_pool_rescan_active = False
+        manual_scan_pending = False
+        await end_access_time_pause("replace_scan")
 
 
 async def run_fast_scan_and_report(
@@ -18426,6 +18558,58 @@ async def button_handler(
         if not is_admin(user_id):
             return
         data = "admin_zero_pool_rescan"
+
+    if data == "admin_replace_pool_rescan":
+        if not is_admin(user_id):
+            return
+        await safe_edit_message_html(
+            query,
+            "⚠️ <b>Replace &amp; Rescan confirmation</b>\n\n"
+            "This will set the current cached number pool to <b>zero</b>, then scan all configured Firebase databases again with <b>50 workers</b>. "
+            "Each device history scan reads up to <b>300 messages</b> and follows all existing filters/rules. "
+            "Temporary errors are retried; if retries are exhausted, the previous pool is restored.\n\n"
+            "Continue?",
+            InlineKeyboardMarkup([
+                [InlineKeyboardButton(
+                    btn_fancy(title_case("✅ Confirm Replace & Rescan")),
+                    callback_data="admin_replace_pool_rescan_confirm")],
+                [InlineKeyboardButton(
+                    btn_fancy(title_case("Cancel")), callback_data="admin_panel")],
+            ]),
+        )
+        return
+
+    if data == "admin_replace_pool_rescan_confirm":
+        if not is_admin(user_id):
+            return
+        if manual_scan_pending or fast_scan_active or rescan_lock.locked():
+            await safe_query_answer(
+                query, "Another Firebase scan is already running.", show_alert=True)
+            return
+        begin_access_time_pause("replace_scan")
+        scan_was_cancelled = await cancel_active_scan_for_fast_scan()
+        manual_scan_pending = True
+        zero_pool_rescan_active = True
+        restart_note = (
+            "The previous Firebase scan was cancelled and this replace scan is taking over."
+            if scan_was_cancelled else
+            "The replace scan is starting now."
+        )
+        await safe_edit_message_html(
+            query,
+            "♻️ <b>Replace &amp; rescan starting (50 workers).</b>\n\n"
+            f"{restart_note}\n"
+            "The cached number pool will be zeroed first. Every configured Firebase device will then be rescanned with the existing rules and up to 300 history messages.",
+            InlineKeyboardMarkup([[
+                InlineKeyboardButton(
+                    btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")
+            ]]),
+        )
+        asyncio.create_task(
+            run_replace_pool_rescan_and_report(
+                context.bot, query.message.chat_id, query.message.message_id)
+        )
+        return
 
     if data == "admin_zero_pool_rescan":
         if not is_admin(user_id):
