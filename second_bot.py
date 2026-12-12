@@ -4216,8 +4216,8 @@ def _collect_pending_session_candidates(
         )
         # Match baseline fingerprints across Firebase key changes only when
         # the row cannot be a post-session arrival.
-        if (fingerprint in baseline_fingerprint_values
-                and not is_since_session and not key_is_new_since_session):
+        if (key in initial_keys
+                or fingerprint in baseline_fingerprint_values):
             log_sms_skip_once(
                 cache_key, key,
                 "pre_session_message_matches_existing_baseline", entry)
@@ -15601,11 +15601,13 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
         # if it arrives during this history request.
         last_seen_msg_id[otp_cache_key] = ""
     latest_history_loaded = False
-    # A Next Number switch must establish a complete baseline before its
-    # priority poll starts. Skipping this read creates a race: the first poll
-    # can inspect a partially known node while the old session cleanup is still
-    # running. Messages appended after this snapshot remain eligible because
-    # their Firebase keys are absent from the captured baseline.
+    # Every newly selected number must establish a complete baseline before its
+    # priority poll starts. This is deliberately mandatory even in the
+    # fast-response UI path: skipping it replays all existing OTP rows as new.
+    # Messages appended after this snapshot remain eligible because their
+    # Firebase keys are absent from the captured baseline.
+    if new_otp_baseline:
+        fast_response = False
     if fast_response and not allow_existing_session:
         if new_otp_baseline:
             # Latency-sensitive selections skip the blocking history read.
