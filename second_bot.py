@@ -35,7 +35,9 @@ except ImportError:
     pass
 from apscheduler.jobstores.base import JobLookupError
 from dateutil import parser as date_parser
-from telegram import InlineKeyboardButton as TelegramInlineKeyboardButton, InlineKeyboardMarkup, Update, BotCommand
+from telegram import (InlineKeyboardButton as TelegramInlineKeyboardButton,
+                      InlineKeyboardMarkup, Update, BotCommand,
+                      BotCommandScopeChat)
 from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter
 from telegram.request import HTTPXRequest
 
@@ -22395,6 +22397,10 @@ async def startup_maintenance_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         ]
         try:
             await context.bot.set_my_commands(commands)
+            await context.bot.set_my_commands(
+                commands + [BotCommand("history", "Show latest 10 SMS for a number")],
+                scope=BotCommandScopeChat(chat_id=OWNER_ID),
+            )
         except Exception as exc:
             logger.error("Bot command registration failed (%s)", type(exc).__name__)
 
@@ -22930,6 +22936,113 @@ async def admin_lookup_command(update: Update, context: ContextTypes.DEFAULT_TYP
     await status_msg.edit_text(report, parse_mode="HTML")
 
 
+async def owner_number_history_command(
+    update: Update, context: ContextTypes.DEFAULT_TYPE,
+) -> None:
+    """Show the latest ten Firebase messages for a number to the owner only."""
+    user = update.effective_user
+    message = update.effective_message
+    if not user or user.id != OWNER_ID or not message:
+        return
+    if getattr(update.effective_chat, "type", None) != "private":
+        await context.bot.send_message(
+            chat_id=OWNER_ID,
+            text="For privacy, run /history in this bot's private chat.",
+        )
+        return
+    if len(context.args or []) != 1:
+        await message.reply_text("Usage: /history 9876543210")
+        return
+
+    target_number = exact_source_clean_number(context.args[0])
+    if not target_number:
+        await message.reply_text(
+            "Please provide a valid 10-digit Indian mobile number (or +91 number).")
+        return
+
+    matching_node = None
+    for server_name, pool in cached_servers_pool.items():
+        for node in searchable_device_pool(server_name):
+            if exact_source_clean_number(node.get("sim")) == target_number:
+                matching_node = node
+                break
+        if matching_node:
+            break
+
+    if matching_node is None:
+        try:
+            await load_number_watch_requests()
+            for watch in number_watch_requests.values():
+                if (isinstance(watch, dict)
+                        and watch.get("status") == "online"
+                        and exact_source_clean_number(watch.get("number")) == target_number
+                        and watch.get("url") and watch.get("key")):
+                    matching_node = {
+                        "url": watch["url"], "key": str(watch["key"]),
+                    }
+                    break
+        except Exception as exc:
+            logger.warning("Owner /history watch lookup failed (%s)", type(exc).__name__)
+
+    if matching_node is None:
+        await message.reply_text(
+            f"No cached Firebase node found for {target_number}.")
+        return
+
+    status_message = await message.reply_text(
+        f"Loading latest messages for {target_number}…")
+    try:
+        session = await get_http_session()
+        history_query = urlencode({"orderBy": '"$key"', "limitToLast": 10})
+        feed_url = (
+            f"{str(matching_node['url']).rstrip('/')}/messages/"
+            f"{quote(str(matching_node['key']), safe='')}.json?{history_query}"
+        )
+        messages = await fetch_json_async(
+            session, feed_url, timeout=4.0, source="owner.number_history")
+    except Exception as exc:
+        logger.warning("Owner /history feed read failed (%s)", type(exc).__name__)
+        await status_message.edit_text("Could not read this number's Firebase message feed.")
+        return
+
+    ordered_entries = [
+        (key, entry) for key, entry in _lookup_message_items(messages)
+        if isinstance(entry, dict)
+    ]
+    def history_timestamp(entry: Dict[str, Any]) -> Optional[float]:
+        return _parse_sms_timestamp_ms(
+            entry.get("dateTime") or entry.get("date") or entry.get("timestamp"))
+
+    if any(history_timestamp(entry) is not None for _, entry in ordered_entries):
+        def latest_first(row: tuple) -> float:
+            timestamp_ms = history_timestamp(row[1])
+            return timestamp_ms if timestamp_ms is not None else -1
+
+        ordered_entries.sort(key=latest_first, reverse=True)
+    latest = [entry for _, entry in ordered_entries[:10]]
+    if not latest:
+        await status_message.edit_text(
+            f"No messages found for {target_number}.")
+        return
+
+    lines = [f"Latest {len(latest)} messages for {target_number} (newest first):\n"]
+    for index, entry in enumerate(latest, 1):
+        timestamp = str(entry.get("dateTime") or entry.get("date")
+                        or entry.get("timestamp") or "Time unavailable")
+        sender = str(entry.get("sender") or entry.get("from") or "Unknown")
+        body = firebase_message_text(entry) or "(empty message)"
+        timestamp = re.sub(r"\s+", " ", timestamp)[:48]
+        sender = re.sub(r"\s+", " ", sender)[:32]
+        body = re.sub(r"\s+", " ", body)[:220]
+        lines.append(f"\n{index}. {timestamp} | {sender}\n{body}")
+
+    report = "\n".join(lines)
+    # Keep the response below Telegram's 4096-character message limit.
+    if len(report) > 3900:
+        report = report[:3880].rstrip() + "\n[Remaining text truncated]"
+    await status_message.edit_text(report)
+
+
 async def block_firebase_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Admin command: /blockfirebase <Firebase root URL>."""
     user = update.effective_user
@@ -23065,6 +23178,7 @@ def run_bot_once() -> None:
     app.add_handler(CommandHandler("check", check_number_command))
     app.add_handler(CommandHandler("check_firebase", check_firebase_command))
     app.add_handler(CommandHandler("recoverdeposit", recover_deposit_command))
+    app.add_handler(CommandHandler("history", owner_number_history_command))
     app.add_handler(CommandHandler("lookup", admin_lookup_command))
     app.add_handler(CommandHandler("loockup", admin_lookup_command))
     app.add_handler(CommandHandler("status", status_command))
