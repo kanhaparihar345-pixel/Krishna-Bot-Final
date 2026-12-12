@@ -43,6 +43,7 @@ _active_request_cache_expires = 0.0
 _active_request_cache_lock = asyncio.Lock()
 ACTIVE_REQUEST_CACHE_SECONDS = 2.0
 _request_creation_locks: dict[int, asyncio.Lock] = {}
+_admin_action_locks: dict[str, asyncio.Lock] = {}
 
 EMOJIS = {
  "payment_method":("6168027753833570755","🔖"), "upi":("6129870117619634982","💳"),
@@ -484,28 +485,46 @@ async def update_admin_review_message(query, text):
         await query.edit_message_text(text=text, reply_markup=None)
 
 async def admin_action(query,context,rid,approve):
-    if query.from_user.id!=OWNER_ID: await query.answer("Admin only",show_alert=True); return
-    info=await read_request(rid)
-    if not info or info.get("status")!="awaiting_approval": await query.answer("Order already closed",show_alert=True); return
-    if not approve:
-        await patch_request(rid,{"status":"rejected"})
-        await update_admin_review_message(query,"❌ Deposit request rejected.")
+    if query.from_user.id!=OWNER_ID:
+        await query.answer("Admin only",show_alert=True)
         return
-    utr = str(info.get("utr", "")).strip()
-    if not utr and not info.get("proof_file_id"):
-        await query.answer("No UTR or payment screenshot was submitted.", show_alert=True)
-        return
-    reference = utr or f"PHOTO-{rid}"
-    payment={"payment_reference":reference,"transaction_id":reference,"source":"manual_admin"}; balance=await credit_balance({**info,"_id":rid},payment)
-    await patch_request(rid,{"status":"paid","transaction_id":payment["transaction_id"],"payment_reference":reference,"new_balance":balance,"paid_at":datetime.now(timezone.utc)})
-    await update_admin_review_message(query,f'✅ Approved. User credited +₹{info["amount"]:,}. Balance: {balance}')
-    info.update({"transaction_id":payment["transaction_id"],"new_balance":balance})
-    await notify_owner_access_payment(context, rid, info)
-    await send_payment_success(context.bot,info["user_id"],rid,info)
+    lock = _admin_action_locks.setdefault(str(rid), asyncio.Lock())
+    async with lock:
+        info=await read_request(rid)
+        if not info or info.get("status")!="awaiting_approval":
+            await query.answer("Order already closed",show_alert=True)
+            return
+        if not approve:
+            await patch_request(rid,{"status":"rejected"})
+            await query.answer("Deposit rejected")
+            await update_admin_review_message(query,"❌ Deposit request rejected.")
+            return
+        utr = str(info.get("utr", "")).strip()
+        if not utr and not info.get("proof_file_id"):
+            await query.answer("No UTR or payment screenshot was submitted.", show_alert=True)
+            return
+        reference = utr or f"PHOTO-{rid}"
+        payment={"payment_reference":reference,"transaction_id":reference,"source":"manual_admin"}
+        try:
+            balance=await credit_balance({**info,"_id":rid},payment)
+            await patch_request(rid,{"status":"paid","transaction_id":payment["transaction_id"],"payment_reference":reference,"new_balance":balance,"paid_at":datetime.now(timezone.utc)})
+        except Exception as exc:
+            print(f"Manual approval failed for {rid}: {type(exc).__name__}")
+            await update_admin_review_message(
+                query, "⚠️ Approval failed. Balance credit nahi hua; dobara try karein.")
+            await query.answer("Approval failed. Please retry.", show_alert=True)
+            return
+        await query.answer("Deposit approved")
+        await update_admin_review_message(query,f'✅ Approved. User credited +₹{info["amount"]:,}. Balance: {balance}')
+        info.update({"transaction_id":payment["transaction_id"],"new_balance":balance})
+        await notify_owner_access_payment(context, rid, info)
+        await send_payment_success(context.bot,info["user_id"],rid,info)
 async def callback(update,context):
     q=update.callback_query
     if not q:return
-    await q.answer(); data=str(q.data or "")
+    data=str(q.data or "")
+    if not (data.startswith("access_approve_") or data.startswith("access_reject_")):
+        await q.answer()
     if data in ("access_buy","access_home"): await show_methods(q)
     elif data=="access_auto":
         s=await shared_upi(); rows=[[InlineKeyboardButton(f"UPI {a}",callback_data=f"access_account_{a}")] for a in (1,2,3) if auto_available(s,a)]; rows.append([InlineKeyboardButton("Back",callback_data="access_buy")]); await q.edit_message_text(upi_prompt(),parse_mode="HTML",reply_markup=InlineKeyboardMarkup(rows))
