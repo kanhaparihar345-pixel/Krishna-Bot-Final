@@ -14863,7 +14863,8 @@ async def background_sms_checker(
             # burst on one feed hold the global poll lock for seconds and
             # delays every other user's first OTP.
             for _ in range(OTP_POLL_MAX_DRAIN_PER_SESSION):
-                if u_id not in user_active_number:
+                if (u_id not in user_active_number
+                        and not user_multiple_numbers.get(u_id)):
                     return
                 previous_cursor = last_seen_msg_id.get(cache_key)
                 await check_user_sms(u_id, obj)
@@ -15259,7 +15260,13 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
     latest_history_loaded = False
     if fast_response:
         if new_otp_baseline:
-            otp_session_baseline_pending.add(otp_cache_key)
+            # Next Number deliberately skips the blocking history read. Do
+            # not defer baseline creation to the first poll: that first live
+            # snapshot may already contain the OTP that arrived just after
+            # selection, and treating it as baseline silently loses delivery.
+            # The candidate pass still applies the session-start timestamp
+            # filter, so older timestamped SMS remain excluded.
+            otp_session_baseline_pending.discard(otp_cache_key)
     else:
         try:
             session = await get_http_session()
