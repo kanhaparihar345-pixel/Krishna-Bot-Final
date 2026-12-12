@@ -4205,7 +4205,7 @@ async def deliver_otp_notifications(
 async def deliver_session_sms_notification(
     context: Any, user_id: int, active_obj: Dict[str, Any],
     message_key: str, message: Dict[str, Any], service_name: str = "General",
-    dm_only: bool = False, premium: bool = False,
+    dm_only: bool = False, premium: bool = True,
 ) -> bool:
     body = firebase_message_text(message)
     sender = firebase_message_sender(message)
@@ -4231,11 +4231,18 @@ async def deliver_session_sms_notification(
         '<tg-emoji emoji-id="6260027284753750258">⬇️</tg-emoji> '
         '<b>𝐍ᴇᴡ 𝐒𝐌𝐒 𝐑ᴇᴄᴇɪᴠᴇᴅ</b>\n'
         '━━━━━━━━━━━━━━━━━━━━━━\n\n'
-        f"➡️ <b>𝐍ᴜᴍʙᴇʀ:</b> <code>{safe_private_sim}</code>\n"
+        f'<tg-emoji emoji-id="6262700906190475958">➡️</tg-emoji> '
+        f"<b>𝐍ᴜᴍʙᴇʀ:</b> <code>{safe_private_sim}</code>\n"
         f"{service_line_private}"
-        f"➡️ <b>𝐒ᴇɴᴅᴇʀ:</b> <code>{safe_sender}</code>\n"
-        f"➡️ <b>𝐃ᴀᴛᴇ &amp; 𝐓ɪᴍᴇ:</b> <code>{safe_time}</code>\n\n"
-        f"✉️ <b>𝐌ᴇssᴀɢᴇ:</b>\n<code>{safe_body}</code>"
+        f'<tg-emoji emoji-id="6262700906190475958">➡️</tg-emoji> '
+        f"<b>𝐒ᴇɴᴅᴇʀ 𝐈𝐃:</b> <code>{safe_sender}</code>\n"
+        f'<tg-emoji emoji-id="6262700906190475958">➡️</tg-emoji> '
+        f"<b>𝐃ᴀᴛᴇ &amp; 𝐓ɪᴍᴇ:</b> <code>{safe_time}</code>\n\n"
+        '<tg-emoji emoji-id="5253742260054409879">✉️</tg-emoji> '
+        f"<b>𝐌ᴇssᴀɢᴇ:</b>\n<code>{safe_body}</code>\n\n"
+        '<tg-emoji emoji-id="6219558848760383033">⚡️</tg-emoji> '
+        '<b>𝐊ʀɪsʜɴᴀ 𝐗 𝐎ᴛᴘs</b> '
+        '<tg-emoji emoji-id="6219558848760383033">⚡️</tg-emoji>'
     )
     delivery_key = (
         f"{user_id}:{active_obj.get('key', '')}:{message_key}:"
