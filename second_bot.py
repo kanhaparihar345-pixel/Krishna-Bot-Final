@@ -260,6 +260,8 @@ FIREBASE_DATABASE_SCAN_TIMEOUT_SECONDS = _bounded_env_int(
 # eligibility; do not require a minimum history length.
 FIREBASE_MIN_DEVICE_MESSAGES = 0
 REPEATED_NON_OTP_SPAM_MIN_COUNT = 5
+REWARD_CODE_SPAM_MARKER = "success! your reward code is"
+REWARD_CODE_SPAM_MIN_COUNT = 5
 FIREBASE_SCAN_MAX_CONCURRENCY = _bounded_env_int(
     "FIREBASE_SCAN_WORKER_LIMIT", 15, 1, 32)
 # Automatic Firebase discovery stays at its configured bounded concurrency
@@ -3965,6 +3967,27 @@ async def has_repeated_non_otp_spam_in_24h(
         return False
     latest_spam_ms = max(repeated_latest_ms)
     return latest_otp_ms is None or latest_otp_ms <= latest_spam_ms
+
+
+def has_repeated_reward_code_without_later_otp(messages: Any) -> bool:
+    """Reject nodes with repeated reward-code notices and no later OTP SMS."""
+    ordered = order_firebase_messages_latest_first(messages)
+    matching_indices = [
+        index for index, entry in enumerate(ordered)
+        if REWARD_CODE_SPAM_MARKER in firebase_message_text(entry).casefold()
+    ]
+    if len(matching_indices) < REWARD_CODE_SPAM_MIN_COUNT:
+        return False
+
+    # ``ordered`` is newest-first. Only an OTP in a separate, newer message
+    # proves that the node has since delivered a usable verification message.
+    newest_reward_index = matching_indices[0]
+    for entry in ordered[:newest_reward_index]:
+        body = firebase_message_text(entry)
+        if (REWARD_CODE_SPAM_MARKER not in body.casefold()
+                and message_has_otp_code(body)):
+            return False
+    return True
 
 
 def sms_timestamp_is_minute_precision(raw_timestamp: Any) -> bool:
@@ -9192,6 +9215,15 @@ async def inspect_firebase_for_node(
         result["last_ping_ms"] = ping_time_ms
         return result
     msg_count = len(msgs_data) if isinstance(msgs_data, (dict, list)) else 0
+    if has_repeated_reward_code_without_later_otp(msgs_data):
+        logger.info(
+            "Filtered Firebase node %s: repeated reward-code notices without a later OTP",
+            str(dev_id)[:32])
+        result = scan_diagnostic("repeated_spam_no_otp", True)
+        result["message_count"] = msg_count
+        result["last_ping_ms"] = ping_time_ms
+        return result
+
     # The RTDB query orders Firebase keys ascending; materialize the bounded
     # response once and reverse it so all fetched messages are examined newest
     # first. The previous iterator chaining replayed the newest filter window,
@@ -9462,6 +9494,7 @@ async def _execute_full_cumulative_scan_unlocked(
     number_review_snapshot = empty_owner_scan_review(source="completed_scan")
     scan_telemetry_status["text_filter_rule_counts"] = {}
     scan_seen_devices = set()
+    reward_code_invalid_nodes: set[tuple] = set()
     transient_history_refresh: Dict[tuple, Dict[str, Any]] = {}
     # Discovery uses a separate bounded connector so slow history reads cannot
     # consume the live OTP poller's connection slots.
@@ -9866,6 +9899,10 @@ async def _execute_full_cumulative_scan_unlocked(
                         scan_stats["no_number"] += 1
                     elif reason == "repeated_spam_no_otp":
                         scan_stats["repeated_spam_no_otp"] += 1
+                        reward_code_invalid_nodes.add((
+                            str(node.get("url", "")).rstrip("/"),
+                            str(node.get("key", "")),
+                        ))
                     elif node.get("_scan_eligible"):
                         scan_stats["eligible_30_plus"] += 1
                         if has_recent_otp_activity(node):
@@ -9995,6 +10032,8 @@ async def _execute_full_cumulative_scan_unlocked(
                                     str(server), set())):
                             continue
                         identity = (item_url, str(item.get("key", "")))
+                        if identity in reward_code_invalid_nodes:
+                            continue
                         if skip_existing_devices:
                             # Automatic discovery is add-only. Existing
                             # devices are maintained by the continuous ping
