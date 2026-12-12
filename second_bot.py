@@ -9633,6 +9633,31 @@ async def _execute_full_cumulative_scan_unlocked(
                 async def inspect_one(d_id, d_val):
                     if (skip_existing_devices and
                             (url_clean, str(d_id)) in existing_device_identities):
+                        # Add-only scans normally skip cached nodes. Still
+                        # inspect their bounded message history for this
+                        # invalidation rule so a stale cached node cannot
+                        # survive merely because it was already in the pool.
+                        history_url = (
+                            f"{url_clean}/messages/{quote(str(d_id).strip(), safe='')}.json"
+                            f"?orderBy=%22$key%22&limitToLast={FIREBASE_SCAN_HISTORY_MESSAGE_LIMIT}"
+                        )
+                        async with device_inspect_limit:
+                            history_result = await fetch_json_async(
+                                session, history_url,
+                                timeout=FIREBASE_MESSAGES_REQUEST_TIMEOUT,
+                                retries=1, return_details=True,
+                                source="scan.history.cached_reward_filter")
+                        history_messages = history_result.get("data")
+                        if (history_result.get("success")
+                                and isinstance(history_messages, (dict, list))
+                                and has_repeated_reward_code_without_later_otp(
+                                    history_messages)):
+                            return {
+                                "url": url_clean, "key": str(d_id).strip(),
+                                "_scan_online": True,
+                                "_scan_reason": "repeated_spam_no_otp",
+                                "message_count": len(history_messages),
+                            }
                         return None
                     async with device_inspect_limit:
                         last_error = None
