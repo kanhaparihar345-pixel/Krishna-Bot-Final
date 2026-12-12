@@ -4609,7 +4609,9 @@ async def deliver_session_sms_notification(
     safe_time = html.escape(str(time_value), quote=False)
     safe_body = html.escape(body, quote=False)
     safe_service = html.escape(str(service_name or "General"), quote=False)
-    premium_prefix = f"{get_rand_emoji()} " if premium else ""
+    # OTP/SMS notification headers must be deterministic. Do not prepend a
+    # random premium emoji; the fixed down-arrow is the only header emoji.
+    premium_prefix = ""
     service_line_private = (
         f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> "
         f"<b>{fancy('Service:')}</b> <code>{safe_service}</code>\n")
@@ -14852,10 +14854,24 @@ async def background_sms_checker(
                                 user_id, str(num_key)[:64],
                                 str(latest_key)[:160], text_body[:240])
 
-                        otp_detected = bool(
-                            extracted_otp or message_has_otp_code(text_body))
+                        # If an app-specific rule did not extract the code,
+                        # reuse the local generic parser once. This prevents
+                        # App OTP notifications from showing a blank code and
+                        # avoids the previous duplicate parser call. No
+                        # network/database work is added to the hot path.
+                        if not extracted_otp:
+                            generic_extracted_otp = extract_otp_from_message(text_body)
+                            if generic_extracted_otp:
+                                extracted_otp = generic_extracted_otp
+                                logger.info(
+                                    "OTP extracted by generic fallback parser: "
+                                    "user=%s device=%s firebase_key=%s otp_length=%s",
+                                    user_id, str(num_key)[:64],
+                                    str(latest_key)[:160], len(extracted_otp))
 
-                        if extracted_otp or message_has_otp_code(text_body):
+                        otp_detected = bool(extracted_otp)
+
+                        if extracted_otp:
                             active_obj["last_otp_ms"] = (
                                 _parse_sms_timestamp_ms(
                                     latest_val.get("dateTime") or latest_val.get("date")
@@ -15007,7 +15023,6 @@ async def background_sms_checker(
                             time_str = datetime.now(
                                 timezone(timedelta(hours=5, minutes=30))
                             ).strftime("%Y-%m-%d %H:%M:%S")
-                        premium_emoji = get_rand_emoji()
                         raw_sim = active_obj.get("sim", "N/A")
 
                         priv_sim = exact_source_clean_number(raw_sim) or raw_sim
