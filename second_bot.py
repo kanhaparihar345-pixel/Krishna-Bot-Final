@@ -15601,14 +15601,18 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
         # if it arrives during this history request.
         last_seen_msg_id[otp_cache_key] = ""
     latest_history_loaded = False
-    if fast_response:
+    # A Next Number switch must establish a complete baseline before its
+    # priority poll starts. Skipping this read creates a race: the first poll
+    # can inspect a partially known node while the old session cleanup is still
+    # running. Messages appended after this snapshot remain eligible because
+    # their Firebase keys are absent from the captured baseline.
+    if fast_response and not allow_existing_session:
         if new_otp_baseline:
             # Latency-sensitive selections skip the blocking history read.
             # Do not defer baseline creation to the first poll: that snapshot
             # may already contain the OTP that arrived just after selection,
             # and treating it as baseline silently loses delivery. The
-            # candidate pass still applies the session-start timestamp filter,
-            # so older timestamped SMS remain excluded.
+            # candidate pass still applies the session-start/baseline rules.
             otp_session_baseline_pending.discard(otp_cache_key)
     else:
         try:
@@ -15644,6 +15648,11 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
             if new_otp_baseline and isinstance(current_messages, (dict, list)):
                 record_otp_session_baseline(
                     current_messages, otp_cache_key, session_started_ms)
+                logger.info(
+                    "OTP number session baseline initialized: user=%s device=%s "
+                    "rows=%s switched_number=%s",
+                    user_id, str(item.get("key", ""))[:64],
+                    len(current_messages), allow_existing_session)
                 baseline_items = (
                     [(str(k), v) for k, v in current_messages.items() if isinstance(v, dict)]
                     if isinstance(current_messages, dict)
