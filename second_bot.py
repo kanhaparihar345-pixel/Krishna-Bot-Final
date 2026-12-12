@@ -4077,8 +4077,10 @@ def sms_message_is_since_session(entry: Any, key: Any,
     push_timestamp_ms = firebase_push_key_timestamp_ms(key)
     sms_timestamp_ms = _parse_sms_timestamp_ms(raw_timestamp)
     if push_timestamp_ms is None and sms_timestamp_ms is None:
-        # Unknown time/key must not make a post-session SMS disappear.
-        return True
+        # Without either an arrival-key timestamp or an SMS timestamp we
+        # cannot prove that this row arrived after the session began. Prefer
+        # preventing old OTP replay over guessing and delivering stale rows.
+        return False
     if (push_timestamp_ms is not None and push_timestamp_ms >= start_ms
             or sms_timestamp_ms is not None and sms_timestamp_ms >= start_ms):
         # Firebase push IDs use the device clock too. If that clock disagrees
@@ -4088,12 +4090,9 @@ def sms_message_is_since_session(entry: Any, key: Any,
     if push_timestamp_ms is not None and sms_timestamp_ms is None:
         # Preserve strict key-time behavior when no SMS timestamp is available.
         return False
-    tolerance_ms = (60_000 if sms_timestamp_is_minute_precision(raw_timestamp)
-                    else 2_000)
-    latest_known_timestamp_ms = max(
-        value for value in (push_timestamp_ms, sms_timestamp_ms)
-        if value is not None)
-    return latest_known_timestamp_ms + tolerance_ms >= start_ms
+    # Both clocks are known and both place the SMS before session start: this
+    # is an old node row, not a new OTP. Do not deliver it.
+    return False
 
 
 def session_baseline_cursor(messages: Any, session_started_ms: Optional[float]) -> str:
@@ -4222,24 +4221,19 @@ def _collect_pending_session_candidates(
                 "pre_session_message_matches_existing_baseline", entry)
             continue
         if started_ms is not None and not is_since_session:
-            # Some nodes keep the handset's original SMS timestamp while
-            # appending a brand-new Firebase row. A new, unprocessed key is a
-            # stronger arrival signal than that stale clock, so do not lose an
-            # OTP merely because its displayed timestamp is older than the
-            # Telegram session start.
-            logger.info(
-                "SMS candidate accepted despite stale device timestamp: "
-                "session=%s firebase_key=%s timestamp=%r",
-                str(cache_key)[:120], str(key)[:160],
-                str(raw_timestamp)[:80])
+            log_sms_skip_once(
+                cache_key, key,
+                "message_arrived_before_session_start_or_timestamp_unknown",
+                entry)
+            continue
         body = firebase_message_text(entry)
         if not str(body or "").strip():
             processed.add(message_token)
             log_sms_skip_once(cache_key, key,
                               "firebase_message_body_empty_or_unsupported", entry)
             continue
-        # Unknown timestamps are ordered after timestamped candidates but
-        # remain eligible when their Firebase key is new.
+        # At this point the row has a timestamp proving it is post-session;
+        # unknown/ambiguous rows were rejected above to prevent old replay.
         sort_stamp = stamp_ms if stamp_ms is not None else float("inf")
         candidates.append((sort_stamp, order, key, entry))
         logger.info(
