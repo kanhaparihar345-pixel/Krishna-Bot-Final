@@ -9551,8 +9551,27 @@ async def _execute_full_cumulative_scan_unlocked(
             except asyncio.QueueEmpty:
                 return
             try:
-                await result_queue.put(
-                    await scan_named_firebase_url(srv_name, url_clean))
+                try:
+                    result = await scan_named_firebase_url(srv_name, url_clean)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    # The coordinator consumes exactly one result per queued
+                    # URL. Never let an exhausted URL retry escape the worker,
+                    # otherwise the coordinator waits forever at N-1/N and
+                    # never reaches the final pool commit.
+                    logger.error(
+                        "Firebase URL worker exhausted retries for %s (%s)",
+                        url_clean, type(exc).__name__)
+                    result = (
+                        srv_name,
+                        (url_clean, [], False, False, {
+                            "outcome": "failed",
+                            "reason": "worker_exception",
+                            "error": type(exc).__name__,
+                        }),
+                    )
+                await result_queue.put(result)
             finally:
                 scan_queue.task_done()
 
@@ -9701,6 +9720,15 @@ async def _execute_full_cumulative_scan_unlocked(
                 f"{processed_urls}/{total_urls} databases scanned; "
                 f"current pool unchanged until scan completes ({partial_total} devices)"
             )
+        # All queued URLs should have been represented by a result above. Join
+        # workers explicitly so no task exception is left unobserved before
+        # the scan commits its merged pool.
+        worker_results = await asyncio.gather(*url_tasks, return_exceptions=True)
+        for worker_result in worker_results:
+            if isinstance(worker_result, BaseException):
+                logger.error(
+                    "Firebase scan worker exited unexpectedly (%s)",
+                    type(worker_result).__name__)
     except asyncio.CancelledError:
         for task in url_tasks:
             task.cancel()
