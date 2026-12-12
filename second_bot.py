@@ -15043,8 +15043,7 @@ async def background_sms_checker(
                         alert_text_priv = (
                             f"{dm_position_prefix}"
                             '<tg-emoji emoji-id="6260027284753750258">⬇️</tg-emoji> '
-                            '𝐍ᴇᴡ 𝐒𝐌𝐒 𝐑ᴇᴄᴇɪᴠᴇᴅ '
-                            '<tg-emoji emoji-id="6262497466474566405">✅</tg-emoji>\n'
+                            '𝐍ᴇᴡ 𝐒𝐌𝐒 𝐑ᴇᴄᴇɪᴠᴇᴅ\n'
                             ' ━━━━━━━━━━━━━━━━━━━━━━\n\n'
                             '<tg-emoji emoji-id="6262700906190475958">➡️</tg-emoji> '
                             f"<b>𝐍ᴜᴍʙᴇʀ:</b> <code>{safe_priv_sim}</code>\n"
