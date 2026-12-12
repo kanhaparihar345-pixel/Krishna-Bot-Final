@@ -20,6 +20,7 @@ NOBELOTS_API_BASE = "https://famapp.nobelots.cv"
 DEFAULT_MINIMUM_DEPOSIT = 50
 DEFAULT_DEPOSIT_PRESETS = (50, 100, 500)
 MAX_DEPOSIT_AMOUNT = 100000
+MAX_TIME_DURATION_MINUTES = 8760 * 60
 ACCESS_BOT_TOKEN = os.getenv("ACCESS_BOT_TOKEN", "").strip()
 SECOND_BOT_LINK = "https://t.me/KrishnaVipApp"
 MONGO_URI = os.getenv("MONGO_URI", "").strip()
@@ -92,6 +93,31 @@ def limits(settings):
     except (ValueError, TypeError, OverflowError): amounts = []
     if len(amounts) != 3 or len(set(amounts)) != 3 or any(not 1 <= x <= MAX_DEPOSIT_AMOUNT for x in amounts): amounts = list(DEFAULT_DEPOSIT_PRESETS)
     return minimum, [x for x in amounts if x >= minimum]
+def format_time_duration(minutes):
+    minutes = max(0, int(minutes))
+    days, remainder = divmod(minutes, 1440)
+    hours, mins = divmod(remainder, 60)
+    parts = []
+    if days: parts.append(f"{days}d")
+    if hours: parts.append(f"{hours}h")
+    if mins or not parts: parts.append(f"{mins}m")
+    return " ".join(parts)
+def time_offers(settings):
+    minimum, amounts = limits(settings)
+    configured = settings.get("time_topup_offer_minutes")
+    if isinstance(configured, (list, tuple)) and len(configured) == 3:
+        offers = []
+        for amount, raw_minutes in zip(amounts, configured):
+            try: minutes = int(raw_minutes)
+            except (TypeError, ValueError, OverflowError): continue
+            if amount >= minimum and 1 <= minutes <= MAX_TIME_DURATION_MINUTES:
+                offers.append((amount, minutes))
+        return offers
+    try: legacy_price = int(settings.get("time_topup_package_price", 100))
+    except (TypeError, ValueError, OverflowError): legacy_price = 100
+    try: legacy_minutes = int(settings.get("time_topup_package_minutes", int(settings.get("time_topup_package_hours", 24)) * 60))
+    except (TypeError, ValueError, OverflowError): legacy_minutes = 1440
+    return [(legacy_price, legacy_minutes)] if legacy_price in amounts and legacy_price >= minimum and 1 <= legacy_minutes <= MAX_TIME_DURATION_MINUTES else []
 def key_env(account):
     if account not in (1,2,3,4): raise ValueError("invalid AutoPay account")
     return {1:"NOBELOTS_API_KEY",2:"NOBELOTS_API_KEY_2",3:"NOBELOTS_API_KEY_3",4:"NOBELOTS_API_KEY_4"}[account]
@@ -247,6 +273,9 @@ async def verify_auto_payment(info,utr):
 def ledger_key(reference): return hashlib.sha256(re.sub(r"\s+","",reference).upper().encode()).hexdigest()
 async def credit_balance(order,payment):
     user_id=int(order["user_id"]); user_str=str(user_id); amount=int(order["amount"]); ref=str(payment["payment_reference"]).strip(); key=ledger_key(ref)
+    topup_type = "time" if order.get("topup_type") == "time" else "points"
+    time_minutes = int(order.get("time_minutes", 0) or 0) if topup_type == "time" else 0
+    if topup_type == "time" and not 1 <= time_minutes <= MAX_TIME_DURATION_MINUTES: raise RuntimeError("INVALID_TIME_TOPUP")
     balance_path=f"data.users.{user_str}.balance"; entry_path=f"data.payment_ledger.{key}"
     access_path=f"data.users.{user_str}.referral_access_until"
     pause_path=f"data.users.{user_str}.access_time_paused_at"
@@ -257,7 +286,7 @@ async def credit_balance(order,payment):
     if existing:
         if (existing.get("request_id")==str(order["_id"]) and int(existing.get("user_id",-1))==user_id and int(existing.get("amount",-1))==amount): return int(existing.get("new_balance",0))
         raise RuntimeError("PAYMENT_REFERENCE_ALREADY_USED")
-    balance=int((((data.get("users") or {}).get(user_str) or {}).get("balance",0)) or 0); new_balance=balance+amount
+    balance=int((((data.get("users") or {}).get(user_str) or {}).get("balance",0)) or 0); new_balance=balance if topup_type == "time" else balance+amount
     current_access={"$convert":{"input":{"$ifNull":[f"${access_path}",0]},"to":"double","onError":0,"onNull":0}}
     pause_at={"$convert":{"input":{"$ifNull":[f"${pause_path}",0]},"to":"double","onError":0,"onNull":0}}
     resumed_access={"$cond":[
@@ -265,16 +294,22 @@ async def credit_balance(order,payment):
         {"$add":[current_access,{"$max":[0,{"$subtract":[paid_at,pause_at]}]}]},
         current_access,
     ]}
-    entry={"request_id":str(order["_id"]),"user_id":user_id,"amount":amount,"transaction_id":str(payment.get("transaction_id","")),"topup_type":"points","payment_provider":payment.get("source","manual_admin"),"paid_at":paid_at,"new_balance":new_balance,"access_purchase":True}
+    access_clock={"$cond":[
+        {"$and":[{"$gt":[pause_at,0]},{"$gt":[current_access,0]}]},
+        {"$add":[current_access,{"$max":[0,{"$subtract":[paid_at,pause_at]}]}]},
+        {"$max":[current_access,paid_at]},
+    ]}
+    new_access={"$add":[access_clock,time_minutes*60]} if topup_type == "time" else resumed_access
+    entry={"request_id":str(order["_id"]),"user_id":user_id,"amount":amount,"transaction_id":str(payment.get("transaction_id","")),"topup_type":topup_type,"time_minutes":time_minutes,"time_hours":time_minutes/60,"payment_provider":payment.get("source","manual_admin"),"paid_at":paid_at,"new_balance":new_balance,"access_purchase":True}
     result = await users.update_one(
         {"_id": "referral_data", entry_path: {"$exists": False}},
         [{"$set": {
             balance_path: {"$add": [
                 {"$convert": {"input": {"$ifNull": [f"${balance_path}", 0]},
-                               "to": "long", "onError": 0, "onNull": 0}}, amount]},
+                               "to": "long", "onError": 0, "onNull": 0}}, amount if topup_type == "points" else 0]},
             f"data.users.{user_str}.access_bot_authorized": True,
             f"data.users.{user_str}.access_bot_authorized_at": paid_at,
-            access_path: resumed_access,
+            access_path: new_access,
             pause_path: 0,
             entry_path: entry,
         }}],
@@ -285,17 +320,28 @@ async def credit_balance(order,payment):
         raise RuntimeError("BALANCE_CREDIT_NOT_CONFIRMED")
     return new_balance
 
-async def create_request(update,context,mode,amount,account=0):
+async def read_credit_state(user_id):
+    user = str(int(user_id))
+    doc = await users.find_one({"_id": "referral_data"}, {f"data.users.{user}": 1}) or {}
+    record = ((doc.get("data", {}).get("users", {}) or {}).get(user, {}) or {})
+    return int(record.get("balance", 0) or 0), float(record.get("referral_access_until", 0) or 0)
+
+async def create_request(update,context,mode,amount,account=0,topup_type="points",time_minutes=0):
     user_id = int(update.effective_user.id)
     lock = _request_creation_locks.setdefault(user_id, asyncio.Lock())
     async with lock:
-        await _create_request_locked(update, context, mode, amount, account)
+        await _create_request_locked(update, context, mode, amount, account, topup_type, time_minutes)
 
-async def _create_request_locked(update,context,mode,amount,account=0):
+async def _create_request_locked(update,context,mode,amount,account=0,topup_type="points",time_minutes=0):
     if context.job_queue is None:
         await update.effective_message.reply_text("Payment timer unavailable. Admin ko python-telegram-bot[job-queue] enable karna hoga; abhi payment QR generate nahi kiya.")
         return
-    minimum,_=limits(await shared_settings())
+    settings_shared=await shared_settings()
+    minimum,_=limits(settings_shared)
+    if topup_type == "time":
+        valid_offers = time_offers(settings_shared)
+        if (amount, int(time_minutes)) not in valid_offers:
+            await update.effective_message.reply_text("Time access offer unavailable hai. Dobara Time Access open karein."); return
     if not minimum<=amount<=MAX_DEPOSIT_AMOUNT: await update.effective_message.reply_text(f"Minimum ₹{minimum:,}; maximum ₹{MAX_DEPOSIT_AMOUNT:,}."); return
     settings=await shared_upi(); rid=uuid.uuid4().hex[:12].upper(); txn=""
     if mode=="auto":
@@ -307,8 +353,9 @@ async def _create_request_locked(update,context,mode,amount,account=0):
         if not upi: await update.effective_message.reply_text(f"Manual UPI {account} abhi configured nahi hai."); return
         uri=f"upi://pay?pa={quote(upi)}&pn={quote(str(settings.get('name','Krishna Store')))}&am={amount}&cu=INR"; image=qrcode.make(uri); out=BytesIO(); image.save(out,format="PNG"); qr_bytes=out.getvalue(); method=f"Manual UPI {account}"
     created=int(time.time()*1000)
-    caption=(f'{em("upi")} <b>𝐔𝐏𝐈 𝐃ᴇᴘᴏꜱɪᴛ</b>\n\n{em("field")} <b>𝐑ᴇǫᴜᴇsᴛ 𝐈ᴅ:</b> <code>{rid}</code>\n{em("field")} <b>𝐀ᴍᴏᴜɴᴛ:</b> <b>₹{amount:,} ~ {amount:,} points</b>\n{em("field")} <b>𝐌ᴇᴛʜᴏᴅ:</b> {html.escape(method)}\n{em("field")} <b>𝐔𝐏𝐈:</b> <code>{html.escape(upi)}</code>\n{em("field")} <b>𝐓ɪᴍᴇ 𝐋ᴇғᴛ:</b> <b>03:00</b>\n\n{em("scan")} <b>𝐒ᴄᴀɴ 𝐓ʜᴇ 𝐐𝐑 𝐂ᴏᴅᴇ 𝐀ɴᴅ 𝐂ᴏᴍᴘʟᴇᴛᴇ 𝐘ᴏᴜʀ 𝐏ᴀʏᴍᴇɴᴛ.</b>\n{em("warning")} <b>𝐏ᴀʏᴍᴇɴᴛ 𝐊ᴇ 𝐁ᴀᴀᴅ 𝐔𝐓𝐑 𝐘ᴀ 𝐏ᴀʏᴍᴇɴᴛ 𝐒ᴄʀᴇᴇɴsʜᴏᴛ 𝐒ᴜʙᴍɪᴛ 𝐊ᴀʀᴇɪɴ.</b>\n{em("warning")} <b>𝐂ᴏᴍᴘʟᴇᴛᴇ 𝐏ᴀʏᴍᴇɴᴛ 𝐖ɪᴛʜɪɴ 𝐓ʜᴇ 𝐓ɪᴍᴇ 𝐋ɪᴍɪᴛ.</b>')
-    info={"user_id":update.effective_user.id,"username":update.effective_user.username or "","first_name":update.effective_user.first_name or "","amount":amount,"status":"pending","mode":mode,"created_ms":created,"expires_ms":created+PAYMENT_SESSION_SECONDS*1000,"provider_transaction_id":txn,"provider_account":account if mode=="auto" else None,"autopay_upi_id":upi if mode=="auto" else "","upi_id":upi,"topup_type":"points","time_minutes":0,"time_hours":0,"chat_id":update.effective_chat.id,"caption_template":caption}
+    reward = f"{format_time_duration(time_minutes)} access time" if topup_type == "time" else f"{amount:,} points"
+    caption=(f'{em("upi")} <b>𝐔𝐏𝐈 𝐃ᴇᴘᴏꜱɪᴛ</b>\n\n{em("field")} <b>𝐑ᴇǫᴜᴇsᴛ 𝐈ᴅ:</b> <code>{rid}</code>\n{em("field")} <b>𝐀ᴍᴏᴜɴᴛ:</b> <b>₹{amount:,} → {reward}</b>\n{em("field")} <b>𝐌ᴇᴛʜᴏᴅ:</b> {html.escape(method)}\n{em("field")} <b>𝐔𝐏𝐈:</b> <code>{html.escape(upi)}</code>\n{em("field")} <b>𝐓ɪᴍᴇ 𝐋ᴇғᴛ:</b> <b>03:00</b>\n\n{em("scan")} <b>𝐒ᴄᴀɴ 𝐓ʜᴇ 𝐐𝐑 𝐂ᴏᴅᴇ 𝐀ɴᴅ 𝐂ᴏᴍᴘʟᴇᴛᴇ 𝐘ᴏᴜʀ 𝐏ᴀʏᴍᴇɴᴛ.</b>\n{em("warning")} <b>𝐏ᴀʏᴍᴇɴᴛ 𝐊ᴇ 𝐁ᴀᴀᴅ 𝐔𝐓𝐑 𝐘ᴀ 𝐏ᴀʏᴍᴇɴᴛ 𝐒ᴄʀᴇᴇɴsʜᴏᴛ 𝐒ᴜᴍɪᴛ 𝐊ᴀʀᴇɪɴ.</b>\n{em("warning")} <b>𝐂ᴏᴍᴘʟᴇᴛᴇ 𝐏ᴀʏᴍᴇɴᴛ 𝐖ɪᴛʜɪɴ 𝐓ʜᴇ 𝐓ɪᴍᴇ 𝐋ɪᴍɪᴛ.</b>')
+    info={"user_id":update.effective_user.id,"username":update.effective_user.username or "","first_name":update.effective_user.first_name or "","amount":amount,"status":"pending","mode":mode,"created_ms":created,"expires_ms":created+PAYMENT_SESSION_SECONDS*1000,"provider_transaction_id":txn,"provider_account":account if mode=="auto" else None,"autopay_upi_id":upi if mode=="auto" else "","upi_id":upi,"topup_type":topup_type,"time_minutes":int(time_minutes),"time_hours":int(time_minutes)/60,"chat_id":update.effective_chat.id,"caption_template":caption}
     photo=BytesIO(qr_bytes); photo.name=f"payment_{rid}.png"; sent=await update.effective_message.reply_photo(photo=photo,caption=caption,parse_mode="HTML",reply_markup=payment_keyboard(rid)); info["message_id"]=sent.message_id
     try: await save_request(rid,info)
     except Exception:
@@ -322,12 +369,34 @@ async def _create_request_locked(update,context,mode,amount,account=0):
         job_kwargs={"max_instances": 1, "coalesce": True, "misfire_grace_time": 20},
     )
 
-async def show_methods(query):
+async def show_access_types(query):
+    await query.edit_message_text(
+        "💳 <b>Select Access Type</b>\n\nChoose what you want to add:",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("Points Access", callback_data="access_points")],
+            [InlineKeyboardButton("Time Access", callback_data="access_time")],
+            [InlineKeyboardButton("Main Menu", callback_data="access_home")],
+        ]),
+    )
+
+async def show_methods(query, topup_type="points", amount=0, time_minutes=0):
     settings=await shared_upi(); rows=[]
-    if any(auto_available(settings,a) for a in (1,2,3,4)): rows.append([InlineKeyboardButton("𝐀ᴜᴛᴏ 𝐃ᴇᴘᴏꜱɪᴛ",callback_data="access_auto")])
-    if any(manual_upi(settings,slot) for slot in (1,2)): rows.append([InlineKeyboardButton("𝐌ᴀɴᴜᴀʟ 𝐃ᴇᴘᴏꜱɪᴛ",callback_data="access_manual")])
-    rows.append([InlineKeyboardButton("Main Menu",callback_data="access_home")])
+    auto_callback = "access_auto" if topup_type == "points" else f"access_auto_time_{amount}_{time_minutes}"
+    manual_callback = "access_manual" if topup_type == "points" else f"access_manual_time_{amount}_{time_minutes}"
+    if any(auto_available(settings,a) for a in (1,2,3,4)): rows.append([InlineKeyboardButton("𝐀ᴜᴛᴏ 𝐃ᴇᴘᴏꜱɪᴛ",callback_data=auto_callback)])
+    if any(manual_upi(settings,slot) for slot in (1,2)): rows.append([InlineKeyboardButton("𝐌ᴀɴᴜᴀʟ 𝐃ᴇᴘᴏꜱɪᴛ",callback_data=manual_callback)])
+    rows.append([InlineKeyboardButton("Back",callback_data="access_time" if topup_type == "time" else "access_points")])
     await query.edit_message_text(method_prompt(),parse_mode="HTML",reply_markup=InlineKeyboardMarkup(rows))
+
+async def show_time_offers(query):
+    offers = time_offers(await shared_settings())
+    if not offers:
+        await query.edit_message_text("Time Access offers abhi configured nahi hain.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Back", callback_data="access_buy")]]))
+        return
+    rows = [[InlineKeyboardButton(f"₹{amount:,} → {format_time_duration(minutes)}", callback_data=f"access_time_offer_{amount}_{minutes}")] for amount, minutes in offers]
+    rows.append([InlineKeyboardButton("Back", callback_data="access_buy")])
+    await query.edit_message_text("⏳ <b>Time Access</b>\n\nFixed offer choose karein:", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(rows))
 
 async def payment_countdown_job(context):
     rid = str(context.job.data)
@@ -374,9 +443,13 @@ async def enter_utr(query,context,rid):
     await query.message.reply_text(f'{em("utr")} <b>𝐄ɴᴛᴇʀ 𝐘ᴏᴜʀ 𝐔𝐓𝐑 𝐅ɪʀsᴛ</b>',parse_mode="HTML",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Cancel Submission",callback_data="cancel_deposit_utr")]]))
 async def send_payment_success(bot, user_id, rid, info):
     amount=int(info["amount"]); balance=int(info.get("new_balance",0)); txn=str(info.get("transaction_id","manual"))
-    text=(f'{em("payment_received")} <b>𝐏ᴀʏᴍᴇɴᴛ 𝐑ᴇᴄᴇɪᴠᴇᴅ · ₹{amount:,}</b>\n\n'
-          f'{em("points_added")} <b>𝐏ᴏɪɴᴛs 𝐀ᴅᴅᴇᴅ:</b> +{amount}\n'
-          f'{em("new_balance")} <b>𝐍ᴇᴡ 𝐁ᴀʟᴀɴᴄᴇ:</b> {balance}\n'
+    if info.get("topup_type") == "time":
+        minutes=int(info.get("time_minutes",0) or 0); expiry=float(info.get("new_access_until",0) or 0)
+        expiry_text=datetime.fromtimestamp(expiry).strftime("%d-%m-%Y %I:%M %p") if expiry else "N/A"
+        reward=f'{em("points_added")} <b>𝐓ɪᴍᴇ 𝐀ᴅᴅᴇᴅ:</b> +{format_time_duration(minutes)}\n<b>𝐀ᴄᴄᴇss 𝐕ᴀʟɪᴅ 𝐔ɴᴛɪʟ:</b> {expiry_text}'
+    else:
+        reward=f'{em("points_added")} <b>𝐏ᴏɪɴᴛs 𝐀ᴅᴅᴇᴅ:</b> +{amount}\n{em("new_balance")} <b>𝐍ᴇᴡ 𝐁ᴀʟᴀɴᴄᴇ:</b> {balance}'
+    text=(f'{em("payment_received")} <b>𝐏ᴀʏᴍᴇɴᴛ 𝐑ᴇᴄᴇɪᴠᴇᴅ · ₹{amount:,}</b>\n\n{reward}\n'
           f'{em("transaction")} <b>𝐓ʀᴀɴꜱᴀᴄᴛɪᴏɴ 𝐈ᴅ:</b> <code>{html.escape(txn)}</code>')
     markup=InlineKeyboardMarkup([
         [InlineKeyboardButton("𝐆ᴇᴛ 𝐈ɴᴠᴏɪᴄᴇ",callback_data=f"access_invoice_{rid}")],
@@ -388,7 +461,11 @@ async def send_invoice(bot, chat_id, rid, info):
     from reportlab.pdfgen import canvas
     amount=int(info["amount"]); balance=int(info.get("new_balance",0)); out=BytesIO(); pdf=canvas.Canvas(out,pagesize=A4)
     pdf.setTitle(f"Payment Invoice {rid}"); pdf.setFont("Helvetica-Bold",20); pdf.drawString(55,780,"PAYMENT RECEIPT")
-    rows=[("Invoice ID",rid),("Payment Status","SUCCESSFUL"),("User ID",str(info.get("user_id",chat_id))),("Amount Received",f"INR {amount:.2f}"),("Top-up Type","Points"),("Points Added",str(amount)),("New Balance",str(balance)),("UPI Transaction ID",str(info.get("transaction_id","manual"))),("Date & Time",datetime.now().strftime("%d-%m-%Y %I:%M:%S %p")),("Payment Method","UPI / verified payment")]
+    if info.get("topup_type") == "time":
+        expiry=float(info.get("new_access_until",0) or 0)
+        rows=[("Invoice ID",rid),("Payment Status","SUCCESSFUL"),("User ID",str(info.get("user_id",chat_id))),("Amount Received",f"INR {amount:.2f}"),("Top-up Type","Time"),("Time Added",format_time_duration(int(info.get("time_minutes",0) or 0))),("Access Valid Until",datetime.fromtimestamp(expiry).strftime("%d-%m-%Y %I:%M:%S %p") if expiry else "N/A"),("UPI Transaction ID",str(info.get("transaction_id","manual"))),("Date & Time",datetime.now().strftime("%d-%m-%Y %I:%M:%S %p")),("Payment Method","UPI / verified payment")]
+    else:
+        rows=[("Invoice ID",rid),("Payment Status","SUCCESSFUL"),("User ID",str(info.get("user_id",chat_id))),("Amount Received",f"INR {amount:.2f}"),("Top-up Type","Points"),("Points Added",str(amount)),("New Balance",str(balance)),("UPI Transaction ID",str(info.get("transaction_id","manual"))),("Date & Time",datetime.now().strftime("%d-%m-%Y %I:%M:%S %p")),("Payment Method","UPI / verified payment")]
     y=742
     for key,value in rows:
         pdf.setFont("Helvetica-Bold",10); pdf.drawString(55,y,key+":"); pdf.setFont("Helvetica",10); pdf.drawString(205,y,str(value)[:75]); y-=25
@@ -411,9 +488,9 @@ async def verify_utr(update,context,utr):
     status=await update.effective_message.reply_text("Payment verify ho rahi hai, please wait...")
     try:
         if info.get("mode")=="auto":
-            payment=await verify_auto_payment(info,utr); balance=await credit_balance({**info,"_id":rid},payment)
-            await patch_request(rid,{"status":"paid","utr":utr,"transaction_id":payment["transaction_id"],"payment_reference":utr,"new_balance":balance,"paid_at":datetime.now(timezone.utc)})
-            info.update({"transaction_id":payment["transaction_id"],"new_balance":balance})
+            payment=await verify_auto_payment(info,utr); balance=await credit_balance({**info,"_id":rid},payment); balance,access_until=await read_credit_state(info["user_id"])
+            await patch_request(rid,{"status":"paid","utr":utr,"transaction_id":payment["transaction_id"],"payment_reference":utr,"new_balance":balance,"new_access_until":access_until,"paid_at":datetime.now(timezone.utc)})
+            info.update({"transaction_id":payment["transaction_id"],"new_balance":balance,"new_access_until":access_until})
             await notify_owner_access_payment(context, rid, info)
             try: await status.delete()
             except Exception: pass
@@ -456,10 +533,13 @@ async def photo_handler(update, context):
         "status": "awaiting_approval", "proof_file_id": file_id,
         "proof_type": "photo", "proof_submitted_at": datetime.now(timezone.utc),
     })
+    reward_line = (f'Amount: <b>₹{int(info["amount"]):,}</b> → <b>{format_time_duration(int(info.get("time_minutes", 0)))} time</b>\n'
+                   if info.get("topup_type") == "time" else
+                   f'Amount: <b>₹{int(info["amount"]):,}</b> → <b>{int(info["amount"]):,} points</b>\n')
     admin_caption = (
         f'🧾 <b>Manual Deposit Screenshot</b>\n'
         f'User: <code>{int(info["user_id"])}</code>\n'
-        f'Amount: <b>₹{int(info["amount"]):,}</b>\n'
+        f'{reward_line}'
         f'UTR: <code>{html.escape(str(info.get("utr", "")))}</code>\n'
         f'Request: <code>{html.escape(str(rid))}</code>\n'
         f'UPI: <code>{html.escape(str(info.get("upi_id", "")))}</code>'
@@ -506,8 +586,8 @@ async def admin_action(query,context,rid,approve):
         reference = utr or f"PHOTO-{rid}"
         payment={"payment_reference":reference,"transaction_id":reference,"source":"manual_admin"}
         try:
-            balance=await credit_balance({**info,"_id":rid},payment)
-            await patch_request(rid,{"status":"paid","transaction_id":payment["transaction_id"],"payment_reference":reference,"new_balance":balance,"paid_at":datetime.now(timezone.utc)})
+            balance=await credit_balance({**info,"_id":rid},payment); balance,access_until=await read_credit_state(info["user_id"])
+            await patch_request(rid,{"status":"paid","transaction_id":payment["transaction_id"],"payment_reference":reference,"new_balance":balance,"new_access_until":access_until,"paid_at":datetime.now(timezone.utc)})
         except Exception as exc:
             print(f"Manual approval failed for {rid}: {type(exc).__name__}")
             await update_admin_review_message(
@@ -515,8 +595,9 @@ async def admin_action(query,context,rid,approve):
             await query.answer("Approval failed. Please retry.", show_alert=True)
             return
         await query.answer("Deposit approved")
-        await update_admin_review_message(query,f'✅ Approved. User credited +₹{info["amount"]:,}. Balance: {balance}')
-        info.update({"transaction_id":payment["transaction_id"],"new_balance":balance})
+        reward = f'{format_time_duration(int(info.get("time_minutes", 0)))} time' if info.get("topup_type") == "time" else f'₹{info["amount"]:,} points'
+        await update_admin_review_message(query,f'✅ Approved. User credited +{reward}. Balance: {balance}')
+        info.update({"transaction_id":payment["transaction_id"],"new_balance":balance,"new_access_until":access_until})
         await notify_owner_access_payment(context, rid, info)
         await send_payment_success(context.bot,info["user_id"],rid,info)
 async def callback(update,context):
@@ -525,9 +606,38 @@ async def callback(update,context):
     data=str(q.data or "")
     if not (data.startswith("access_approve_") or data.startswith("access_reject_")):
         await q.answer()
-    if data in ("access_buy","access_home"): await show_methods(q)
+    if data in ("access_buy","access_home"): await show_access_types(q)
+    elif data == "access_points": await show_methods(q, "points")
+    elif data == "access_time": await show_time_offers(q)
+    elif data.startswith("access_time_offer_"):
+        try:
+            amount, minutes = map(int, data.rsplit("_", 2)[-2:])
+            if (amount, minutes) not in time_offers(await shared_settings()): raise ValueError
+        except (ValueError, IndexError):
+            await q.answer("Time offer unavailable", show_alert=True); return
+        await show_methods(q, "time", amount, minutes)
+    elif data.startswith("access_auto_time_"):
+        parts = data.split("_")
+        if len(parts) == 5:
+            amount, minutes = int(parts[3]), int(parts[4]); s=await shared_upi()
+            rows=[[InlineKeyboardButton(f"UPI {a}", callback_data=f"access_auto_time_{a}_{amount}_{minutes}")] for a in (1,2,3,4) if auto_available(s,a)]
+            rows.append([InlineKeyboardButton("Back", callback_data=f"access_time_offer_{amount}_{minutes}")])
+            await q.edit_message_text(upi_prompt(), parse_mode="HTML", reply_markup=InlineKeyboardMarkup(rows))
+        else:
+            _, _, _, account, amount, minutes = parts
+            await create_request(update, context, "auto", int(amount), int(account), "time", int(minutes))
+    elif data.startswith("access_manual_time_"):
+        parts = data.split("_")
+        if len(parts) == 5:
+            amount, minutes = int(parts[3]), int(parts[4]); s=await shared_upi()
+            rows=[[InlineKeyboardButton(f"UPI {slot}", callback_data=f"access_manual_time_{slot}_{amount}_{minutes}")] for slot in (1,2) if manual_upi(s,slot)]
+            rows.append([InlineKeyboardButton("Back", callback_data=f"access_time_offer_{amount}_{minutes}")])
+            await q.edit_message_text("Choose Manual UPI:", reply_markup=InlineKeyboardMarkup(rows))
+        else:
+            _, _, _, slot, amount, minutes = parts
+            await create_request(update, context, "manual", int(amount), int(slot), "time", int(minutes))
     elif data=="access_auto":
-        s=await shared_upi(); rows=[[InlineKeyboardButton(f"UPI {a}",callback_data=f"access_account_{a}")] for a in (1,2,3,4) if auto_available(s,a)]; rows.append([InlineKeyboardButton("Back",callback_data="access_buy")]); await q.edit_message_text(upi_prompt(),parse_mode="HTML",reply_markup=InlineKeyboardMarkup(rows))
+        s=await shared_upi(); rows=[[InlineKeyboardButton(f"UPI {a}",callback_data=f"access_account_{a}")] for a in (1,2,3,4) if auto_available(s,a)]; rows.append([InlineKeyboardButton("Back",callback_data="access_points")]); await q.edit_message_text(upi_prompt(),parse_mode="HTML",reply_markup=InlineKeyboardMarkup(rows))
     elif data=="access_manual":
         s=await shared_upi()
         rows=[[InlineKeyboardButton(f"𝐔𝐏𝐈 {slot}",callback_data=f"access_manual_{slot}")] for slot in (1,2) if manual_upi(s,slot)]
