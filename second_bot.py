@@ -294,6 +294,19 @@ OTP_POLL_CACHE_TTL_SECONDS = _bounded_env_float(
     "OTP_POLL_CACHE_TTL_SECONDS", 0.25, 0.0, 60.0)
 OTP_POLL_REQUEST_TIMEOUT_SECONDS = 1.0
 OTP_POLL_MAX_DRAIN_PER_SESSION = 1
+# A priority poll must not wait behind a slow full-pool cycle. It only runs
+# concurrently for the explicitly requested user; durable claim/delivery keys
+# keep the overlapping read idempotent.
+
+
+class _NoopAsyncLock:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
+
 # Poll the complete active-device feed. A fixed recent-window limit can silently
 # drop valid session messages if more SMS arrive than fit inside that window.
 
@@ -8897,8 +8910,11 @@ async def fetch_firebase_messages(
     # for a short cooldown so a slow Firebase root cannot generate a timeout on
     # every live poll while healthy feeds remain on the fast cache path.
     failure_stamp = firebase_message_failure_cache.get(url)
+    failure_cooldown = (
+        0.50 if source == "otp.poller"
+        else FIREBASE_MESSAGE_FAILURE_COOLDOWN_SECONDS)
     if (failure_stamp is not None
-            and now - failure_stamp < FIREBASE_MESSAGE_FAILURE_COOLDOWN_SECONDS):
+            and now - failure_stamp < failure_cooldown):
         metrics_telemetry["cache_hits"] += 1
         return None
     cached = firebase_message_cache.get(url)
@@ -14346,10 +14362,16 @@ async def background_sms_checker(
     context: ContextTypes.DEFAULT_TYPE,
     only_user_id: Optional[int] = None,
 ) -> None:
-    if sms_checker_lock.locked():
+    priority_overlap = only_user_id is not None and sms_checker_lock.locked()
+    if sms_checker_lock.locked() and not priority_overlap:
         metrics_telemetry["sms_poller_skipped_cycles"] += 1
         return
-    async with sms_checker_lock:
+    # User-scoped polls are latency-sensitive. If the regular pool poll is
+    # already in progress, do not queue the user behind every other session;
+    # read just that user's feed immediately. Durable claim and DM delivery
+    # keys make an overlapping snapshot safe and idempotent.
+    poll_lock = _NoopAsyncLock() if priority_overlap else sms_checker_lock
+    async with poll_lock:
         current_time = time.time()
         metrics_telemetry["sms_poller_last_cycle_started_at"] = time.strftime(
             "%Y-%m-%d %H:%M:%S", time.localtime())
