@@ -4009,18 +4009,25 @@ def sms_message_is_since_session(entry: Any, key: Any,
     raw_timestamp = (entry.get("dateTime") or entry.get("date")
                      or entry.get("timestamp"))
     push_timestamp_ms = firebase_push_key_timestamp_ms(key)
-    timestamp_ms = (push_timestamp_ms if push_timestamp_ms is not None
-                    else _parse_sms_timestamp_ms(raw_timestamp))
-    if timestamp_ms is None:
+    sms_timestamp_ms = _parse_sms_timestamp_ms(raw_timestamp)
+    if push_timestamp_ms is None and sms_timestamp_ms is None:
         # Unknown time/key must not make a post-session SMS disappear.
         return True
-    if timestamp_ms >= start_ms:
+    if (push_timestamp_ms is not None and push_timestamp_ms >= start_ms
+            or sms_timestamp_ms is not None and sms_timestamp_ms >= start_ms):
+        # Firebase push IDs use the device clock too. If that clock disagrees
+        # with the SMS's own timestamp, either post-session signal is enough to
+        # keep a newly arrived OTP eligible rather than silently dropping it.
         return True
-    if push_timestamp_ms is not None:
+    if push_timestamp_ms is not None and sms_timestamp_ms is None:
+        # Preserve strict key-time behavior when no SMS timestamp is available.
         return False
     tolerance_ms = (60_000 if sms_timestamp_is_minute_precision(raw_timestamp)
                     else 2_000)
-    return timestamp_ms + tolerance_ms >= start_ms
+    latest_known_timestamp_ms = max(
+        value for value in (push_timestamp_ms, sms_timestamp_ms)
+        if value is not None)
+    return latest_known_timestamp_ms + tolerance_ms >= start_ms
 
 
 def session_baseline_cursor(messages: Any, session_started_ms: Optional[float]) -> str:
