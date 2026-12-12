@@ -118,7 +118,7 @@ from telegram.ext import (
     filters,
 )
 from motor.motor_asyncio import AsyncIOMotorClient
-from pymongo import ReturnDocument
+from pymongo import ReturnDocument, UpdateOne
 from pymongo.errors import InvalidOperation
 
 try:
@@ -879,7 +879,7 @@ async def render_user_number_history(query: Any, user_id: int, page: int = 0) ->
 
 
 legacy_otp_history_seeded_users: set[int] = set()
-legacy_otp_history_seed_lock = asyncio.Lock()
+legacy_otp_history_seed_locks: Dict[int, asyncio.Lock] = {}
 user_used_otp_numbers_cache: Dict[int, set[str]] = {}
 user_used_otp_numbers_loaded: set[int] = set()
 user_used_otp_numbers_locks: Dict[int, asyncio.Lock] = {}
@@ -887,29 +887,41 @@ user_used_otp_numbers_locks: Dict[int, asyncio.Lock] = {}
 
 async def seed_legacy_otp_numbers(user_id: int) -> None:
     """Preserve numbers in the old visible history before it rolls over."""
+    user_id = int(user_id)
     if user_id in legacy_otp_history_seeded_users:
         return
-    async with legacy_otp_history_seed_lock:
+    lock = legacy_otp_history_seed_locks.setdefault(user_id, asyncio.Lock())
+    async with lock:
         if user_id in legacy_otp_history_seeded_users:
             return
         history_doc = await col_user_number_history.find_one({"_id": str(user_id)})
         history = history_doc.get("data", []) if isinstance(history_doc, dict) else []
         if isinstance(history, list):
+            legacy_numbers: Dict[str, str] = {}
             for entry in history:
                 if not isinstance(entry, dict):
                     continue
                 number = exact_source_clean_number(entry.get("number"))
                 if not number:
                     continue
-                await col_user_otp_number_usage.update_one(
+                legacy_numbers.setdefault(
+                    number, str(entry.get("received_at", "")))
+            operations = [
+                UpdateOne(
                     {"_id": f"{user_id}:{number}"},
                     {"$setOnInsert": {
-                        "user_id": int(user_id), "number": number,
-                        "source": "legacy_history",
-                        "received_at": str(entry.get("received_at", "")),
+                        "user_id": user_id, "number": number,
+                        "source": "legacy_history", "received_at": received_at,
                     }},
                     upsert=True,
                 )
+                for number, received_at in legacy_numbers.items()
+            ]
+            # The visible history is capped at 1,000 rows. Batch it in bounded
+            # chunks rather than awaiting one Mongo round-trip per legacy row.
+            for offset in range(0, len(operations), 500):
+                await col_user_otp_number_usage.bulk_write(
+                    operations[offset:offset + 500], ordered=False)
         legacy_otp_history_seeded_users.add(user_id)
 
 
@@ -3960,7 +3972,23 @@ def record_otp_session_baseline(messages: Any, cache_key: str,
     return True
 
 
-def _collect_pending_session_candidates(messages: Any, cache_key: str):
+def _verified_sms_limit_timestamp(entry: Any, stamp_ms: Optional[float]) -> Optional[float]:
+    if stamp_ms is None or not isinstance(entry, dict):
+        return None
+    body = entry.get("message", entry.get("text", ""))
+    sender = entry.get("sender", entry.get("from", ""))
+    if (not is_daily_sms_limit_message(body)
+            or not is_verified_operator_sender(sender)
+            or is_message_keyword_blocked(body)
+            or any(str(pattern).casefold() in str(body).casefold()
+                   for pattern in blocked_sms_patterns)):
+        return None
+    return stamp_ms
+
+
+def _collect_pending_session_candidates(
+    messages: Any, cache_key: str,
+) -> Tuple[List[Any], Optional[float]]:
     """Build the same ordered candidate rows used by the OTP session poller."""
     if isinstance(messages, dict):
         entries = [(str(key), value) for key, value in messages.items()
@@ -3974,14 +4002,21 @@ def _collect_pending_session_candidates(messages: Any, cache_key: str):
     if not entries:
         if cache_key in otp_session_baseline_pending and isinstance(messages, (dict, list)):
             record_otp_session_baseline(messages, cache_key, started_ms)
-        return []
+        return [], None
     if cache_key in otp_session_baseline_pending:
         record_otp_session_baseline(messages, cache_key, started_ms)
     processed = otp_processed_message_keys.setdefault(cache_key, set())
     initial_fingerprints = otp_session_initial_fingerprints.get(cache_key, {})
     baseline_fingerprint_values = set(initial_fingerprints.values())
     candidates = []
+    latest_limit_candidate = None
     for order, (key, entry) in enumerate(entries):
+        limit_stamp_ms = _parse_sms_timestamp_ms(
+            entry.get("dateTime", entry.get("date")))
+        if (limit_stamp_ms is not None
+                and (latest_limit_candidate is None
+                     or (limit_stamp_ms, order) > latest_limit_candidate[:2])):
+            latest_limit_candidate = (limit_stamp_ms, order, entry)
         fingerprint = otp_message_fingerprint(entry)
         message_token = f"{key}:{fingerprint}"
         if message_token in processed:
@@ -4016,7 +4051,12 @@ def _collect_pending_session_candidates(messages: Any, cache_key: str):
         # remain eligible when their Firebase key is new.
         sort_stamp = stamp_ms if stamp_ms is not None else float("inf")
         candidates.append((sort_stamp, order, key, entry))
-    return candidates
+    latest_limit_timestamp = (
+        _verified_sms_limit_timestamp(
+            latest_limit_candidate[2], latest_limit_candidate[0])
+        if latest_limit_candidate is not None else None
+    )
+    return candidates, latest_limit_timestamp
 
 
 def next_pending_session_message(
@@ -4039,7 +4079,8 @@ def next_pending_session_message(
             id(otp_session_initial_fingerprints.get(cache_key)),
         )
         if cached is None or cached[0] != snapshot_token:
-            candidates = _collect_pending_session_candidates(messages, cache_key)
+            candidates, latest_limit_timestamp = _collect_pending_session_candidates(
+                messages, cache_key)
             heapq.heapify(candidates)
             # Baseline initialization may replace the fingerprint mapping;
             # key the cache against its final post-seeding identity.
@@ -4048,7 +4089,8 @@ def next_pending_session_message(
                 otp_session_started_ms.get(cache_key),
                 id(otp_session_initial_fingerprints.get(cache_key)),
             )
-            prepared_cache[cache_key] = (snapshot_token, candidates)
+            prepared_cache[cache_key] = (
+                snapshot_token, candidates, latest_limit_timestamp)
         else:
             candidates = cached[1]
         if not candidates:
@@ -4117,63 +4159,61 @@ async def _send_otp_destination(
         return RuntimeError("Telegram DM is waiting for RetryAfter cooldown")
     otp_dm_retry_after_until.pop(cooldown_key, None)
     send_semaphore = semaphore or otp_dm_send_semaphore
-    async with send_semaphore:
-        try:
-            sent = await bot.send_message(
-                chat_id=chat_id, text=text, parse_mode="HTML",
+
+    async def send_once(message_text: str = text) -> Any:
+        async with send_semaphore:
+            return await bot.send_message(
+                chat_id=chat_id, text=message_text, parse_mode="HTML",
                 reply_markup=reply_markup, disable_notification=False,
             )
-            otp_dm_retry_after_until.pop(cooldown_key, None)
-            return getattr(sent, "message_id", None)
-        except RetryAfter as first_exc:
-            retry_after = first_exc.retry_after
-            if isinstance(retry_after, timedelta):
-                retry_after = retry_after.total_seconds()
+
+    try:
+        sent = await send_once()
+        otp_dm_retry_after_until.pop(cooldown_key, None)
+        return getattr(sent, "message_id", None)
+    except RetryAfter as first_exc:
+        retry_after = first_exc.retry_after
+        if isinstance(retry_after, timedelta):
+            retry_after = retry_after.total_seconds()
+        try:
+            delay = min(3600.0, max(0.1, float(retry_after)))
+        except (TypeError, ValueError, OverflowError):
+            delay = 5.0
+        otp_dm_retry_after_until[cooldown_key] = loop.time() + delay
+        return first_exc
+    except NetworkError as first_exc:
+        # Do not hold a scarce send slot while backing off; each bounded retry
+        # reacquires it only for the actual Telegram request.
+        last_exc: BaseException = first_exc
+        for retry_no, delay in enumerate((0.15, 0.35, 0.75), start=1):
             try:
-                delay = min(3600.0, max(0.1, float(retry_after)))
-            except (TypeError, ValueError, OverflowError):
-                delay = 5.0
-            otp_dm_retry_after_until[cooldown_key] = loop.time() + delay
-            return first_exc
-        except NetworkError as first_exc:
-            # Bad Gateway and short Telegram flaps are transient. Retry with
-            # bounded backoff so the first OTP is not lost, while keeping the
-            # total delay short enough for the next poll cycle.
-            last_exc: BaseException = first_exc
-            for retry_no, delay in enumerate((0.15, 0.35, 0.75), start=1):
-                try:
-                    await asyncio.sleep(delay)
-                    sent = await bot.send_message(
-                        chat_id=chat_id, text=text, parse_mode="HTML",
-                        reply_markup=reply_markup, disable_notification=False,
-                    )
-                    logger.info(
-                        "OTP notification recovered after network retry %s for %s",
-                        retry_no, str(chat_id))
-                    return getattr(sent, "message_id", None)
-                except NetworkError as retry_exc:
-                    last_exc = retry_exc
-                except Exception as retry_exc:
-                    return retry_exc
-            return last_exc
-        except BadRequest as first_exc:
-            error_text = str(first_exc).casefold()
-            if not any(token in error_text for token in ("parse", "entity", "tag")):
-                return first_exc
-            # Only malformed HTML/custom-emoji markup should trigger a plain
-            # text retry; network and rate-limit errors can be ambiguous.
-            try:
-                sent = await bot.send_message(
-                    chat_id=chat_id, text=notification_fallback_text(text),
-                    reply_markup=reply_markup, disable_notification=False,
-                )
-                logger.warning("OTP notification HTML fallback used for %s (%s)",
-                               str(chat_id), type(first_exc).__name__)
+                await asyncio.sleep(delay)
+                sent = await send_once()
+                otp_dm_retry_after_until.pop(cooldown_key, None)
+                logger.info(
+                    "OTP notification recovered after network retry %s for %s",
+                    retry_no, str(chat_id))
                 return getattr(sent, "message_id", None)
-            except Exception as fallback_exc:
-                return fallback_exc
-        except Exception as send_exc:
-            return send_exc
+            except NetworkError as retry_exc:
+                last_exc = retry_exc
+            except Exception as retry_exc:
+                return retry_exc
+        return last_exc
+    except BadRequest as first_exc:
+        error_text = str(first_exc).casefold()
+        if not any(token in error_text for token in ("parse", "entity", "tag")):
+            return first_exc
+        # Only malformed HTML/custom-emoji markup should trigger a plain
+        # text retry; network and rate-limit errors can be ambiguous.
+        try:
+            sent = await send_once(notification_fallback_text(text))
+            logger.warning("OTP notification HTML fallback used for %s (%s)",
+                           str(chat_id), type(first_exc).__name__)
+            return getattr(sent, "message_id", None)
+        except Exception as fallback_exc:
+            return fallback_exc
+    except Exception as send_exc:
+        return send_exc
 
 
 async def deliver_otp_notifications(
@@ -4393,15 +4433,7 @@ def latest_verified_sms_limit_timestamp_ms(messages: Any) -> Optional[float]:
             latest = (stamp_ms, index, entry)
     if latest is None:
         return None
-    body = latest[2].get("message", latest[2].get("text", ""))
-    sender = latest[2].get("sender", latest[2].get("from", ""))
-    if (not is_daily_sms_limit_message(body)
-            or not is_verified_operator_sender(sender)
-            or is_message_keyword_blocked(body)
-            or any(str(pattern).casefold() in str(body).casefold()
-                   for pattern in blocked_sms_patterns)):
-        return None
-    return latest[0]
+    return _verified_sms_limit_timestamp(latest[2], latest[0])
 
 
 def has_today_daily_sms_limit(messages: Any) -> bool:
@@ -14253,11 +14285,6 @@ async def background_sms_checker(
                 log_sms_skip_once(
                     session_log_key, "feed", "firebase_response_not_a_message_object")
                 return
-            # Cache the verified latest quota warning on the active session.
-            # The one-second dashboard ticker consumes this snapshot instead
-            # of making its own Firebase request and stalling the live timer.
-            active_obj["daily_sms_limit_message_ms"] = (
-                latest_verified_sms_limit_timestamp_ms(msgs))
             if is_blocked_phone_number(active_obj.get("sim")):
                 log_sms_skip_once(
                     session_log_key, "session", "phone_number_blocked_by_admin")
@@ -14265,6 +14292,11 @@ async def background_sms_checker(
             cache_key = f"{user_id}_{num_key}"
             pending_sms = next_pending_session_message(
                 msgs, cache_key, prepared_cache=poll_cycle_candidate_cache)
+            # The candidate pass also finds the newest verified quota warning,
+            # avoiding a second traversal of the full feed for this session.
+            prepared_snapshot = poll_cycle_candidate_cache.get(cache_key)
+            active_obj["daily_sms_limit_message_ms"] = (
+                prepared_snapshot[2] if prepared_snapshot is not None else None)
             if pending_sms:
                 latest_key, latest_val = pending_sms
                 latest_token = f"{latest_key}:{otp_message_fingerprint(latest_val)}"
