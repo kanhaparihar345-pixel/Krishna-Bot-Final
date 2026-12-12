@@ -4134,11 +4134,10 @@ def record_otp_session_baseline(messages: Any, cache_key: str,
                    if isinstance(value, dict)]
     else:
         return False
-    if session_started_ms is not None:
-        entries = [
-            (key, entry) for key, entry in entries
-            if not sms_message_is_since_session(entry, key, session_started_ms)
-        ]
+    # Baseline means "present when the session started", not "timestamped
+    # before the session started". Node/device clocks are often stale, so
+    # filtering this snapshot by SMS time would fail to remember old rows and
+    # replay them as new OTPs on the next poll.
     otp_session_initial_keys[cache_key] = {key for key, _ in entries}
     otp_session_initial_fingerprints[cache_key] = {
         key: otp_message_fingerprint(entry) for key, entry in entries
@@ -4181,6 +4180,7 @@ def _collect_pending_session_candidates(
     if cache_key in otp_session_baseline_pending:
         record_otp_session_baseline(messages, cache_key, started_ms)
     processed = otp_processed_message_keys.setdefault(cache_key, set())
+    initial_keys = otp_session_initial_keys.get(cache_key, set())
     initial_fingerprints = otp_session_initial_fingerprints.get(cache_key, {})
     baseline_fingerprint_values = set(initial_fingerprints.values())
     candidates = []
@@ -4209,23 +4209,32 @@ def _collect_pending_session_candidates(
         push_timestamp_ms = firebase_push_key_timestamp_ms(key)
         stamp_ms = (push_timestamp_ms if push_timestamp_ms is not None
                     else _parse_sms_timestamp_ms(raw_timestamp))
+        key_is_new_since_session = key not in initial_keys
         is_since_session = (
             sms_message_is_since_session(entry, key, started_ms)
             if started_ms is not None else False
         )
         # Match baseline fingerprints across Firebase key changes only when
         # the row cannot be a post-session arrival.
-        if fingerprint in baseline_fingerprint_values and not is_since_session:
+        if (fingerprint in baseline_fingerprint_values
+                and not is_since_session and not key_is_new_since_session):
             log_sms_skip_once(
                 cache_key, key,
                 "pre_session_message_matches_existing_baseline", entry)
             continue
-        if started_ms is not None and not is_since_session:
+        if (started_ms is not None and not is_since_session
+                and not key_is_new_since_session):
             log_sms_skip_once(
                 cache_key, key,
                 "message_arrived_before_session_start_or_timestamp_unknown",
                 entry)
             continue
+        if started_ms is not None and key_is_new_since_session and not is_since_session:
+            logger.info(
+                "New Firebase row accepted by post-session key arrival: "
+                "session=%s firebase_key=%s timestamp=%r",
+                str(cache_key)[:120], str(key)[:160],
+                str(raw_timestamp)[:80])
         body = firebase_message_text(entry)
         if not str(body or "").strip():
             processed.add(message_token)
