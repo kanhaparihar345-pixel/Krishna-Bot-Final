@@ -232,7 +232,7 @@ except (TypeError, ValueError):
     NUMBER_ALERT_CHANNEL_ID = -1004335927455
 OTP_ALERT_BOT_LINK = "https://t.me/KrishnaAcessApp"
 OTP_ALERT_GROUP_CHAT_ID = os.getenv(
-    "OTP_ALERT_GROUP_CHAT_ID", "@KrishnaaAlerts").strip() or "@KrishnaaAlerts"
+    "OTP_ALERT_GROUP_CHAT_ID", "-1003920750570").strip() or "-1003920750570"
 
 # Keep discovery traffic in its own connector so scan requests do not consume
 # live OTP-poller HTTP slots.
