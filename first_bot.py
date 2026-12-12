@@ -148,7 +148,7 @@ def amount_keyboard(amounts, prefix):
     return InlineKeyboardMarkup(rows)
 
 def payment_keyboard(request_id):
-    return InlineKeyboardMarkup([[InlineKeyboardButton("Enter UTR", callback_data=f"access_utr_{request_id}")],[InlineKeyboardButton("Cancel Payment", callback_data=f"access_cancel_{request_id}")]])
+    return InlineKeyboardMarkup([[InlineKeyboardButton("Enter UTR (Optional)", callback_data=f"access_utr_{request_id}")],[InlineKeyboardButton("Cancel Payment", callback_data=f"access_cancel_{request_id}")]])
 
 async def save_request(request_id, info):
     result = await deposit_collection.update_one({"_id":"deposit_requests",f"data.{request_id}":{"$exists":False}}, {"$set":{f"data.{request_id}":info}}, upsert=True)
@@ -198,6 +198,25 @@ async def read_request(request_id):
     doc=await deposit_collection.find_one({"_id":"deposit_requests"},{f"data.{request_id}":1}) or {}
     item=(doc.get("data",{}) or {}).get(request_id)
     return item if isinstance(item,dict) else None
+async def find_active_request_for_user(user_id):
+    """Find a pending Access Bot payment even when Telegram context was lost."""
+    doc = await deposit_collection.find_one({"_id": "deposit_requests"}, {"data": 1}) or {}
+    now_ms = int(time.time() * 1000)
+    matches = []
+    for request_id, info in (doc.get("data", {}) or {}).items():
+        if not isinstance(info, dict) or info.get("status") != "pending":
+            continue
+        try:
+            same_user = int(info.get("user_id", 0)) == int(user_id)
+            not_expired = int(info.get("expires_ms", 0)) > now_ms
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if same_user and not_expired:
+            matches.append((int(info.get("created_ms", 0) or 0), str(request_id), info))
+    if not matches:
+        return None, None
+    _, request_id, info = max(matches)
+    return request_id, info
 async def patch_request(request_id, patch):
     global _active_request_cache_expires
     result=await deposit_collection.update_one({"_id":"deposit_requests",f"data.{request_id}":{"$exists":True}}, {"$set":{f"data.{request_id}.{k}":v for k,v in patch.items()}})
@@ -473,7 +492,15 @@ async def send_invoice(bot, chat_id, rid, info):
     await bot.send_document(chat_id=chat_id,document=out,caption=f"🧾 Payment Invoice · {rid}")
 async def verify_utr(update,context,utr):
     rid=context.user_data.get("access_utr_order")
-    if not rid or not re.fullmatch(r"[A-Z0-9]{8,35}",utr): return
+    if not re.fullmatch(r"[A-Z0-9]{8,35}",utr):
+        return
+    if not rid:
+        rid, active_info = await find_active_request_for_user(update.effective_user.id)
+        if rid:
+            context.user_data["access_utr_order"] = rid
+        else:
+            await update.effective_message.reply_text("Koi active payment request nahi mili. Pehle payment QR generate karein.")
+            return
     info=await read_request(rid)
     if not info or int(info.get("user_id",0))!=update.effective_user.id or info.get("status")!="pending": context.user_data.pop("access_utr_order",None); return
     if int(time.time()*1000)>=int(info.get("expires_ms",0)): await patch_request(rid,{"status":"expired"}); await update.effective_message.reply_text("Payment session expire ho gaya. /start karke naya deposit banayein."); context.user_data.pop("access_utr_order",None); return
