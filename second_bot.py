@@ -8835,16 +8835,27 @@ async def check_device_ping(
     """Return latency for a healthy heartbeat, inf for confirmed offline, None if indeterminate."""
     start_time = time.monotonic()
     target_url = f"{url.rstrip('/')}/clients/{quote(str(dev_id), safe='')}.json"
-    try:
-        async with session.get(target_url, timeout=1.5, ssl=False) as resp:
-            if resp.status in (404, 410):
-                return float("inf")
-            if resp.status != 200:
-                return None
-            device_data = await decode_firebase_json_response(
-                resp, "discovery.node_ping")
-    except Exception:
-        return None
+    device_data = None
+    for attempt in range(3):
+        try:
+            async with session.get(target_url, timeout=1.5, ssl=False) as resp:
+                if resp.status in (404, 410):
+                    return float("inf")
+                if resp.status != 200:
+                    if attempt < 2:
+                        await asyncio.sleep(0.08 * (attempt + 1))
+                        continue
+                    return None
+                device_data = await decode_firebase_json_response(
+                    resp, "discovery.node_ping")
+                break
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            if attempt < 2:
+                await asyncio.sleep(0.08 * (attempt + 1))
+                continue
+            return None
 
     if not isinstance(device_data, dict):
         return float("inf")
@@ -8995,27 +9006,29 @@ async def inspect_firebase_for_node(
         result["last_ping_ms"] = ping_time_ms
         return result
     msg_count = len(msgs_data) if isinstance(msgs_data, (dict, list)) else 0
-    # The RTDB query orders Firebase keys ascending; reverse its values so the
-    # newest messages are examined first without sorting/reading all bodies.
+    # The RTDB query orders Firebase keys ascending; materialize the bounded
+    # response once and reverse it so all fetched messages are examined newest
+    # first. The previous iterator chaining replayed the newest filter window,
+    # causing duplicate work and making the 300-message pass inconsistent.
     if isinstance(msgs_data, dict):
-        message_values = reversed(tuple(msgs_data.values()))
+        ordered_messages = list(reversed(tuple(msgs_data.values())))
     elif isinstance(msgs_data, list):
-        message_values = reversed(msgs_data)
+        ordered_messages = list(reversed(msgs_data))
     else:
-        message_values = ()
-    recent_filter_messages = list(itertools.islice(
-        message_values, FIREBASE_SCAN_24H_FILTER_MESSAGE_LIMIT))
+        ordered_messages = []
+    recent_filter_messages = ordered_messages[:FIREBASE_SCAN_24H_FILTER_MESSAGE_LIMIT]
     current_day_filter_rules = _configured_24h_text_rules()
     if has_24h_text_filter_hit_in_recent_messages(
             recent_filter_messages, current_day_filter_rules):
         result = scan_diagnostic("admin_filtered", True)
         result["message_count"] = msg_count
         return result
-    message_values = itertools.chain(recent_filter_messages, message_values)
-    # Messages are newest-first. Apply the safety filters as we go and stop
-    # reading this device's history as soon as its newest valid number is found.
+
+    # Messages are newest-first. Apply the safety filters across the complete
+    # 300-message response so number extraction, replacement detection and
+    # text-filter/OTP recency all see the same bounded history.
     scanned_messages = []
-    for message_index, m_val in enumerate(message_values):
+    for message_index, m_val in enumerate(ordered_messages):
         if message_index and message_index % FIREBASE_HISTORY_COOPERATIVE_YIELD_EVERY == 0:
             await asyncio.sleep(0)
         if not isinstance(m_val, dict):
@@ -9045,10 +9058,10 @@ async def inspect_firebase_for_node(
             "dateTime", m_val.get("date", m_val.get("timestamp", "N/A"))))
         if sender_is_operator:
             # Always prefer the newest valid number from a verified operator
-            # sender. Body markers are only a fallback when no such sender
-            # yields a number anywhere in the scanned history.
-            extracted_num, source_sender, source_message, source_timestamp = candidate
-            break
+            # sender. Keep scanning the bounded history for all filters, while
+            # retaining the first (newest) verified operator candidate.
+            if extracted_num is None:
+                extracted_num, source_sender, source_message, source_timestamp = candidate
         if fallback_candidate is None:
             fallback_candidate = candidate
 
@@ -9059,8 +9072,6 @@ async def inspect_firebase_for_node(
         result = scan_diagnostic("no_number", True)
         result["message_count"] = msg_count
         return result
-
-    ordered_messages = scanned_messages
 
     latest_msg_timestamp = "N/A"
     latest_msg_timestamp_ms, latest_msg_body, latest_msg_sender = (
@@ -9083,7 +9094,7 @@ async def inspect_firebase_for_node(
         "otp_timestamp_heap": [],
     }
     text_filter_scan_now_ms = time.time() * 1000
-    for message_index, msg_val in enumerate(ordered_messages):
+    for message_index, msg_val in enumerate(scanned_messages):
         if message_index and message_index % FIREBASE_HISTORY_COOPERATIVE_YIELD_EVERY == 0:
             await asyncio.sleep(0)
         if not isinstance(msg_val, dict):
@@ -9271,11 +9282,6 @@ async def _execute_full_cumulative_scan_unlocked(
     global_concurrency_limit = asyncio.Semaphore(scan_worker_limit)
     device_inspect_limit = asyncio.Semaphore(scan_worker_limit)
 
-    async def wait_for_otp_poll_idle():
-        """Yield a scan window only while the current OTP poll is active."""
-        while sms_checker_lock.locked():
-            await asyncio.sleep(0.05)
-
     async def scan_single_firebase_url(url_clean):
         nonlocal empty_firebases_global
         # Discovery is paused completely during a broadcast. OTP polling uses
@@ -9301,7 +9307,6 @@ async def _execute_full_cumulative_scan_unlocked(
                 "http_requests_by_source", {})
             request_counts["scan.clients"] = request_counts.get("scan.clients", 0) + 1
             try:
-                await wait_for_otp_poll_idle()
                 async with session.get(
                     f"{url_clean}/clients.json",
                     timeout=FIREBASE_CLIENTS_REQUEST_TIMEOUT, ssl=False
@@ -9411,7 +9416,6 @@ async def _execute_full_cumulative_scan_unlocked(
                             (url_clean, str(d_id)) in existing_device_identities):
                         return None
                     async with device_inspect_limit:
-                        await wait_for_otp_poll_idle()
                         last_error = None
                         for attempt in range(FIREBASE_SCAN_RETRY_ATTEMPTS):
                             try:
@@ -9455,10 +9459,9 @@ async def _execute_full_cumulative_scan_unlocked(
                             found_nodes_with_phase.append((fastest_p_idx, node))
                     scan_telemetry_status["live_discovered_nodes"] += sum(
                         1 for node in dev_results if isinstance(node, dict))
-                    # Do not let a long device list monopolize the loop after
-                    # an OTP session starts while this Firebase URL is being
-                    # inspected.  The next batch will resume automatically.
-                    await wait_for_otp_poll_idle()
+                    # Yield between bounded device batches so live Telegram
+                    # updates and OTP polling remain responsive.
+                    await asyncio.sleep(0)
 
             if is_empty:
                 empty_firebases_global.add(url_clean)
