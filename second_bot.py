@@ -1257,17 +1257,14 @@ def build_otp_period_reconciliation_txt(result: Dict[str, Any]) -> str:
 
 
 async def get_user_available_device_pool(user_id: int, server: str) -> List[Dict[str, Any]]:
-    """Exclude every phone already OTP-used or synced to this Telegram user."""
-    used_numbers = await get_user_used_otp_numbers(user_id)
-    synced_numbers = await get_user_seen_devices(user_id)
-    unavailable_numbers = used_numbers | synced_numbers
+    """Return unique live numbers; past use does not permanently consume them."""
     available = []
     seen_numbers = set()
     for item in recent_otp_device_pool(server):
         if not isinstance(item, dict):
             continue
         number = exact_source_clean_number(item.get("sim"))
-        if not number or number in unavailable_numbers or number in seen_numbers:
+        if not number or number in seen_numbers:
             continue
         seen_numbers.add(number)
         available.append(item)
@@ -5403,6 +5400,8 @@ def has_referral_or_successful_deposit(user_id: int) -> bool:
         return False
     users = referral_data.get("users", {})
     user_record = users.get(str(user_id), {}) if isinstance(users, dict) else {}
+    if isinstance(user_record, dict) and user_record.get("access_bot_authorized") is True:
+        return True
     try:
         if int(user_record.get("refs", 0) or 0) > 0:
             return True
@@ -6302,8 +6301,6 @@ async def _refresh_one_user_balance_cache(
     user_key = str(int(user_id))
     try:
         projection = {f"data.users.{user_key}": 1}
-        if refresh_access_state:
-            projection["data.payment_ledger"] = 1
         latest_doc = await col_users.find_one({"_id": "referral_data"}, projection)
         latest_data = latest_doc.get("data", {}) if isinstance(latest_doc, dict) else {}
         latest_users = latest_data.get("users", {}) if isinstance(latest_data, dict) else {}
@@ -6316,12 +6313,17 @@ async def _refresh_one_user_balance_cache(
         if "referral_access_until" in latest_record:
             cached_record["referral_access_until"] = latest_record.get(
                 "referral_access_until")
+        if refresh_access_state:
+            previously_authorized = cached_record.get("access_bot_authorized") is True
+            for field in ("access_bot_authorized_at", "access_time_paused_at"):
+                if field in latest_record:
+                    cached_record[field] = latest_record[field]
+            if previously_authorized or latest_record.get("access_bot_authorized") is True:
+                cached_record["access_bot_authorized"] = True
+            elif "access_bot_authorized" in latest_record:
+                cached_record["access_bot_authorized"] = False
         if isinstance(latest_record.get("balance_ledger"), list):
             cached_record["balance_ledger"] = copy.deepcopy(latest_record["balance_ledger"])
-        if refresh_access_state:
-            latest_ledger = latest_data.get("payment_ledger", {})
-            if isinstance(latest_ledger, dict):
-                referral_data["payment_ledger"] = copy.deepcopy(latest_ledger)
         return balance
     except (TypeError, ValueError, OverflowError):
         return None
@@ -7232,6 +7234,7 @@ async def show_main_menu(update_or_query: Any, context: ContextTypes.DEFAULT_TYP
             return sent is not None
 
     user_current_screen[user_id] = "menu"
+    await _refresh_one_user_balance_cache(user_id, refresh_access_state=True)
     current_bal = get_user_balance(user_id)
     access_time_display = format_referral_access_remaining(user_id) or "0m"
 
@@ -7745,11 +7748,6 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if is_new_user or username_changed or profile_changed:
         asyncio.create_task(
             persist_referral_user_entry(user_str, copy.deepcopy(referral_data["users"][user_str])))
-    # Do not make the user wait for MongoDB before seeing the menu. The local
-    # wallet snapshot is rendered immediately; authoritative balance/access
-    # state is refreshed in the background for subsequent actions.
-    schedule_start_wallet_refresh(context, user_id)
-
     # Retain a referral deep link durably even during maintenance, but defer
     # reward completion until the user can pass the normal menu/join checks.
     if is_maintenance_active() and not is_admin(user_id):
@@ -8041,6 +8039,7 @@ async def balance_command(
         except ValueError:
             pass
 
+    await _refresh_one_user_balance_cache(target_id, refresh_access_state=True)
     current_bal = get_user_balance(target_id)
     user_str = str(target_id)
     refs_count = referral_data.get("users", {}).get(user_str, {}).get("refs", 0)
@@ -14752,39 +14751,25 @@ async def show_multiple_numbers_dashboard(query: Any, user_id: int,
         await safe_query_answer(query, "Number use verify nahi ho saka. Dobara try karein.", show_alert=True)
         return
     if not server_pool:
-        await safe_query_answer(query, "Aapko OTP mil chuke numbers repeat nahi honge; is server par ab koi unused number nahi hai.", show_alert=True)
+        await safe_query_answer(query, "Is server par abhi koi active number nahi hai.", show_alert=True)
         return
-    seen_for_user = await get_user_seen_devices(user_id)
-
     multiple_number_limit = (
         PREMIUM_MULTIPLE_NUMBER_MODE_LIMIT if is_premium(user_id)
         else MULTIPLE_NUMBER_MODE_LIMIT
     )
     unreserved_pool = await get_unreserved_session_devices(user_id, server_pool)
-    unseen_items = [
-        item for item in unreserved_pool
-        if exact_source_clean_number(item.get("sim")) not in seen_for_user
-    ]
-    if not unseen_items:
+    if not unreserved_pool:
         await safe_query_answer(
-            query,
-            "Aap is server ke saare unique numbers sync kar chuke hain. Naye scan numbers aane par dobara try karein.",
-            show_alert=True)
+            query, session_allocation_message("number_in_use"), show_alert=True)
         return
     selected_items = random.sample(
-        unseen_items, min(multiple_number_limit, len(unseen_items)))
+        unreserved_pool, min(multiple_number_limit, len(unreserved_pool)))
     allocation_ok, allocation_reason = await reserve_session_devices(
         user_id, selected_items, allow_existing_session=allow_existing_session)
     if not allocation_ok:
         await safe_query_answer(
             query, session_allocation_message(allocation_reason), show_alert=True)
         return
-    for item in selected_items:
-        if not await mark_user_device_seen(user_id, item):
-            await safe_query_answer(
-                query, "Ek number abhi kisi aur request mein sync ho gaya. Dobara try karein.",
-                show_alert=True)
-            return
     if allow_existing_session:
         previous_sms_token = active_user_session_sms_token(user_id)
         if previous_sms_token:
@@ -14976,30 +14961,13 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
             await safe_query_answer(
                 query, session_allocation_message("number_in_use"), show_alert=True)
             return
-        seen_numbers = await get_user_seen_devices(user_id)
-        unseen_items = [
-            candidate for candidate in unreserved_pool
-            if exact_source_clean_number(candidate.get("sim")) not in seen_numbers
-        ]
-        if not unseen_items:
-            await safe_query_answer(
-                query,
-                "Aap is server ke saare unique numbers sync kar chuke hain. Naye scan numbers aane par dobara try karein.",
-                show_alert=True)
-            return
-        # Each candidate is sampled randomly and permanently consumed per user.
-        item = random.choice(unseen_items)
+        item = random.choice(unreserved_pool)
     if not preserve_current:
         allocation_ok, allocation_reason = await reserve_session_devices(
             user_id, [item], allow_existing_session=allow_existing_session)
         if not allocation_ok:
             await safe_query_answer(
                 query, session_allocation_message(allocation_reason), show_alert=True)
-            return
-        if not await mark_user_device_seen(user_id, item):
-            await safe_query_answer(
-                query, "Yeh number pehle hi sync ho chuka hai. Dobara Next dabayein.",
-                show_alert=True)
             return
         if allow_existing_session:
             previous_sms_token = active_user_session_sms_token(user_id)
@@ -18462,6 +18430,8 @@ async def button_handler(
 
     user_id = query.from_user.id
     chat = update.effective_chat
+    if (chat is None or chat.type == "private") and data != "main_menu":
+        await _refresh_one_user_balance_cache(user_id, refresh_access_state=True)
     if (payment_callback and chat is not None
             and chat.type != "private"):
         try:
@@ -18988,7 +18958,7 @@ async def button_handler(
                 await safe_query_answer(query, "Number use verify nahi ho saka. Dobara try karein.", show_alert=True)
                 return
             if not server_pool:
-                await safe_query_answer(query, "Aapko OTP mil chuke numbers repeat nahi honge; is server par ab koi unused number nahi hai.", show_alert=True)
+                await safe_query_answer(query, "Is server par abhi koi active number nahi hai.", show_alert=True)
                 return
             items_per_page = 6
             total_pages = max(1, (len(server_pool) + items_per_page - 1) // items_per_page)
@@ -21572,7 +21542,7 @@ async def button_handler(
             return
         if not server_pool:
             try:
-                await safe_query_answer(query, "Aapko OTP mil chuke numbers repeat nahi honge; is server par ab koi unused number nahi hai.", show_alert=True)
+                await safe_query_answer(query, "Is server par abhi koi active number nahi hai.", show_alert=True)
             except Exception:
                 pass
             return
@@ -21600,7 +21570,7 @@ async def button_handler(
 
         if not server_pool:
             try:
-                await safe_query_answer(query, "Aapko OTP mil chuke numbers repeat nahi honge; is server par ab koi unused number nahi hai.", show_alert=True)
+                await safe_query_answer(query, "Is server par abhi koi active number nahi hai.", show_alert=True)
             except Exception:
                 pass
             return
@@ -22752,15 +22722,9 @@ async def has_access_bot_purchase(user_id: int) -> bool:
     """Check the shared MongoDB user marker or legacy Access Bot ledger entry."""
     now = time.monotonic()
     cached = _access_bot_auth_cache.get(int(user_id))
-    if cached and now - cached[1] < (300 if cached[0] else 15):
-        return cached[0]
+    if cached and cached[0] and now - cached[1] < 300:
+        return True
     user_key = str(int(user_id))
-    loaded_users = referral_data.get("users", {}) if isinstance(referral_data, dict) else {}
-    loaded_record = loaded_users.get(user_key) if isinstance(loaded_users, dict) else None
-    if isinstance(loaded_record, dict) and "access_bot_authorized" in loaded_record:
-        allowed = bool(loaded_record.get("access_bot_authorized"))
-        _access_bot_auth_cache[int(user_id)] = (allowed, now)
-        return allowed
     try:
         doc = await col_users.find_one(
             {"_id": "referral_data"},
@@ -22792,11 +22756,14 @@ async def has_access_bot_purchase(user_id: int) -> bool:
                           "access_time_paused_at"):
                 if field in user_record:
                     cached_user[field] = user_record[field]
-        _access_bot_auth_cache[int(user_id)] = (allowed, now)
+        if allowed:
+            _access_bot_auth_cache[int(user_id)] = (True, now)
+        else:
+            _access_bot_auth_cache.pop(int(user_id), None)
         return allowed
     except Exception as exc:
         logger.warning("Access purchase authorization check failed (%s)", type(exc).__name__)
-        _access_bot_auth_cache[int(user_id)] = (False, now)
+        _access_bot_auth_cache.pop(int(user_id), None)
         return False
 
 
