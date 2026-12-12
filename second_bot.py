@@ -281,7 +281,7 @@ FIREBASE_LAST_SEEN_MIN_AGE_MS = 48 * 60 * 60 * 1000
 # Poll only after the previous cycle completes. Keep a short gap between
 # completed cycles while the single-cycle lock prevents overlapping requests.
 OTP_POLL_INTERVAL_SECONDS = _bounded_env_float(
-    "OTP_POLL_INTERVAL_SECONDS", 0.20, 0.05, 60.0)
+    "OTP_POLL_INTERVAL_SECONDS", 0.50, 0.50, 60.0)
 OTP_POLL_CACHE_TTL_SECONDS = _bounded_env_float(
     "OTP_POLL_CACHE_TTL_SECONDS", 0.25, 0.0, 60.0)
 OTP_POLL_REQUEST_TIMEOUT_SECONDS = 1.0
@@ -1356,6 +1356,10 @@ async def resume_active_session_dashboard(
         user_selection_mode.get(user_id) == "multiple"
         or user_multiple_numbers.get(user_id))
     if is_multiple:
+        if not can_use_multiple_number_mode(user_id):
+            await cancel_user_active_session(context, user_id, clear_messages=False)
+            await render_no_active_session(query)
+            return False
         await show_active_multiple_session_dashboard(query, user_id)
     else:
         active_position = user_active_index.get(user_id)
@@ -2452,6 +2456,9 @@ session_allocation_lock = asyncio.Lock()
 # larger 10-number option.
 MULTIPLE_NUMBER_MODE_LIMIT = 5
 PREMIUM_MULTIPLE_NUMBER_MODE_LIMIT = 10
+# Multi-number mode is an operator-only control. Regular users get one number
+# per session, which prevents a single request from opening 5-10 live feeds.
+MULTIPLE_NUMBER_MODE_ADMIN_ONLY = True
 user_session_expiry: Dict[int, float] = {}
 zero_balance_notified_users: set = set()
 user_sent_msg_ids: Dict[int, List[int]] = {}
@@ -3031,6 +3038,11 @@ async def close_http_session() -> None:
 
 def is_admin(user_id: int) -> bool:
     return user_id == OWNER_ID or user_id in admin_users
+
+
+def can_use_multiple_number_mode(user_id: int) -> bool:
+    """Allow multi-number sessions only to operators when the feature is restricted."""
+    return not MULTIPLE_NUMBER_MODE_ADMIN_ONLY or is_admin(int(user_id))
 
 
 def is_premium(user_id: int) -> bool:
@@ -14764,6 +14776,11 @@ async def show_multiple_numbers_dashboard(query: Any, user_id: int,
                                           srv_name: str,
                                           allow_existing_session: bool = False) -> None:
     """Start a bounded multi-number session whose devices are all OTP-polled."""
+    if not can_use_multiple_number_mode(user_id):
+        await safe_query_answer(
+            query, "Multiple number mode sirf owner/admin ke liye available hai.",
+            show_alert=True)
+        return
     if not can_use_paid_service(user_id):
         lock_text, lock_markup = build_access_locked_prompt()
         await safe_edit_message_html(query, lock_text, lock_markup)
@@ -19044,11 +19061,19 @@ async def button_handler(
             return
 
         keyboard = [
-            [InlineKeyboardButton(btn_fancy(title_case("Single Number")), callback_data=f"app_mode_single_{app_name}_{srv_name}")],
-            [InlineKeyboardButton(btn_fancy(title_case("Multiple Number (Grid)")), callback_data=f"app_mode_grid_{app_name}_{srv_name}")],
-            [InlineKeyboardButton(btn_fancy(title_case("Multiple Number (10)")), callback_data=f"app_mode_multiple_{app_name}_{srv_name}")],
-            [InlineKeyboardButton(btn_fancy(title_case("Back")), callback_data=f"select_app_{app_name}")],
+            [InlineKeyboardButton(
+                btn_fancy(title_case("Single Number")),
+                callback_data=f"app_mode_single_{app_name}_{srv_name}")],
+            [InlineKeyboardButton(
+                btn_fancy(title_case("Choose Number (Grid)")),
+                callback_data=f"app_mode_grid_{app_name}_{srv_name}")],
         ]
+        if can_use_multiple_number_mode(user_id):
+            keyboard.append([InlineKeyboardButton(
+                btn_fancy(title_case("Multiple Number (10)")),
+                callback_data=f"app_mode_multiple_{app_name}_{srv_name}")])
+        keyboard.append([InlineKeyboardButton(
+            btn_fancy(title_case("Back")), callback_data=f"select_app_{app_name}")])
         mode_prompt = (
             '<tg-emoji emoji-id="6066881823768583619">☑️</tg-emoji> '
             f'<b>{fancy("Selected App:")} {html.escape(str(app_name))}</b>\n\n'
@@ -21535,10 +21560,14 @@ async def button_handler(
 
         keyboard = [
             [InlineKeyboardButton(btn_fancy(title_case("Single Number")), callback_data=f"mode_single_{srv_name}")],
-            [InlineKeyboardButton(btn_fancy(title_case("Multiple Number (Grid)")), callback_data=f"grid_page_{srv_name}_0")],
-            [InlineKeyboardButton(btn_fancy(title_case("Multiple Number (10)")), callback_data=f"mode_multiple_{srv_name}")],
-            [InlineKeyboardButton(btn_fancy(title_case("Back To Servers")), callback_data="server_menu")]
+            [InlineKeyboardButton(btn_fancy(title_case("Choose Number (Grid)")), callback_data=f"grid_page_{srv_name}_0")],
         ]
+        if can_use_multiple_number_mode(user_id):
+            keyboard.append([InlineKeyboardButton(
+                btn_fancy(title_case("Multiple Number (10)")),
+                callback_data=f"mode_multiple_{srv_name}")])
+        keyboard.append([InlineKeyboardButton(
+            btn_fancy(title_case("Back To Servers")), callback_data="server_menu")])
         text_content = (
             f'<tg-emoji emoji-id="6260359706632525394">🔔</tg-emoji> '
             f'<b>{html.escape(str(srv_name))}</b>\n\n'
@@ -21551,6 +21580,11 @@ async def button_handler(
             query, text_content, InlineKeyboardMarkup(keyboard), parse_mode="HTML")
 
     elif data.startswith("mode_multiple_"):
+        if not can_use_multiple_number_mode(user_id):
+            await safe_query_answer(
+                query, "Multiple number mode sirf owner/admin ke liye available hai.",
+                show_alert=True)
+            return
         if not can_use_paid_service(user_id):
             lock_text, lock_markup = build_access_locked_prompt()
             await safe_edit_message_html(query, lock_text, lock_markup)
@@ -21683,6 +21717,11 @@ async def button_handler(
         return
 
     elif data == "multiple_next":
+        if not can_use_multiple_number_mode(user_id):
+            await safe_query_answer(
+                query, "Multiple number mode sirf owner/admin ke liye available hai.",
+                show_alert=True)
+            return
         if not can_use_paid_service(user_id):
             lock_text, lock_markup = build_access_locked_prompt()
             await safe_edit_message_html(query, lock_text, lock_markup)
