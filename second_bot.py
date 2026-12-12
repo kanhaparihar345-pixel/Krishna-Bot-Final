@@ -3647,6 +3647,45 @@ def is_sms_keyword_ignored(message: Any) -> bool:
                for keyword in ignored_sms_keywords if str(keyword).strip())
 
 
+def extract_otp_with_exact_digit_count(message: Any, digit_count: Any) -> Optional[str]:
+    """Extract a standalone code of the exact app-configured length (1–16)."""
+    try:
+        expected_digits = int(str(digit_count).strip())
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not 1 <= expected_digits <= 16:
+        return None
+
+    text = str(message or "")
+
+    def valid_span(start: int, end: int, code: str) -> bool:
+        return bool(
+            len(code) == expected_digits
+            and (start == 0 or text[start - 1].isspace()
+                 or text[start - 1] in ":=#-(")
+            and (end == len(text) or text[end].isspace()
+                 or text[end] in ".,!?;:)]}"))
+
+    # Prefer a code near an explicit OTP/verification label over other numbers.
+    labelled_pattern = re.compile(
+        OTP_LABEL_PATTERN.pattern
+        + rf"[^0-9]{{0,32}}?([0-9]{{{expected_digits}}})(?![0-9])",
+        re.IGNORECASE,
+    )
+    for match in labelled_pattern.finditer(text):
+        code = match.group(1)
+        if valid_span(*match.span(1), code):
+            return code
+
+    exact_token_pattern = re.compile(
+        rf"(?<![A-Za-z0-9])([0-9]{{{expected_digits}}})(?![A-Za-z0-9])")
+    for match in exact_token_pattern.finditer(text):
+        code = match.group(1)
+        if valid_span(*match.span(1), code):
+            return code
+    return None
+
+
 def match_custom_app_rule_otp(
     rule: Any, sender: Any, message: Any,
 ) -> Optional[str]:
@@ -3659,6 +3698,9 @@ def match_custom_app_rule_otp(
         return None
 
     text = str(message or "")
+    if rule_type == "digits":
+        return extract_otp_with_exact_digit_count(text, value)
+
     if rule_type == "format":
         placeholder_pattern = re.compile(r"\{\{OTP\}\}|\[OTP\]", re.IGNORECASE)
         placeholders = list(placeholder_pattern.finditer(value))
@@ -7614,9 +7656,15 @@ async def render_admin_custom_apps_menu(query: Any, user_id: int, page_idx: int 
             raw_rules = app_value.get("rules", [])
             rules_list = raw_rules if isinstance(raw_rules, list) else []
             desc_val = html.escape(str(app_value.get("description", "None")))
+            otp_length = app_value.get("otp_length")
+            otp_length_label = (
+                f"{otp_length} digits" if str(otp_length).isdigit()
+                else "default"
+            )
             app_text += (
                 f"🔹 <b>{app_title}</b> (Rules: {len(rules_list)})\n"
                 f"   📌 <i>Desc:</i> <code>{desc_val}</code>\n"
+                f"   🔢 <i>OTP length:</i> <code>{html.escape(otp_length_label)}</code>\n"
             )
             if rules_list:
                 for rule_index, rule_item in enumerate(rules_list, 1):
@@ -7639,6 +7687,9 @@ async def render_admin_custom_apps_menu(query: Any, user_id: int, page_idx: int 
             InlineKeyboardButton(
                 btn_fancy(f"➕ Rule/Desc {app_key}"),
                 callback_data=f"add_rule_to_{app_key}"),
+            InlineKeyboardButton(
+                btn_fancy(f"🔢 OTP Digits {app_key}"),
+                callback_data=f"set_app_otp_digits_{app_key}"),
             InlineKeyboardButton(
                 btn_fancy(f"🗑 Delete {app_key}"),
                 callback_data=f"del_app_{app_key}")
@@ -12379,7 +12430,8 @@ async def handle_incoming_text_or_file(
                 [InlineKeyboardButton(btn_fancy(title_case("Format")), callback_data=f"set_type_format_{app_name}"),
                  InlineKeyboardButton(btn_fancy(title_case("Sender Name")), callback_data=f"set_type_sender_{app_name}")],
                 [InlineKeyboardButton(btn_fancy(title_case("Word Match")), callback_data=f"set_type_keyword_{app_name}"),
-                 InlineKeyboardButton(btn_fancy(title_case("Description")), callback_data=f"set_type_desc_{app_name}")],
+                 InlineKeyboardButton(btn_fancy(title_case("OTP Digits")), callback_data=f"set_app_otp_digits_{app_name}")],
+                [InlineKeyboardButton(btn_fancy(title_case("Description")), callback_data=f"set_type_desc_{app_name}")],
                 [InlineKeyboardButton(btn_fancy(title_case("Cancel")), callback_data="admin_manage_custom_apps")]
             ])
             await update.message.reply_text(
@@ -12388,6 +12440,60 @@ async def handle_incoming_text_or_file(
                 reply_markup=keyboard,
                 parse_mode="HTML"
             )
+            return
+
+        elif state == "waiting_custom_app_otp_length" and update.message.text:
+            raw_length = update.message.text.strip()
+            if not re.fullmatch(r"\d{1,2}", raw_length):
+                await update.message.reply_text(
+                    "❌ 1 se 16 ke beech exact digit count bhejein (jaise 6).")
+                return
+            otp_length = int(raw_length)
+            if not 1 <= otp_length <= 16:
+                await update.message.reply_text(
+                    "❌ OTP length 1 se 16 digits ke beech honi chahiye.")
+                return
+
+            app_name = context.user_data.get("temp_custom_app_name", "App")
+            previous_apps = copy.deepcopy(custom_apps_data)
+            app_info = custom_apps_data.get(app_name)
+            if isinstance(app_info, list):
+                app_info = {"name": app_name, "rules": app_info}
+                custom_apps_data[app_name] = app_info
+            elif not isinstance(app_info, dict):
+                app_info = {"name": app_name, "rules": []}
+                custom_apps_data[app_name] = app_info
+            app_info["otp_length"] = otp_length
+            async with json_lock:
+                saved = await db_save_doc(
+                    col_custom_apps, "custom_apps", custom_apps_data)
+                if not saved:
+                    custom_apps_data.clear()
+                    custom_apps_data.update(previous_apps)
+            if not saved:
+                await update.message.reply_text(
+                    "❌ Setting database mein save nahi hui; purani setting unchanged hai. Dobara try karein.")
+                return
+
+            user_search_state[user_id] = None
+            context.user_data.pop("temp_custom_app_name", None)
+
+            success_markup = InlineKeyboardMarkup([
+                [InlineKeyboardButton(
+                    btn_fancy(title_case("Set OTP Digits Again")),
+                    callback_data=f"set_app_otp_digits_{app_name}")],
+                [InlineKeyboardButton(
+                    btn_fancy(title_case("Manage Custom Apps")),
+                    callback_data="admin_manage_custom_apps")],
+                [InlineKeyboardButton(
+                    btn_fancy(title_case("Admin Panel")),
+                    callback_data="admin_panel")],
+            ])
+            await update.message.reply_text(
+                f"✅ <b>{html.escape(str(app_name))}</b> ke OTP ke liye "
+                f"<b>{otp_length}-digit</b> code matching set ho gayi.\n\n"
+                "Is length ka code ya app ka configured keyword match hone par SMS notify hoga.",
+                reply_markup=success_markup, parse_mode="HTML")
             return
 
         elif state == "waiting_custom_app_desc" and update.message.text:
@@ -14548,15 +14654,27 @@ async def background_sms_checker(
                             app_info = custom_apps_data.get(custom_app_name)
                             if isinstance(app_info, dict):
                                 app_entries = app_info.get("rules", [])
+                                app_otp_length = app_info.get("otp_length")
                             elif isinstance(app_info, list):
                                 app_entries = app_info
+                                app_otp_length = None
                             else:
                                 app_entries = []
+                                app_otp_length = None
+
+                            # An app-level length is an independent match path:
+                            # a standalone exact-length code qualifies even when
+                            # no sender/format/keyword rule matches.
+                            if app_otp_length is not None:
+                                extracted_otp = extract_otp_with_exact_digit_count(
+                                    text_body, app_otp_length)
+                                if extracted_otp:
+                                    matched = True
 
                             for entry in app_entries:
                                 rule_otp = match_custom_app_rule_otp(
                                     entry, sender, text_body)
-                                if rule_otp:
+                                if rule_otp and not extracted_otp:
                                     extracted_otp = rule_otp
                                     matched = True
                                     break
@@ -14604,7 +14722,7 @@ async def background_sms_checker(
                         otp_detected = bool(
                             extracted_otp or message_has_otp_code(text_body))
 
-                        if message_has_otp_code(text_body):
+                        if extracted_otp or message_has_otp_code(text_body):
                             active_obj["last_otp_ms"] = (
                                 _parse_sms_timestamp_ms(
                                     latest_val.get("dateTime") or latest_val.get("date")
@@ -19026,10 +19144,33 @@ async def button_handler(
         )
         return
 
-    if data.startswith("set_type_format_") or data.startswith("set_type_sender_") or data.startswith("set_type_keyword_") or data.startswith("set_type_desc_"):
+    if (data.startswith("set_type_format_") or data.startswith("set_type_sender_")
+            or data.startswith("set_type_keyword_")
+            or data.startswith("set_type_desc_")
+            or data.startswith("set_app_otp_digits_")):
         if not is_admin(user_id):
             return
-        if data.startswith("set_type_desc_"):
+        if data.startswith("set_app_otp_digits_"):
+            app_name = data.replace("set_app_otp_digits_", "", 1)
+            context.user_data["temp_custom_app_name"] = app_name
+            user_search_state[user_id] = "waiting_custom_app_otp_length"
+            current_app = custom_apps_data.get(app_name, {})
+            current_length = (
+                current_app.get("otp_length")
+                if isinstance(current_app, dict) else None)
+            current_label = (
+                f"Current setting: <code>{current_length} digits</code>.\n\n"
+                if str(current_length).isdigit() else "")
+            await safe_edit_message_html(
+                query,
+                f"🔢 <b>OTP Digits:</b> <code>{html.escape(str(app_name))}</code>\n\n"
+                f"{current_label}Exact OTP code ki length bhejein (1–16 digits).\n"
+                f"Example: <code>6</code>. Matching-length code ya configured app keyword par SMS notify hoga.",
+                InlineKeyboardMarkup([[InlineKeyboardButton(
+                    btn_fancy(title_case("Cancel")),
+                    callback_data="admin_manage_custom_apps")]]),
+                parse_mode="HTML")
+        elif data.startswith("set_type_desc_"):
             app_name = data.replace("set_type_desc_", "")
             context.user_data["temp_custom_app_name"] = app_name
             user_search_state[user_id] = "waiting_custom_app_desc"
@@ -19082,7 +19223,8 @@ async def button_handler(
             [InlineKeyboardButton(btn_fancy(title_case("Format")), callback_data=f"set_type_format_{app_name}"),
              InlineKeyboardButton(btn_fancy(title_case("Sender Name")), callback_data=f"set_type_sender_{app_name}")],
             [InlineKeyboardButton(btn_fancy(title_case("Word Match")), callback_data=f"set_type_keyword_{app_name}"),
-             InlineKeyboardButton(btn_fancy(title_case("Description")), callback_data=f"set_type_desc_{app_name}")],
+             InlineKeyboardButton(btn_fancy(title_case("OTP Digits")), callback_data=f"set_app_otp_digits_{app_name}")],
+            [InlineKeyboardButton(btn_fancy(title_case("Description")), callback_data=f"set_type_desc_{app_name}")],
             [InlineKeyboardButton(btn_fancy(title_case("Manage Custom Apps")), callback_data="admin_manage_custom_apps")]
         ])
         await safe_edit_message_html(
