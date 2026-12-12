@@ -1336,6 +1336,43 @@ def has_active_user_session(user_id: int) -> bool:
         user_active_number.get(user_id) or user_multiple_numbers.get(user_id)))
 
 
+async def resume_active_session_dashboard(
+    query: Any, context: Any, user_id: int,
+) -> bool:
+    """Reopen the current session without allocating or charging again."""
+    if not has_active_user_session(user_id):
+        return False
+
+    is_multiple = bool(
+        user_selection_mode.get(user_id) == "multiple"
+        or user_multiple_numbers.get(user_id))
+    if is_multiple:
+        await show_active_multiple_session_dashboard(query, user_id)
+    else:
+        active_position = user_active_index.get(user_id)
+        active_obj = user_active_number.get(user_id)
+        if not active_obj or not active_position:
+            return False
+        srv_name, idx = active_position
+        await show_device_dashboard(
+            query, user_id, srv_name, idx,
+            return_to_grid=user_selection_mode.get(user_id) == "grid",
+            page_idx=user_grid_page.get(user_id, 0),
+            preserve_current=True, context=context)
+
+    # A user explicitly asking to resume/Get OTP should not wait for the
+    # next continuous scheduler tick. Single sessions already get this
+    # priority poll from show_device_dashboard; schedule it here for the
+    # multiple-number dashboard as well.
+    if is_multiple and context is not None:
+        create_background_task(
+            context,
+            background_sms_checker(context, only_user_id=user_id),
+            name=f"priority-resume-otp-poll-{user_id}",
+        )
+    return True
+
+
 async def cancel_user_active_session(
     context: Any, user_id: int, clear_messages: bool = True,
 ) -> bool:
@@ -18738,6 +18775,8 @@ async def button_handler(
         return
 
     elif data in {"apps_otp_menu", "yono_category_menu"}:
+        if await resume_active_session_dashboard(query, context, user_id):
+            return
         user_custom_app_session.pop(user_id, None)
         user_current_screen[user_id] = "other"
         await render_apps_otp_menu(query, context, user_id, page_idx=0)
@@ -21394,23 +21433,8 @@ async def button_handler(
 
 
     elif data == "active_session":
-        if not has_active_user_session(user_id):
+        if not await resume_active_session_dashboard(query, context, user_id):
             await render_no_active_session(query)
-            return
-        if user_selection_mode.get(user_id) == "multiple" or user_multiple_numbers.get(user_id):
-            await show_active_multiple_session_dashboard(query, user_id)
-        else:
-            active_position = user_active_index.get(user_id)
-            active_obj = user_active_number.get(user_id)
-            if not active_obj or not active_position:
-                await render_no_active_session(query)
-                return
-            srv_name, idx = active_position
-            await show_device_dashboard(
-                query, user_id, srv_name, idx,
-                return_to_grid=user_selection_mode.get(user_id) == "grid",
-                page_idx=user_grid_page.get(user_id, 0),
-                preserve_current=True, context=context)
         return
 
     elif data == "cancel_active_session":
@@ -21421,6 +21445,8 @@ async def button_handler(
         return
 
     elif data == "server_menu":
+        if await resume_active_session_dashboard(query, context, user_id):
+            return
         current_bal = get_user_balance(user_id)
         if not can_use_paid_service(user_id):
             lock_text, lock_markup = build_access_locked_prompt()
