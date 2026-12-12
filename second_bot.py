@@ -15260,12 +15260,12 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
     latest_history_loaded = False
     if fast_response:
         if new_otp_baseline:
-            # Next Number deliberately skips the blocking history read. Do
-            # not defer baseline creation to the first poll: that first live
-            # snapshot may already contain the OTP that arrived just after
-            # selection, and treating it as baseline silently loses delivery.
-            # The candidate pass still applies the session-start timestamp
-            # filter, so older timestamped SMS remain excluded.
+            # Latency-sensitive selections skip the blocking history read.
+            # Do not defer baseline creation to the first poll: that snapshot
+            # may already contain the OTP that arrived just after selection,
+            # and treating it as baseline silently loses delivery. The
+            # candidate pass still applies the session-start timestamp filter,
+            # so older timestamped SMS remain excluded.
             otp_session_baseline_pending.discard(otp_cache_key)
     else:
         try:
@@ -19187,7 +19187,7 @@ async def button_handler(
             await show_device_dashboard(
                 query, user_id, srv_name,
                 random.randint(0, len(server_pool) - 1), return_to_grid=False,
-                context=context)
+                context=context, fast_response=True)
         elif mode == "grid":
             try:
                 server_pool = await get_user_available_device_pool(user_id, srv_name)
@@ -21805,7 +21805,7 @@ async def button_handler(
 
         await show_device_dashboard(
             query, user_id, srv_name, random.randint(0, len(server_pool) - 1),
-            return_to_grid=False, context=context)
+            return_to_grid=False, context=context, fast_response=True)
 
     elif data.startswith("grid_page_"):
         if not can_use_paid_service(user_id):
@@ -21901,7 +21901,7 @@ async def button_handler(
         await show_device_dashboard(
             query, user_id, srv_name, global_idx,
             return_to_grid=True, page_idx=page_idx, selected_idx=global_idx,
-            context=context)
+            context=context, fast_response=True)
 
     elif data == "noop":
         return
