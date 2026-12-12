@@ -224,6 +224,7 @@ col_user_otp_number_usage = db["user_otp_number_usage"]
 col_user_synced_numbers = db["user_synced_numbers"]
 col_user_pinned_apps = db["user_pinned_apps"]
 col_locked_otp_numbers = db["locked_otp_numbers"]
+col_otp_notification_outbox = db["otp_notification_outbox"]
 
 BOT_USERNAME = os.getenv("BOT_USERNAME", "KrishnnnaaOtpBot")
 OTP_RECONCILIATION_VERSION = "otp_number_charge_v1"
@@ -540,17 +541,34 @@ def log_error_metric(err_msg: str) -> None:
         metrics_telemetry["recent_errors"].pop(0)
 
 
-def log_sms_skip_once(cache_key: str, message_key: str, reason: str) -> None:
-    """Print one actionable reason for each session/message skip, not every poll."""
+def log_sms_skip_once(cache_key: str, message_key: str, reason: str,
+                      entry: Any = None) -> None:
+    """Log one actionable decision per Firebase row and reason.
+
+    The previous logger used the literal ``session-baseline`` as the message
+    key for every timestamp decision, so after the first row it hid all other
+    skipped rows. Keep de-duplication across poll cycles, but always identify
+    the actual Firebase key and include enough payload metadata to diagnose a
+    parser/baseline/filter decision from logs alone.
+    """
     log_key = (str(cache_key), str(message_key), str(reason))
     if log_key in sms_skip_log_seen:
         return
     if len(sms_skip_log_seen) >= 10_000:
         sms_skip_log_seen.clear()
     sms_skip_log_seen.add(log_key)
+    if isinstance(entry, dict):
+        body = firebase_message_text(entry).replace("\n", " ")[:240]
+        sender = firebase_message_sender(entry)[:120]
+        stamp = str(entry.get("dateTime") or entry.get("date")
+                    or entry.get("timestamp") or "")[:80]
+    else:
+        body, sender, stamp = "", "", ""
     logger.warning(
-        "SMS not notified: session=%s message=%s reason=%s",
-        str(cache_key)[:80], str(message_key)[:80], str(reason)[:240])
+        "SMS not notified: session=%s firebase_key=%s reason=%s "
+        "sender=%r timestamp=%r body=%r",
+        str(cache_key)[:120], str(message_key)[:160], str(reason)[:240],
+        sender, stamp, body)
 
 
 def log_firebase_feed_failure_once(session_key: str) -> None:
@@ -624,6 +642,9 @@ broadcast_send_semaphore = asyncio.Semaphore(BROADCAST_MAX_CONCURRENCY)
 # Telegram flood-control sleeps inside the global SMS poll cycle.
 otp_dm_send_semaphore = asyncio.Semaphore(32)
 otp_dm_retry_after_until: Dict[str, float] = {}
+# Two overlapping poll paths can observe the same Firebase row. Keep the lock
+# keyed by the durable event so separate OTPs for one user remain concurrent.
+otp_delivery_locks: Dict[str, asyncio.Lock] = {}
 broadcast_rate_lock = asyncio.Lock()
 broadcast_active = False
 broadcast_next_send_at = 0.0
@@ -783,6 +804,9 @@ async def ensure_performance_indexes() -> None:
             "user_id", name="user_id_lookup")
         await col_user_synced_numbers.create_index(
             "user_id", name="synced_user_id_lookup")
+        await col_otp_notification_outbox.create_index(
+            [("status", 1), ("created_at", 1)],
+            name="otp_notification_pending_lookup")
     except Exception as exc:
         logger.warning("Performance index setup skipped (%s)", type(exc).__name__)
 
@@ -4163,6 +4187,14 @@ def _collect_pending_session_candidates(
     candidates = []
     latest_limit_candidate = None
     for order, (key, entry) in enumerate(entries):
+        logger.info(
+            "OTP node row inspected: session=%s firebase_key=%s sender=%r "
+            "timestamp=%r body=%r",
+            str(cache_key)[:120], str(key)[:160],
+            firebase_message_sender(entry)[:120],
+            str(entry.get("dateTime") or entry.get("date")
+                or entry.get("timestamp") or "")[:80],
+            firebase_message_text(entry).replace("\n", " ")[:240])
         limit_stamp_ms = _parse_sms_timestamp_ms(
             entry.get("dateTime", entry.get("date")))
         if (limit_stamp_ms is not None
@@ -4186,23 +4218,35 @@ def _collect_pending_session_candidates(
         # the row cannot be a post-session arrival.
         if fingerprint in baseline_fingerprint_values and not is_since_session:
             log_sms_skip_once(
-                cache_key, "session-baseline",
-                "pre_session_message_matches_existing_baseline")
+                cache_key, key,
+                "pre_session_message_matches_existing_baseline", entry)
             continue
         if started_ms is not None and not is_since_session:
-            log_sms_skip_once(
-                cache_key, "session-baseline",
-                "message_timestamp_predates_session_start")
-            continue
+            # Some nodes keep the handset's original SMS timestamp while
+            # appending a brand-new Firebase row. A new, unprocessed key is a
+            # stronger arrival signal than that stale clock, so do not lose an
+            # OTP merely because its displayed timestamp is older than the
+            # Telegram session start.
+            logger.info(
+                "SMS candidate accepted despite stale device timestamp: "
+                "session=%s firebase_key=%s timestamp=%r",
+                str(cache_key)[:120], str(key)[:160],
+                str(raw_timestamp)[:80])
         body = firebase_message_text(entry)
         if not str(body or "").strip():
             processed.add(message_token)
-            log_sms_skip_once(cache_key, key, "firebase_message_body_empty_or_unsupported")
+            log_sms_skip_once(cache_key, key,
+                              "firebase_message_body_empty_or_unsupported", entry)
             continue
         # Unknown timestamps are ordered after timestamped candidates but
         # remain eligible when their Firebase key is new.
         sort_stamp = stamp_ms if stamp_ms is not None else float("inf")
         candidates.append((sort_stamp, order, key, entry))
+        logger.info(
+            "OTP node row accepted as pending candidate: session=%s "
+            "firebase_key=%s stale_timestamp=%s",
+            str(cache_key)[:120], str(key)[:160],
+            bool(started_ms is not None and not is_since_session))
     latest_limit_timestamp = (
         _verified_sms_limit_timestamp(
             latest_limit_candidate[2], latest_limit_candidate[0])
@@ -4444,23 +4488,103 @@ async def deliver_otp_notifications(
     bot: Any, user_id: int, private_text: str, delivery_key: str,
     session_token: Optional[str] = None,
 ) -> bool:
-    """Deliver OTP notifications only to the user's private Telegram DM."""
-    state = otp_notification_delivery_state.setdefault(
-        delivery_key, {"dm": False})
-    if state.get("dm", False):
+    """Deliver a private OTP DM with at-least-once retry semantics.
+
+    Firebase polling can overlap during fast number switching, and Telegram can
+    reject a send temporarily with flood control or a network error. The old
+    in-memory flag did not survive either overlap or a process restart. Store a
+    pending outbox row before the request, and only let the poller advance its
+    Firebase cursor after this function returns ``True``.
+    """
+    lock = otp_delivery_locks.setdefault(delivery_key, asyncio.Lock())
+    async with lock:
+        state = otp_notification_delivery_state.setdefault(
+            delivery_key, {"dm": False})
+        if state.get("dm", False):
+            otp_notification_delivery_state.pop(delivery_key, None)
+            return True
+        try:
+            outbox_row = await col_otp_notification_outbox.find_one(
+                {"_id": delivery_key}, {"status": 1})
+            if isinstance(outbox_row, dict) and outbox_row.get("status") == "delivered":
+                otp_notification_delivery_state.pop(delivery_key, None)
+                otp_delivery_locks.pop(delivery_key, None)
+                return True
+        except Exception as exc:
+            logger.warning("OTP outbox status read failed for %s (%s)",
+                           delivery_key[:80], type(exc).__name__)
+
+        try:
+            await col_otp_notification_outbox.update_one(
+                {"_id": delivery_key},
+                {"$setOnInsert": {
+                    "_id": delivery_key,
+                    "user_id": int(user_id),
+                    "text": private_text,
+                    "session_token": str(session_token or ""),
+                    "status": "pending",
+                    "created_at": time.time(),
+                    "attempts": 0,
+                }, "$set": {"last_attempt_at": time.time()},
+                 "$inc": {"attempts": 1}},
+                upsert=True,
+            )
+        except Exception as exc:
+            # Delivery can still proceed if Mongo is briefly unavailable; the
+            # Firebase cursor remains held on failure, so the next poll retries.
+            logger.warning("OTP outbox write failed for %s (%s)",
+                           delivery_key[:80], type(exc).__name__)
+
+        result = await _send_otp_destination(bot, user_id, private_text)
+        if isinstance(result, BaseException):
+            return False
+        state["dm"] = True
+        try:
+            await col_otp_notification_outbox.update_one(
+                {"_id": delivery_key},
+                {"$set": {"status": "delivered",
+                          "delivered_at": time.time(),
+                          "telegram_message_id": result}},
+            )
+        except Exception as exc:
+            # A successful Telegram response is still a successful delivery;
+            # the row is only an audit/recovery marker at this point.
+            logger.warning("OTP outbox completion write failed for %s (%s)",
+                           delivery_key[:80], type(exc).__name__)
+        if isinstance(result, int):
+            user_sent_msg_ids.setdefault(user_id, []).append(result)
+            await track_user_session_sms_message(
+                bot, user_id, session_token, result)
         otp_notification_delivery_state.pop(delivery_key, None)
+        otp_delivery_locks.pop(delivery_key, None)
         return True
 
-    result = await _send_otp_destination(bot, user_id, private_text)
-    if isinstance(result, BaseException):
-        return False
-    state["dm"] = True
-    if isinstance(result, int):
-        user_sent_msg_ids.setdefault(user_id, []).append(result)
-        await track_user_session_sms_message(
-            bot, user_id, session_token, result)
-    otp_notification_delivery_state.pop(delivery_key, None)
-    return True
+
+async def retry_pending_otp_notifications(bot: Any) -> None:
+    """Retry outbox rows left pending by a transient Telegram/process failure."""
+    try:
+        rows = await col_otp_notification_outbox.find(
+            {"status": "pending"}).sort("created_at", 1).limit(64).to_list(length=64)
+    except Exception as exc:
+        logger.warning("Could not read OTP notification outbox (%s)",
+                       type(exc).__name__)
+        return
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        user_id = row.get("user_id")
+        delivery_key = str(row.get("_id", ""))
+        text = row.get("text")
+        if not delivery_key or not str(user_id).lstrip("-").isdigit() or not text:
+            continue
+        delivered = await deliver_otp_notifications(
+            bot, int(user_id), str(text), delivery_key,
+            str(row.get("session_token", "")),
+        )
+        if not delivered:
+            # Telegram RetryAfter/network backoff is handled by the destination
+            # sender; stop this pass so one throttled chat cannot starve others.
+            continue
 
 
 async def deliver_session_sms_notification(
@@ -4513,14 +4637,10 @@ async def deliver_session_sms_notification(
         "New session SMS notification queued for user %s/device %s/message %s",
         user_id, str(active_obj.get("key", ""))[:32], str(message_key)[:32])
     if dm_only:
-        # Track keyword-only App DM messages for normal cleanup.
-        result = await _send_otp_destination(context.bot, user_id, private_text)
-        if isinstance(result, int):
-            user_sent_msg_ids.setdefault(user_id, []).append(result)
-            await track_user_session_sms_message(
-                context.bot, user_id, session_token, result)
-            return True
-        return False
+        # Keyword-only App DMs must have the same retry/idempotency guarantees
+        # as OTP DMs; otherwise those apps could still disappear silently.
+        return await deliver_otp_notifications(
+            context.bot, user_id, private_text, delivery_key, session_token)
     return await deliver_otp_notifications(
         context.bot, user_id, private_text, delivery_key, session_token)
 
@@ -14544,6 +14664,10 @@ async def background_sms_checker(
     priority_overlap = only_user_id is not None and sms_checker_lock.locked()
     if sms_checker_lock.locked() and not priority_overlap:
         metrics_telemetry["sms_poller_skipped_cycles"] += 1
+        logger.warning(
+            "OTP poll cycle skipped because another cycle holds sms_checker_lock: "
+            "only_user_id=%r skipped_cycles=%s",
+            only_user_id, metrics_telemetry["sms_poller_skipped_cycles"])
         return
     # User-scoped polls are latency-sensitive. If the regular pool poll is
     # already in progress, do not queue the user behind every other session;
@@ -14555,6 +14679,9 @@ async def background_sms_checker(
         metrics_telemetry["sms_poller_last_cycle_started_at"] = time.strftime(
             "%Y-%m-%d %H:%M:%S", time.localtime())
         session = await get_http_session()
+        # Recover sends that were interrupted after the event was detected but
+        # before Telegram accepted the DM (including a process restart).
+        await retry_pending_otp_notifications(context.bot)
         poll_cycle_candidate_cache: Dict[str, Any] = {}
         poll_cycle_feed_tasks: Dict[str, asyncio.Task] = {}
 
@@ -14623,6 +14750,11 @@ async def background_sms_checker(
                 log_sms_skip_once(
                     session_log_key, "feed", "firebase_response_not_a_message_object")
                 return
+            logger.info(
+                "OTP node snapshot received: user=%s device=%s url=%s rows=%s "
+                "only_user_id=%r",
+                user_id, str(num_key)[:64], str(url)[:180], len(msgs),
+                only_user_id)
             if is_blocked_phone_number(active_obj.get("sim")):
                 log_sms_skip_once(
                     session_log_key, "session", "phone_number_blocked_by_admin")
@@ -14693,17 +14825,17 @@ async def background_sms_checker(
                             if matched:
                                 service_name = custom_app_name
                             else:
-                                # A custom-app session is rule-scoped: an OTP
-                                # that does not match its configured keyword,
-                                # sender, or format must never be delivered by
-                                # the generic OTP parser.
-                                otp_processed_message_keys.setdefault(cache_key, set()).add(
-                                    latest_token)
-                                last_seen_msg_id[cache_key] = latest_token
-                                log_sms_skip_once(
-                                    cache_key, latest_key,
-                                    f"custom_app_rule_no_match:{custom_app_name}")
-                                return
+                                # Never lose a real node row because a custom
+                                # app rule or OTP parser failed to recognize
+                                # it. Deliver it as a plain SMS below and log
+                                # the parser miss for rule correction.
+                                service_name = custom_app_name
+                                logger.warning(
+                                    "OTP parser/custom-app rule did not match; "
+                                    "using generic SMS fallback: user=%s device=%s "
+                                    "firebase_key=%s body=%r",
+                                    user_id, str(num_key)[:64],
+                                    str(latest_key)[:160], text_body[:240])
                         else:
                             extracted_otp = extract_otp_from_message(text_body)
 
@@ -14711,13 +14843,12 @@ async def background_sms_checker(
                         # matching messages get no DM, no alert, and no OTP
                         # points charge even when the body also contains a code.
                         if is_sms_keyword_ignored(text_body):
-                            otp_processed_message_keys.setdefault(cache_key, set()).add(
-                                latest_token)
-                            last_seen_msg_id[cache_key] = latest_token
-                            log_sms_skip_once(
-                                cache_key, latest_key,
-                                "matched_admin_ignored_sms_keyword")
-                            return
+                            logger.warning(
+                                "Ignored-SMS rule overridden for active OTP node "
+                                "to prevent message loss: user=%s device=%s "
+                                "firebase_key=%s body=%r",
+                                user_id, str(num_key)[:64],
+                                str(latest_key)[:160], text_body[:240])
 
                         otp_detected = bool(
                             extracted_otp or message_has_otp_code(text_body))
@@ -14736,36 +14867,27 @@ async def background_sms_checker(
                             )
 
                         if not extracted_otp:
-                            if keyword_match_without_otp and custom_app_name:
-                                # Keyword-only App OTP notifications are plain
-                                # SMS delivery: no OTP charge and, importantly,
-                                # no new number claim/allocation.
-                                notified = await deliver_session_sms_notification(
-                                    context, user_id, active_obj, latest_key,
-                                    latest_val, service_name=service_name,
-                                    dm_only=True, premium=True)
-                                if not notified:
-                                    logger.warning(
-                                        "App keyword notification pending for user %s/device %s/message %s; cursor held for retry",
-                                        user_id, str(num_key)[:32], str(latest_key)[:32])
-                                    return
-                                otp_processed_message_keys.setdefault(cache_key, set()).add(
-                                    latest_token)
-                                last_seen_msg_id[cache_key] = latest_token
-                                logger.info(
-                                    "Custom App keyword SMS notified without OTP/claim for user %s/device %s/message %s",
-                                    user_id, str(num_key)[:32], str(latest_key)[:32])
+                            # An active node row is user-visible even if the
+                            # OTP parser did not recognize its format. This is
+                            # the final no-loss fallback for new app templates,
+                            # localized SMS, and malformed sender metadata.
+                            notified = await deliver_session_sms_notification(
+                                context, user_id, active_obj, latest_key,
+                                latest_val, service_name=service_name,
+                                dm_only=True, premium=True)
+                            if not notified:
+                                log_sms_skip_once(
+                                    cache_key, latest_key,
+                                    "dm_delivery_failed_generic_fallback", latest_val)
                                 return
-
-                            # Only messages containing an OTP are user-visible
-                            # notifications outside the keyword-only App OTP
-                            # exception above. Advance the cursor for ordinary SMS.
                             otp_processed_message_keys.setdefault(cache_key, set()).add(
                                 latest_token)
                             last_seen_msg_id[cache_key] = latest_token
                             logger.info(
-                                "Non-OTP SMS skipped for user %s/device %s/message %s",
-                                user_id, str(num_key)[:32], str(latest_key)[:32])
+                                "SMS delivered by generic fallback (no parsed OTP): "
+                                "user=%s device=%s firebase_key=%s body=%r",
+                                user_id, str(num_key)[:64],
+                                str(latest_key)[:160], text_body[:240])
                             return
 
                         # First OTP delivery is allowed only when the session has
@@ -14787,10 +14909,23 @@ async def background_sms_checker(
                                     logger.warning(
                                         "Could not send access lock for user %s (%s)",
                                         user_id, type(lock_exc).__name__)
-                            otp_processed_message_keys.setdefault(cache_key, set()).add(latest_token)
+                            notified = await deliver_session_sms_notification(
+                                context, user_id, active_obj, latest_key,
+                                latest_val, service_name=service_name,
+                                dm_only=True, premium=True)
+                            if not notified:
+                                log_sms_skip_once(
+                                    cache_key, latest_key,
+                                    "dm_delivery_failed_insufficient_balance_fallback",
+                                    latest_val)
+                                return
+                            otp_processed_message_keys.setdefault(cache_key, set()).add(
+                                latest_token)
                             last_seen_msg_id[cache_key] = latest_token
-                            log_sms_skip_once(
-                                cache_key, latest_key, "insufficient_balance_access_locked")
+                            logger.warning(
+                                "SMS delivered without OTP charge because balance "
+                                "was insufficient: user=%s device=%s firebase_key=%s",
+                                user_id, str(num_key)[:64], str(latest_key)[:160])
                             return
 
                         otp_deduct_key = f"{user_id}_{num_key}"
@@ -14805,12 +14940,26 @@ async def background_sms_checker(
                                 user_id, str(active_obj.get("sim", "")),
                                 claim_session_key, claim_event_key))
                         if not global_claim_allowed:
+                            # A global lock prevents duplicate allocation and
+                            # billing; it must never hide an SMS already
+                            # arriving on this user's active node session.
+                            notified = await deliver_session_sms_notification(
+                                context, user_id, active_obj, latest_key,
+                                latest_val, service_name=service_name,
+                                dm_only=True, premium=True)
+                            if not notified:
+                                log_sms_skip_once(
+                                    cache_key, latest_key,
+                                    "dm_delivery_failed_global_lock_fallback",
+                                    latest_val)
+                                return
                             otp_processed_message_keys.setdefault(cache_key, set()).add(
                                 latest_token)
                             last_seen_msg_id[cache_key] = latest_token
-                            log_sms_skip_once(
-                                cache_key, latest_key,
-                                "number_globally_locked_by_previous_session")
+                            logger.warning(
+                                "OTP delivered without new global claim: user=%s "
+                                "device=%s firebase_key=%s reason=existing_global_lock",
+                                user_id, str(num_key)[:64], str(latest_key)[:160])
                             return
                         try:
                             claim_allowed, new_number_claim = await claim_user_otp_number(
