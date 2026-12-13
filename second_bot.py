@@ -228,11 +228,6 @@ col_otp_notification_outbox = db["otp_notification_outbox"]
 
 BOT_USERNAME = os.getenv("BOT_USERNAME", "KrishnnnaaOtpBot")
 OTP_RECONCILIATION_VERSION = "otp_number_charge_v1"
-try:
-    NUMBER_ALERT_CHANNEL_ID = int(
-        os.getenv("OTP_ALERT_CHANNEL_ID", "-1004335927455"))
-except (TypeError, ValueError):
-    NUMBER_ALERT_CHANNEL_ID = -1004335927455
 
 # Keep discovery traffic in its own connector so scan requests do not consume
 # live OTP-poller HTTP slots.
@@ -10441,124 +10436,6 @@ def schedule_next_automatic_scan(delay_seconds: Optional[float] = None) -> None:
                     "misfire_grace_time": 120},
     )
     automatic_scan_next_run_at = time.time() + delay
-
-
-def snapshot_cached_numbers_by_server() -> Dict[str, set[str]]:
-    """Return the currently cached phone numbers grouped by server."""
-    snapshot: Dict[str, set[str]] = {}
-    for server_name in servers_data:
-        snapshot.setdefault(canonical_number_alert_server_name(server_name), set())
-    for server_name, pool in cached_servers_pool.items():
-        numbers = set()
-        for item in pool if isinstance(pool, list) else []:
-            if not isinstance(item, dict):
-                continue
-            number = str(item.get("sim", "") or "").strip()
-            if number and number.casefold() not in {"n/a", "none", "unknown"}:
-                numbers.add(number)
-        canonical_name = canonical_number_alert_server_name(server_name)
-        snapshot.setdefault(canonical_name, set()).update(numbers)
-    return snapshot
-
-
-def canonical_number_alert_server_name(server_name: Any) -> str:
-    """Use one stable display key for case/fancy-Unicode server aliases."""
-    raw_name = str(server_name or "").strip()
-    normalized_name = unicodedata.normalize("NFKC", raw_name)
-    match = re.search(r"(\d+)\s*$", normalized_name)
-    if match:
-        return f"Server {int(match.group(1))}"
-    return raw_name or "Unknown Server"
-
-
-def normalize_number_alert_servers(
-    numbers_by_server: Dict[str, set[str]],
-) -> Dict[str, set[str]]:
-    """Merge aliases so each numbered server contributes only one count."""
-    normalized: Dict[str, set[str]] = {}
-    for server_name, numbers in (numbers_by_server or {}).items():
-        canonical_name = canonical_number_alert_server_name(server_name)
-        normalized.setdefault(canonical_name, set()).update(numbers or set())
-    return normalized
-
-
-def build_number_alert_sections(
-    numbers_by_server: Dict[str, set[str]], *, new_only: bool = False,
-) -> List[str]:
-    """Build the count-only server summary used by the notification channel."""
-    numbers_by_server = normalize_number_alert_servers(numbers_by_server)
-    total = sum(len(numbers) for numbers in numbers_by_server.values())
-    sections = [f"📊 <b>Total Server - {len(numbers_by_server)}</b>"]
-    def server_sort_key(server_name: str) -> tuple[int, str]:
-        match = re.search(r"(\d+)\s*$", server_name)
-        return (int(match.group(1)), server_name) if match else (10**9, server_name)
-
-    for server_name in sorted(numbers_by_server, key=server_sort_key):
-        numbers = sorted(numbers_by_server[server_name])
-        sections.append(
-            f"🖥 <b>{html.escape(str(server_name))}</b> - "
-            f"<code>{len(numbers)} Number {'Added' if new_only else 'Available'}</code>"
-        )
-    sections.insert(1, f"📱 <b>Total Number Added - {total}</b>" if new_only
-                    else f"📱 <b>Total Number Available - {total}</b>")
-    return sections
-
-
-async def send_number_alert_channel(
-    bot: Any, *, phase: str, before: Optional[Dict[str, set[str]]] = None,
-    after: Optional[Dict[str, set[str]]] = None, error: Optional[str] = None,
-) -> None:
-    """Post scan start/completion alerts to the dedicated number channel."""
-    if bot is None:
-        return
-    try:
-        if phase == "start":
-            sections = [
-                f"📊 <b>Total Server - {len(before or {})}</b>",
-                "🔄 <i>Scan started; server-wise new number count scan complete hone par aayega.</i>",
-            ]
-            title = "🔔 <b>New Number Notification</b>"
-            intro = "<i>Firebase number scan shuru ho gaya hai.</i>"
-        elif phase == "complete":
-            before = normalize_number_alert_servers(before or {})
-            after = normalize_number_alert_servers(after or {})
-            all_servers = set(before) | set(after)
-            new_by_server = {
-                server: set(after.get(server, set())) - set(before.get(server, set()))
-                for server in all_servers
-            }
-            sections = build_number_alert_sections(new_by_server, new_only=True)
-            title = "🔔 <b>New Number Notification</b>"
-            intro = "<i>Scan complete — server-wise newly added numbers:</i>"
-        else:
-            title = "⚠️ <b>Number Scan Failed</b>"
-            intro = f"<i>{html.escape(error or 'Unknown scan error')}</i>"
-            sections = []
-        text = (
-            f"{title}\n━━━━━━━━━━━━━━━━━━━━\n{intro}\n\n"
-            + "\n\n".join(sections)
-            + f"\n\n🕒 <code>{time.strftime('%d-%b-%Y %I:%M:%S %p')}</code>"
-        )
-        if len(text) <= 3900:
-            await bot.send_message(
-                chat_id=NUMBER_ALERT_CHANNEL_ID, text=text, parse_mode="HTML")
-            return
-        chunks = []
-        current = f"{title}\n━━━━━━━━━━━━━━━━━━━━\n{intro}\n\n"
-        for section in sections:
-            candidate = current + section + "\n\n"
-            if len(candidate) > 3900 and current.strip():
-                chunks.append(current.rstrip())
-                current = f"{title} <i>(continued)</i>\n\n{section}\n\n"
-            else:
-                current = candidate
-        if current.strip():
-            chunks.append(current.rstrip())
-        for chunk in chunks:
-            await bot.send_message(
-                chat_id=NUMBER_ALERT_CHANNEL_ID, text=chunk, parse_mode="HTML")
-    except Exception as exc:
-        logger.warning("Number alert channel notification failed (%s)", type(exc).__name__)
 
 
 async def execute_full_cumulative_scan(
