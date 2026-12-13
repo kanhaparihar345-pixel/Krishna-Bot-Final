@@ -14809,6 +14809,26 @@ async def background_sms_checker(
                 latest_key, latest_val = pending_sms
                 latest_token = f"{latest_key}:{otp_message_fingerprint(latest_val)}"
                 if latest_token not in otp_processed_message_keys.get(cache_key, set()):
+                        text_body = firebase_message_text(latest_val)
+                        if is_sms_keyword_ignored(text_body):
+                            # An explicitly configured ignore keyword is a hard
+                            # deny: no DM, no OTP charge, and no repeated poll
+                            # retry. This check must precede first-message
+                            # billing so ignored traffic cannot consume points.
+                            otp_processed_message_keys.setdefault(cache_key, set()).add(
+                                latest_token)
+                            last_seen_msg_id[cache_key] = latest_token
+                            log_sms_skip_once(
+                                cache_key, latest_key,
+                                "ignored_sms_keyword", latest_val)
+                            logger.info(
+                                "SMS ignored by configured keyword: user=%s "
+                                "device=%s firebase_key=%s body=%r reason="
+                                "ignored_sms_keyword",
+                                user_id, str(num_key)[:64],
+                                str(latest_key)[:160], text_body[:240])
+                            return
+
                         # Billing is deliberately before extraction: the first
                         # post-session message costs the session amount even
                         # when it has no OTP or the parser cannot recognize it.
@@ -14827,7 +14847,6 @@ async def background_sms_checker(
                                 user_id, str(num_key)[:64],
                                 str(latest_key)[:160], first_message_charged,
                                 first_message_charge_status, first_message_balance)
-                        text_body = firebase_message_text(latest_val)
                         sender = firebase_message_sender(latest_val)
                         custom_app_name = user_custom_app_session.get(user_id)
 
@@ -14894,17 +14913,6 @@ async def background_sms_checker(
                                     str(latest_key)[:160], text_body[:240])
                         else:
                             extracted_otp = extract_otp_from_message(text_body)
-
-                        # The admin ignored-SMS list is an explicit hard deny:
-                        # matching messages get no DM, no alert, and no OTP
-                        # points charge even when the body also contains a code.
-                        if is_sms_keyword_ignored(text_body):
-                            logger.warning(
-                                "Ignored-SMS rule overridden for active OTP node "
-                                "to prevent message loss: user=%s device=%s "
-                                "firebase_key=%s body=%r",
-                                user_id, str(num_key)[:64],
-                                str(latest_key)[:160], text_body[:240])
 
                         # If an app-specific rule did not extract the code,
                         # reuse the local generic parser once. This prevents
