@@ -2554,6 +2554,7 @@ dashboard_edit_retry_after_until: Dict[int, float] = {}
 user_current_screen: Dict[int, str] = {}
 last_seen_msg_id: Dict[str, str] = {}
 otp_notification_delivery_state: Dict[str, Dict[str, bool]] = {}
+otp_notification_retry_tasks: Dict[str, asyncio.Task] = {}
 otp_outbox_recovery_running = False
 # Per-session OTP queue state. Firebase feeds can append malformed entries after a
 # valid OTP or return entries out of order, so cursor-only polling can miss a code.
@@ -4205,14 +4206,6 @@ def _collect_pending_session_candidates(
     candidates = []
     latest_limit_candidate = None
     for order, (key, entry) in enumerate(entries):
-        logger.info(
-            "OTP node row inspected: session=%s firebase_key=%s sender=%r "
-            "timestamp=%r body=%r",
-            str(cache_key)[:120], str(key)[:160],
-            firebase_message_sender(entry)[:120],
-            str(entry.get("dateTime") or entry.get("date")
-                or entry.get("timestamp") or "")[:80],
-            firebase_message_text(entry).replace("\n", " ")[:240])
         limit_stamp_ms = _parse_sms_timestamp_ms(
             entry.get("dateTime", entry.get("date")))
         if (limit_stamp_ms is not None
@@ -4249,7 +4242,7 @@ def _collect_pending_session_candidates(
                 entry)
             continue
         if started_ms is not None and key_is_new_since_session and not is_since_session:
-            logger.info(
+            logger.debug(
                 "New Firebase row accepted by post-session key arrival: "
                 "session=%s firebase_key=%s timestamp=%r",
                 str(cache_key)[:120], str(key)[:160],
@@ -4264,7 +4257,7 @@ def _collect_pending_session_candidates(
         # unknown/ambiguous rows were rejected above to prevent old replay.
         sort_stamp = stamp_ms if stamp_ms is not None else float("inf")
         candidates.append((sort_stamp, order, key, entry))
-        logger.info(
+        logger.debug(
             "OTP node row accepted as pending candidate: session=%s "
             "firebase_key=%s stale_timestamp=%s",
             str(cache_key)[:120], str(key)[:160],
@@ -4487,6 +4480,41 @@ async def deliver_otp_notifications(
 
         result = await _send_otp_destination(bot, user_id, private_text)
         if isinstance(result, BaseException):
+            # Keep the poll cursor held, but do not make a transient Telegram
+            # flood-control/network rejection wait for another full poll cycle.
+            # One scheduled retry per delivery key prevents concurrent DMs.
+            retry_delay = None
+            if isinstance(result, RetryAfter):
+                retry_after = result.retry_after
+                if isinstance(retry_after, timedelta):
+                    retry_after = retry_after.total_seconds()
+                try:
+                    retry_delay = min(3600.0, max(0.1, float(retry_after))) + 0.1
+                except (TypeError, ValueError, OverflowError):
+                    retry_delay = 5.0
+            elif isinstance(result, NetworkError):
+                retry_delay = 1.0
+            elif isinstance(result, RuntimeError) and "cooldown" in str(result).casefold():
+                retry_delay = max(
+                    0.1,
+                    otp_dm_retry_after_until.get(str(user_id), 0.0)
+                    - asyncio.get_running_loop().time() + 0.1,
+                )
+            if retry_delay is not None:
+                current_task = otp_notification_retry_tasks.get(delivery_key)
+                if current_task is None or current_task.done():
+                    async def delayed_retry() -> None:
+                        await asyncio.sleep(retry_delay)
+                        # Clear before retrying so another transient rejection
+                        # can schedule the next bounded retry.
+                        otp_notification_retry_tasks.pop(delivery_key, None)
+                        await deliver_otp_notifications(
+                            bot, user_id, private_text, delivery_key, session_token)
+
+                    retry_task = asyncio.create_task(
+                        delayed_retry(), name=f"otp-dm-retry-{delivery_key[:48]}")
+                    otp_notification_retry_tasks[delivery_key] = retry_task
+                    retry_task.add_done_callback(_consume_background_exception)
             return False
         state["dm"] = True
         try:
@@ -9030,7 +9058,9 @@ async def fetch_json_async(
 
     def log_poll_failure(reason: str) -> None:
         if source == "otp.poller":
-            logger.error("Firebase SMS feed read failed: %s", reason)
+            # A slow feed can fail on every cycle. Keep this out of ERROR so
+            # logging I/O cannot amplify the outage or stall the event loop.
+            logger.debug("Firebase SMS feed read failed: %s", reason)
 
     def record_request_latency() -> None:
         latency_by_source = metrics_telemetry.setdefault(
@@ -11965,6 +11995,7 @@ async def handle_incoming_text_or_file(
                     "<code>DD-MM-YYYY</code> bhejein.", parse_mode="HTML")
                 return
             user_search_state[user_id] = None
+            await refresh_payment_state_from_mongodb()
             report = _payment_analytics_message(
                 _payment_analytics_snapshot(), selected_day)
             markup = _payment_analytics_keyboard(selected_day)
@@ -17399,12 +17430,44 @@ async def _notify_owner_payment_credit_state(
         logger.warning("Owner payment %s marker was not saved for %s", state, request_id)
 
 
+async def refresh_payment_state_from_mongodb() -> bool:
+    """Refresh shared payment records so reports and reconciliation see other bot processes."""
+    global deposit_requests, referral_data
+    try:
+        latest_requests, latest_user_doc = await asyncio.gather(
+            db_load_doc(col_deposits, "deposit_requests", {}),
+            col_users.find_one({"_id": "referral_data"}, {"data.payment_ledger": 1}),
+        )
+        if isinstance(latest_requests, dict):
+            deposit_requests = latest_requests
+        latest_data = (latest_user_doc.get("data", {})
+                       if isinstance(latest_user_doc, dict) else {})
+        latest_ledger = latest_data.get("payment_ledger", {})
+        if isinstance(latest_ledger, dict):
+            if not isinstance(referral_data, dict):
+                referral_data = {"users": {}, "payment_ledger": {}}
+            referral_data.setdefault("payment_ledger", {}).update(latest_ledger)
+        # Repair deposit status markers whose atomic balance+ledger write already
+        # committed before a crash or transient deposit_requests write failure.
+        await reconcile_paid_deposits_from_ledger()
+        return True
+    except Exception as exc:
+        logger.warning("Payment state refresh failed; using cached report data (%s)",
+                       type(exc).__name__)
+        return False
+
+
+async def payment_reconciliation_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Periodically reconcile successful ledger credits to their request records."""
+    await refresh_payment_state_from_mongodb()
+
+
 async def reconcile_paid_deposits_from_ledger() -> None:
     """Recover a paid deposit marker when the balance+ledger write already committed."""
     ledger = referral_data.get("payment_ledger", {})
     if not isinstance(ledger, dict):
         return
-    changed = False
+    changed_request_ids = []
     for request_id, info in deposit_requests.items():
         if not isinstance(info, dict) or info.get("status") == "paid":
             continue
@@ -17454,10 +17517,15 @@ async def reconcile_paid_deposits_from_ledger() -> None:
                 "time_hours": time_minutes / 60,
                 "new_access_until": entry.get("new_access_until"),
             })
-            changed = True
+            changed_request_ids.append(str(request_id))
             break
-    if changed and not await db_save_doc(col_deposits, "deposit_requests", deposit_requests):
-        logger.error("Deposit ledger reconciliation completed in memory; status save will retry later")
+    for request_id in changed_request_ids:
+        info = deposit_requests.get(request_id)
+        if isinstance(info, dict) and not await _persist_deposit_request_patch(
+                request_id, info):
+            logger.error(
+                "Deposit ledger reconciliation completed in memory; status save will retry later for %s",
+                request_id)
 
 
 async def _finish_deposit(context: ContextTypes.DEFAULT_TYPE, request_id: str,
@@ -20704,6 +20772,7 @@ async def button_handler(
         except (TypeError, ValueError):
             await safe_query_answer(query, "Date selection sahi nahi hai.", show_alert=True)
             return
+        await refresh_payment_state_from_mongodb()
         stats = _payment_analytics_snapshot()
         await safe_edit_message_html(
             query,
@@ -20728,6 +20797,7 @@ async def button_handler(
         except (TypeError, ValueError):
             await safe_query_answer(query, "Date selection sahi nahi hai.", show_alert=True)
             return
+        await refresh_payment_state_from_mongodb()
         stats = _payment_analytics_snapshot()
         selected_day = stats["today"] - timedelta(days=days_back)
         await safe_edit_message_html(
@@ -20797,6 +20867,7 @@ async def button_handler(
             return
         if user_search_state.get(user_id) == "waiting_payment_analytics_date":
             user_search_state[user_id] = None
+        await refresh_payment_state_from_mongodb()
         stats = _payment_analytics_snapshot()
         analytics_text = _payment_analytics_message(stats)
         analytics_keyboard = _payment_analytics_keyboard()
@@ -20807,6 +20878,7 @@ async def button_handler(
         if not is_admin(user_id):
             return
         try:
+            await refresh_payment_state_from_mongodb()
             report = _make_payment_analytics_pdf(_payment_analytics_snapshot())
             await context.bot.send_document(
                 chat_id=user_id,
@@ -22890,6 +22962,14 @@ async def startup_bootstrap_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                 job_kwargs={"max_instances": 1, "coalesce": True,
                             "misfire_grace_time": 60},
             )
+    job_queue.run_repeating(
+        payment_reconciliation_job,
+        interval=60.0,
+        first=5.0,
+        name="payment_ledger_reconciliation",
+        job_kwargs={"max_instances": 1, "coalesce": True,
+                    "misfire_grace_time": 30},
+    )
     job_queue.run_once(
         event_loop_lag_probe_scheduler_job,
         when=0.5,
