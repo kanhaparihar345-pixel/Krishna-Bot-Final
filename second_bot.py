@@ -14888,56 +14888,62 @@ async def background_sms_checker(
                             # session's normal OTP cost, exactly once, because
                             # session activation is charged on first use even
                             # when that first SMS is not an OTP.
-                            if cache_key not in session_otp_deducted_keys:
-                                non_otp_claim_session_key = (
-                                    f"{user_id}:{str(url).rstrip('/')}:{num_key}:"
-                                    f"{otp_session_started_ms.get(cache_key, current_time)}")
-                                non_otp_charge_event_key = (
-                                    f"otp-first-in-session:{non_otp_claim_session_key}")
-                                non_otp_balance = get_user_balance(user_id)
-                                if (is_free_mode_active()
-                                        or has_referral_time_access(user_id)):
-                                    non_otp_charge_status = "exempt_access"
+                            # Always ask the durable ledger. The in-memory set
+                            # can be stale after a worker restart or a failed
+                            # previous attempt; the Mongo event key prevents
+                            # an actual duplicate deduction.
+                            non_otp_memory_marked_before = (
+                                cache_key in session_otp_deducted_keys)
+                            non_otp_claim_session_key = (
+                                f"{user_id}:{str(url).rstrip('/')}:{num_key}:"
+                                f"{otp_session_started_ms.get(cache_key, current_time)}")
+                            non_otp_charge_event_key = (
+                                f"otp-first-in-session:{non_otp_claim_session_key}")
+                            non_otp_balance = get_user_balance(user_id)
+                            if (is_free_mode_active()
+                                    or has_referral_time_access(user_id)):
+                                non_otp_charge_status = "exempt_access"
+                                non_otp_charged = False
+                                non_otp_balance_after = non_otp_balance
+                            else:
+                                try:
+                                    non_otp_charged, non_otp_balance_after, non_otp_charge_status = (
+                                        await deduct_otp_event_once_async(
+                                            user_id, non_otp_charge_event_key))
+                                except Exception as charge_exc:
                                     non_otp_charged = False
                                     non_otp_balance_after = non_otp_balance
-                                elif non_otp_balance < get_otp_cost():
-                                    non_otp_charge_status = "insufficient_balance"
-                                    non_otp_charged = False
-                                    non_otp_balance_after = non_otp_balance
-                                else:
-                                    try:
-                                        non_otp_charged, non_otp_balance_after, non_otp_charge_status = (
-                                            await deduct_otp_event_once_async(
-                                                user_id, non_otp_charge_event_key))
-                                    except Exception as charge_exc:
-                                        non_otp_charged = False
-                                        non_otp_balance_after = non_otp_balance
-                                        non_otp_charge_status = (
-                                            f"charge_exception:{type(charge_exc).__name__}")
-                                        logger.exception(
-                                            "First non-OTP session charge failed: "
-                                            "user=%s device=%s firebase_key=%s",
-                                            user_id, str(num_key)[:64],
-                                            str(latest_key)[:160])
-                                if (non_otp_charged
-                                        or non_otp_charge_status == "exempt_access"):
-                                    session_otp_deducted_keys.add(cache_key)
-                                    if non_otp_charged:
-                                        create_background_task(
-                                            context,
-                                            mark_automatic_otp_number_charge(
-                                                user_id, str(exact_source_clean_number(
-                                                    active_obj.get("sim", ""))
-                                                    or active_obj.get("sim", ""))),
-                                            name="mark-first-non-otp-charge",
-                                        )
-                                logger.info(
-                                    "First session message billing decision: user=%s "
-                                    "device=%s firebase_key=%s otp_present=false "
-                                    "charged=%s status=%s balance_after=%s",
-                                    user_id, str(num_key)[:64],
-                                    str(latest_key)[:160], non_otp_charged,
-                                    non_otp_charge_status, non_otp_balance_after)
+                                    non_otp_charge_status = (
+                                        f"charge_exception:{type(charge_exc).__name__}")
+                                    logger.exception(
+                                        "First non-OTP session charge failed: "
+                                        "user=%s device=%s firebase_key=%s",
+                                        user_id, str(num_key)[:64],
+                                        str(latest_key)[:160])
+                            if (non_otp_charged
+                                    or non_otp_charge_status in {
+                                        "already_charged", "exempt_access",
+                                    }):
+                                session_otp_deducted_keys.add(cache_key)
+                                if non_otp_charged:
+                                    create_background_task(
+                                        context,
+                                        mark_automatic_otp_number_charge(
+                                            user_id, str(exact_source_clean_number(
+                                                active_obj.get("sim", ""))
+                                                or active_obj.get("sim", ""))),
+                                        name="mark-first-non-otp-charge",
+                                    )
+                            logger.info(
+                                "First session message billing decision: user=%s "
+                                "device=%s firebase_key=%s otp_present=false "
+                                "memory_marked_before=%s charged=%s status=%s "
+                                "balance_after=%s",
+                                user_id, str(num_key)[:64],
+                                str(latest_key)[:160],
+                                non_otp_memory_marked_before,
+                                non_otp_charged, non_otp_charge_status,
+                                non_otp_balance_after)
 
                             # Mark the row processed so it cannot be retried
                             # and spam the logs on every poll.
