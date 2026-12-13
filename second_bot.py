@@ -14809,6 +14809,8 @@ async def background_sms_checker(
                 latest_key, latest_val = pending_sms
                 latest_token = f"{latest_key}:{otp_message_fingerprint(latest_val)}"
                 if latest_token not in otp_processed_message_keys.get(cache_key, set()):
+                        first_message_balance = None
+                        first_message_charge_status = None
                         text_body = firebase_message_text(latest_val)
                         if is_sms_keyword_ignored(text_body):
                             # An explicitly configured ignore keyword is a hard
@@ -15125,14 +15127,16 @@ async def background_sms_checker(
                                 user_id, str(num_key)[:32], str(latest_key)[:32])
                             return
 
-                        # All OTPs in this session share one durable idempotency
-                        # key. The actual charge happens only after the premium
-                        # OTP notification is confirmed below.
+                        # All OTPs for this number/session share one durable
+                        # idempotency key. The first post-session charge may
+                        # already have happened before parsing; use its actual
+                        # balance in the notification instead of estimating it.
                         session_charge_event_key = (
                             f"otp-first-in-session:{claim_session_key}")
-                        balance_before_otp = get_user_balance(user_id)
-                        balance_after_otp = max(
-                            0, balance_before_otp - get_otp_cost())
+                        balance_after_otp = (
+                            first_message_balance
+                            if first_message_balance is not None
+                            else get_user_balance(user_id))
 
                         time_str = latest_val.get("dateTime") or latest_val.get("date")
                         if not time_str:
