@@ -11367,18 +11367,23 @@ async def _live_ticker_background_job_impl(
 
             async def process_user_ticker(user_id, msg_id):
                 if not can_use_paid_service(user_id):
+                    # Unregister first: this dashboard ticker runs repeatedly,
+                    # so leaving the message ID registered would resend the
+                    # same access-lock prompt on every tick.
+                    user_active_dashboard_msg.pop(user_id, None)
                     user_active_number.pop(user_id, None)
                     user_session_expiry.pop(user_id, None)
                     user_active_server_name.pop(user_id, None)
                     user_custom_app_session.pop(user_id, None)
-                    try:
-                        lock_text, lock_markup = build_access_locked_prompt()
-                        await context.bot.send_message(
-                            chat_id=user_id, text=lock_text, reply_markup=lock_markup,
-                            parse_mode="HTML")
-                    except Exception:
-                        pass
-                    await clear_user_previous_messages(context, user_id)
+                    if user_id not in zero_balance_notified_users:
+                        zero_balance_notified_users.add(user_id)
+                        try:
+                            lock_text, lock_markup = build_access_locked_prompt()
+                            await context.bot.send_message(
+                                chat_id=user_id, text=lock_text,
+                                reply_markup=lock_markup, parse_mode="HTML")
+                        except Exception:
+                            pass
                     return
 
                 if user_current_screen.get(user_id) != "dashboard":
