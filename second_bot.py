@@ -2541,9 +2541,10 @@ user_multiple_numbers: Dict[int, List[Dict[str, Any]]] = {}
 # after this lock returns, so concurrent callback handlers cannot get the same
 # number or open a second mode for the same user.
 session_allocation_lock = asyncio.Lock()
-# Multiple-number sessions are capped at five feeds for every user.
+# Multiple-number sessions use five feeds for regular users and ten for
+# premium users.
 MULTIPLE_NUMBER_MODE_LIMIT = 5
-PREMIUM_MULTIPLE_NUMBER_MODE_LIMIT = 5
+PREMIUM_MULTIPLE_NUMBER_MODE_LIMIT = 10
 # Kept as a compatibility setting for existing deployments; false makes the
 # five-number mode available to all users.
 MULTIPLE_NUMBER_MODE_ADMIN_ONLY = False
@@ -3133,6 +3134,17 @@ def can_use_multiple_number_mode(user_id: int) -> bool:
     """Allow admins and explicitly granted premium users to use five feeds."""
     return (not MULTIPLE_NUMBER_MODE_ADMIN_ONLY
             or is_premium(int(user_id)))
+
+
+def multiple_number_limit_for_user(user_id: int) -> int:
+    """Return the concurrent multiple-number allocation for this user."""
+    return (PREMIUM_MULTIPLE_NUMBER_MODE_LIMIT
+            if is_premium(int(user_id)) else MULTIPLE_NUMBER_MODE_LIMIT)
+
+
+def multiple_number_button_label(user_id: int, prefix: str) -> str:
+    """Build a multiple-number button label with the user's actual limit."""
+    return f"{prefix} {multiple_number_limit_for_user(user_id)} Numbers"
 
 
 def is_premium(user_id: int) -> bool:
@@ -15376,7 +15388,9 @@ async def show_active_multiple_session_dashboard(query: Any, user_id: int) -> No
     )
     back_cb = "apps_otp_menu" if user_custom_app_session.get(user_id) else f"select_srv_{srv_name}"
     keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton(btn_fancy(title_case("Next 5 Numbers")), callback_data="multiple_next")],
+        [InlineKeyboardButton(
+            btn_fancy(title_case(multiple_number_button_label(user_id, "Next"))),
+            callback_data="multiple_next")],
         [InlineKeyboardButton(btn_fancy(title_case("Back")), callback_data=back_cb)],
         [InlineKeyboardButton(btn_fancy(title_case("Main Menu")), callback_data="main_menu")],
         [InlineKeyboardButton(btn_fancy(title_case("Cancel Session")), callback_data="cancel_active_session")],
@@ -15416,10 +15430,7 @@ async def show_multiple_numbers_dashboard(query: Any, user_id: int,
     if not server_pool:
         await safe_query_answer(query, "Is server par abhi koi active number nahi hai.", show_alert=True)
         return
-    multiple_number_limit = (
-        PREMIUM_MULTIPLE_NUMBER_MODE_LIMIT if is_premium(user_id)
-        else MULTIPLE_NUMBER_MODE_LIMIT
-    )
+    multiple_number_limit = multiple_number_limit_for_user(user_id)
     unreserved_pool = await get_unreserved_session_devices(user_id, server_pool)
     if not unreserved_pool:
         await safe_query_answer(
@@ -15491,8 +15502,8 @@ async def show_multiple_numbers_dashboard(query: Any, user_id: int,
                 "Multiple-number OTP baseline failed for user %s/device %s (%s)",
                 user_id, str(active.get("key", ""))[:32], type(exc).__name__)
 
-    # At most five independent reads run together, preserving the common
-    # session-start cutoff while avoiding five serial network timeouts.
+    # Read all selected feeds together, preserving the common session-start
+    # cutoff while avoiding serial network timeouts.
     await asyncio.gather(
         *(initialize_multiple_number_baseline(active)
           for active in list(multiple_numbers)),
@@ -15531,7 +15542,9 @@ async def show_multiple_numbers_dashboard(query: Any, user_id: int,
     )
     back_cb = "apps_otp_menu" if custom_app_name else f"select_srv_{srv_name}"
     keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton(btn_fancy(title_case("Next 5 Numbers")), callback_data="multiple_next")],
+        [InlineKeyboardButton(
+            btn_fancy(title_case(multiple_number_button_label(user_id, "Next"))),
+            callback_data="multiple_next")],
         [InlineKeyboardButton(btn_fancy(title_case("Back")), callback_data=back_cb)],
         [InlineKeyboardButton(btn_fancy(title_case("Main Menu")), callback_data="main_menu")],
     ])
@@ -19765,7 +19778,8 @@ async def button_handler(
         ]
         if can_use_multiple_number_mode(user_id):
             keyboard.append([InlineKeyboardButton(
-                btn_fancy(title_case("Multiple Number (5)")),
+                btn_fancy(title_case(
+                    f"Multiple Number ({multiple_number_limit_for_user(user_id)})")),
                 callback_data=f"app_mode_multiple_{app_name}_{srv_name}")])
         keyboard.append([InlineKeyboardButton(
             btn_fancy(title_case("Back")), callback_data=f"select_app_{app_name}")])
@@ -22259,7 +22273,8 @@ async def button_handler(
         ]
         if can_use_multiple_number_mode(user_id):
             keyboard.append([InlineKeyboardButton(
-                btn_fancy(title_case("Multiple Number (5)")),
+                btn_fancy(title_case(
+                    f"Multiple Number ({multiple_number_limit_for_user(user_id)})")),
                 callback_data=f"mode_multiple_{srv_name}")])
         keyboard.append([InlineKeyboardButton(
             btn_fancy(title_case("Back To Servers")), callback_data="server_menu")])
