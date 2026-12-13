@@ -7847,6 +7847,9 @@ async def render_admin_custom_apps_menu(query: Any, user_id: int, page_idx: int 
                 btn_fancy(f"🔢 OTP Digits {app_key}"),
                 callback_data=f"set_app_otp_digits_{app_key}"),
             InlineKeyboardButton(
+                btn_fancy(f"✖ Remove Digits {app_key}"),
+                callback_data=f"remove_app_otp_digits_{app_key}"),
+            InlineKeyboardButton(
                 btn_fancy(f"🗑 Delete {app_key}"),
                 callback_data=f"del_app_{app_key}")
         ])
@@ -12602,12 +12605,12 @@ async def handle_incoming_text_or_file(
             raw_length = update.message.text.strip()
             if not re.fullmatch(r"\d{1,2}", raw_length):
                 await update.message.reply_text(
-                    "❌ 1 se 16 ke beech exact digit count bhejein (jaise 6).")
+                    "❌ 4 se 10 ke beech exact digit count bhejein (jaise 6).")
                 return
             otp_length = int(raw_length)
-            if not 1 <= otp_length <= 16:
+            if not 4 <= otp_length <= 10:
                 await update.message.reply_text(
-                    "❌ OTP length 1 se 16 digits ke beech honi chahiye.")
+                    "❌ OTP length 4 se 10 digits ke beech honi chahiye.")
                 return
 
             app_name = context.user_data.get("temp_custom_app_name", "App")
@@ -19435,8 +19438,42 @@ async def button_handler(
     if (data.startswith("set_type_format_") or data.startswith("set_type_sender_")
             or data.startswith("set_type_keyword_")
             or data.startswith("set_type_desc_")
-            or data.startswith("set_app_otp_digits_")):
+            or data.startswith("set_app_otp_digits_")
+            or data.startswith("remove_app_otp_digits_")):
         if not is_admin(user_id):
+            return
+        if data.startswith("remove_app_otp_digits_"):
+            app_name = data.replace("remove_app_otp_digits_", "", 1)
+            previous_apps = copy.deepcopy(custom_apps_data)
+            app_info = custom_apps_data.get(app_name)
+            removed = isinstance(app_info, dict) and "otp_length" in app_info
+            if removed:
+                app_info.pop("otp_length", None)
+                async with json_lock:
+                    saved = await db_save_doc(
+                        col_custom_apps, "custom_apps", custom_apps_data)
+                    if not saved:
+                        custom_apps_data.clear()
+                        custom_apps_data.update(previous_apps)
+                if not saved:
+                    await safe_edit_message_html(
+                        query,
+                        "❌ OTP digit setting save nahi hui; purani setting unchanged hai.",
+                        InlineKeyboardMarkup([[InlineKeyboardButton(
+                            btn_fancy(title_case("Manage Custom Apps")),
+                            callback_data="admin_manage_custom_apps")]]),
+                    )
+                    return
+            await safe_edit_message_html(
+                query,
+                (f"✅ <b>{html.escape(str(app_name))}</b> ka fixed OTP digit rule "
+                 "remove ho gaya. Ab app generic 4–10 digit OTP parser use karega."
+                 if removed else
+                 f"ℹ️ <b>{html.escape(str(app_name))}</b> par koi fixed OTP digit rule set nahi tha."),
+                InlineKeyboardMarkup([[InlineKeyboardButton(
+                    btn_fancy(title_case("Manage Custom Apps")),
+                    callback_data="admin_manage_custom_apps")]]),
+                parse_mode="HTML")
             return
         if data.startswith("set_app_otp_digits_"):
             app_name = data.replace("set_app_otp_digits_", "", 1)
@@ -19452,11 +19489,16 @@ async def button_handler(
             await safe_edit_message_html(
                 query,
                 f"🔢 <b>OTP Digits:</b> <code>{html.escape(str(app_name))}</code>\n\n"
-                f"{current_label}Exact OTP code ki length bhejein (1–16 digits).\n"
+                f"{current_label}Exact OTP code ki length bhejein (4–10 digits).\n"
                 f"Example: <code>6</code>. Matching-length code ya configured app keyword par SMS notify hoga.",
-                InlineKeyboardMarkup([[InlineKeyboardButton(
-                    btn_fancy(title_case("Cancel")),
-                    callback_data="admin_manage_custom_apps")]]),
+                InlineKeyboardMarkup([
+                    [InlineKeyboardButton(
+                        btn_fancy(title_case("✖ Remove Fixed Digits")),
+                        callback_data=f"remove_app_otp_digits_{app_name}")],
+                    [InlineKeyboardButton(
+                        btn_fancy(title_case("Cancel")),
+                        callback_data="admin_manage_custom_apps")],
+                ]),
                 parse_mode="HTML")
         elif data.startswith("set_type_desc_"):
             app_name = data.replace("set_type_desc_", "")
@@ -19512,6 +19554,7 @@ async def button_handler(
              InlineKeyboardButton(btn_fancy(title_case("Sender Name")), callback_data=f"set_type_sender_{app_name}")],
             [InlineKeyboardButton(btn_fancy(title_case("Word Match")), callback_data=f"set_type_keyword_{app_name}"),
              InlineKeyboardButton(btn_fancy(title_case("OTP Digits")), callback_data=f"set_app_otp_digits_{app_name}")],
+            [InlineKeyboardButton(btn_fancy(title_case("✖ Remove Fixed Digits")), callback_data=f"remove_app_otp_digits_{app_name}")],
             [InlineKeyboardButton(btn_fancy(title_case("Description")), callback_data=f"set_type_desc_{app_name}")],
             [InlineKeyboardButton(btn_fancy(title_case("Manage Custom Apps")), callback_data="admin_manage_custom_apps")]
         ])
