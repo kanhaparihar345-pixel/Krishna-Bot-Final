@@ -639,7 +639,7 @@ BROADCAST_MAX_CONCURRENCY = _bounded_env_int(
 broadcast_send_semaphore = asyncio.Semaphore(BROADCAST_MAX_CONCURRENCY)
 # OTP messages are DM-only. Keep concurrent sends bounded while avoiding
 # Telegram flood-control sleeps inside the global SMS poll cycle.
-otp_dm_send_semaphore = asyncio.Semaphore(32)
+otp_dm_send_semaphore = asyncio.Semaphore(48)
 otp_dm_retry_after_until: Dict[str, float] = {}
 # Two overlapping poll paths can observe the same Firebase row. Keep the lock
 # keyed by the durable event so separate OTPs for one user remain concurrent.
@@ -677,7 +677,7 @@ async def wait_for_broadcast_send_slot(message_count: int = 1) -> None:
 # Keep enough live workers for large active pools without creating an
 # unbounded Firebase request burst. These remain environment-configurable.
 SMS_POLL_MAX_CONCURRENCY = _bounded_env_int(
-    "SMS_POLL_MAX_CONCURRENCY", 64, 8, 192)
+    "SMS_POLL_MAX_CONCURRENCY", 96, 8, 192)
 DASHBOARD_TICKER_MAX_CONCURRENCY = _bounded_env_int(
     "DASHBOARD_TICKER_MAX_CONCURRENCY", 8, 2, 96)
 DASHBOARD_TICKER_INTERVAL_SECONDS = _bounded_env_float(
@@ -2561,6 +2561,7 @@ dashboard_edit_retry_after_until: Dict[int, float] = {}
 user_current_screen: Dict[int, str] = {}
 last_seen_msg_id: Dict[str, str] = {}
 otp_notification_delivery_state: Dict[str, Dict[str, bool]] = {}
+otp_outbox_recovery_running = False
 # Per-session OTP queue state. Firebase feeds can append malformed entries after a
 # valid OTP or return entries out of order, so cursor-only polling can miss a code.
 otp_session_started_ms: Dict[str, float] = {}
@@ -3088,9 +3089,9 @@ async def get_http_session() -> aiohttp.ClientSession:
         async with http_session_init_lock:
             if global_http_session is None or global_http_session.closed:
                 connector = aiohttp.TCPConnector(
-                    limit=_bounded_env_int("LIVE_HTTP_LIMIT", 96, 16, 192),
+                    limit=_bounded_env_int("LIVE_HTTP_LIMIT", 128, 16, 192),
                     limit_per_host=_bounded_env_int(
-                        "LIVE_HTTP_PER_HOST_LIMIT", 64, 8, 128),
+                        "LIVE_HTTP_PER_HOST_LIMIT", 96, 8, 128),
                     ssl=False,
                     force_close=False,
                     ttl_dns_cache=600
@@ -4567,22 +4568,52 @@ async def retry_pending_otp_notifications(bot: Any) -> None:
         logger.warning("Could not read OTP notification outbox (%s)",
                        type(exc).__name__)
         return
-    for row in rows:
+    async def retry_one(row: Dict[str, Any]) -> None:
         if not isinstance(row, dict):
-            continue
+            return
         user_id = row.get("user_id")
         delivery_key = str(row.get("_id", ""))
         text = row.get("text")
         if not delivery_key or not str(user_id).lstrip("-").isdigit() or not text:
-            continue
+            return
         delivered = await deliver_otp_notifications(
             bot, int(user_id), str(text), delivery_key,
             str(row.get("session_token", "")),
         )
         if not delivered:
-            # Telegram RetryAfter/network backoff is handled by the destination
-            # sender; stop this pass so one throttled chat cannot starve others.
-            continue
+            logger.info(
+                "Pending OTP outbox retry remains pending: user=%s delivery_key=%s",
+                user_id, delivery_key[:100])
+
+    # Recovery is deliberately bounded and concurrent. A single throttled
+    # destination must not serialize dozens of pending rows.
+    await run_bounded_work(rows, retry_one, 8)
+
+
+async def _run_pending_otp_recovery(bot: Any) -> None:
+    global otp_outbox_recovery_running
+    try:
+        await retry_pending_otp_notifications(bot)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.warning("Background OTP outbox recovery failed (%s)",
+                       type(exc).__name__)
+    finally:
+        otp_outbox_recovery_running = False
+
+
+def schedule_pending_otp_recovery(context: Any) -> None:
+    """Recover pending DMs without delaying the next Firebase poll cycle."""
+    global otp_outbox_recovery_running
+    if otp_outbox_recovery_running or application_stopping:
+        return
+    otp_outbox_recovery_running = True
+    create_background_task(
+        context,
+        _run_pending_otp_recovery(context.bot),
+        name="otp-outbox-recovery",
+    )
 
 
 async def deliver_session_sms_notification(
@@ -14717,9 +14748,9 @@ async def background_sms_checker(
         metrics_telemetry["sms_poller_last_cycle_started_at"] = time.strftime(
             "%Y-%m-%d %H:%M:%S", time.localtime())
         session = await get_http_session()
-        # Recover sends that were interrupted after the event was detected but
-        # before Telegram accepted the DM (including a process restart).
-        await retry_pending_otp_notifications(context.bot)
+        # Recover interrupted DMs out of band. Never make the live Firebase
+        # poll wait for a backlog of old Telegram retries.
+        schedule_pending_otp_recovery(context)
         poll_cycle_candidate_cache: Dict[str, Any] = {}
         poll_cycle_feed_tasks: Dict[str, asyncio.Task] = {}
 
