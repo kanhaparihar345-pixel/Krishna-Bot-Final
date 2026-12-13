@@ -6963,6 +6963,41 @@ async def deduct_otp_event_once_async(
         return False, get_user_balance(user_id), "charge_exception"
 
 
+async def charge_first_session_message_once(
+    user_id: int, cache_key: str, firebase_url: Any,
+    number_key: Any, sim: Any,
+) -> tuple[bool, int, str]:
+    """Charge the first post-baseline message independently of OTP parsing.
+
+    The event key is derived only from the selected session, so the first
+    eligible Firebase row consumes the normal OTP cost whether or not its body
+    contains a code or the parser recognizes that code. MongoDB remains the
+    duplicate-charge boundary; the in-memory set is only a fast cache.
+    """
+    started_ms = otp_session_started_ms.get(cache_key, time.time() * 1000)
+    session_key = (
+        f"{user_id}:{str(firebase_url).rstrip('/')}:{number_key}:{started_ms}")
+    event_key = f"otp-first-in-session:{session_key}"
+    charge_lock = otp_balance_charge_locks.get(user_id)
+    if charge_lock is None:
+        charge_lock = otp_balance_charge_locks[user_id] = asyncio.Lock()
+    async with charge_lock:
+        charged, balance_after, status = await deduct_otp_event_once_async(
+            user_id, event_key)
+    if charged or status in {
+            "already_charged", "exempt_free_mode", "exempt_time_access"}:
+        session_otp_deducted_keys.add(cache_key)
+    if charged:
+        create_background_task(
+            None,
+            mark_automatic_otp_number_charge(
+                user_id,
+                str(exact_source_clean_number(sim) or sim)),
+            name="mark-first-session-message-charge",
+        )
+    return charged, balance_after, status
+
+
 async def deduct_session_otp_once_async(user_id: int, session_key: str) -> bool:
     """Charge the first OTP from one selected number/session exactly once."""
     if is_service_paused() or is_free_mode_active() or has_referral_time_access(user_id):
@@ -14772,6 +14807,24 @@ async def background_sms_checker(
                 latest_key, latest_val = pending_sms
                 latest_token = f"{latest_key}:{otp_message_fingerprint(latest_val)}"
                 if latest_token not in otp_processed_message_keys.get(cache_key, set()):
+                        # Billing is deliberately before extraction: the first
+                        # post-session message costs the session amount even
+                        # when it has no OTP or the parser cannot recognize it.
+                        processed_before = otp_processed_message_keys.get(
+                            cache_key, set())
+                        if (not processed_before
+                                or cache_key not in session_otp_deducted_keys):
+                            first_message_charged, first_message_balance, first_message_charge_status = (
+                                await charge_first_session_message_once(
+                                    user_id, cache_key, url, num_key,
+                                    active_obj.get("sim", "")))
+                            logger.info(
+                                "First post-session message billing decision: "
+                                "user=%s device=%s firebase_key=%s charged=%s "
+                                "status=%s balance_after=%s otp_parser_pending=true",
+                                user_id, str(num_key)[:64],
+                                str(latest_key)[:160], first_message_charged,
+                                first_message_charge_status, first_message_balance)
                         text_body = firebase_message_text(latest_val)
                         sender = firebase_message_sender(latest_val)
                         custom_app_name = user_custom_app_session.get(user_id)
