@@ -9861,31 +9861,10 @@ async def _execute_full_cumulative_scan_unlocked(
                 async def inspect_one(d_id, d_val):
                     if (skip_existing_devices and
                             (url_clean, str(d_id)) in existing_device_identities):
-                        # Add-only scans normally skip cached nodes. Still
-                        # inspect their bounded message history for this
-                        # invalidation rule so a stale cached node cannot
-                        # survive merely because it was already in the pool.
-                        history_url = (
-                            f"{url_clean}/messages/{quote(str(d_id).strip(), safe='')}.json"
-                            f"?orderBy=%22$key%22&limitToLast={FIREBASE_SCAN_HISTORY_MESSAGE_LIMIT}"
-                        )
-                        async with device_inspect_limit:
-                            history_result = await fetch_json_async(
-                                session, history_url,
-                                timeout=FIREBASE_MESSAGES_REQUEST_TIMEOUT,
-                                retries=1, return_details=True,
-                                source="scan.history.cached_reward_filter")
-                        history_messages = history_result.get("data")
-                        if (history_result.get("success")
-                                and isinstance(history_messages, (dict, list))
-                                and has_repeated_reward_code_without_later_otp(
-                                    history_messages)):
-                            return {
-                                "url": url_clean, "key": str(d_id).strip(),
-                                "_scan_online": True,
-                                "_scan_reason": "repeated_spam_no_otp",
-                                "message_count": len(history_messages),
-                            }
+                        # Cached identities are maintained by the dedicated
+                        # ping-only health loop. Do not reread their SMS/message
+                        # history during discovery; inspect history only for new
+                        # identities or an explicit full/manual rescan.
                         return None
                     async with device_inspect_limit:
                         last_error = None
@@ -22602,9 +22581,9 @@ async def startup_device_scan_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         await execute_full_cumulative_scan(
             context.bot,
             scan_concurrency=FIREBASE_STARTUP_SCAN_WORKER_LIMIT,
-            # The first scan uses the same fifteen-worker normal-scan setting and
-            # health checks are paused by manual_scan_pending/rescan_lock.
-            # Do not let existing OTP sessions downgrade this startup pass.
+            # The persisted cache already contains extracted identities;
+            # startup discovery reads history only for newly seen nodes.
+            skip_existing_devices=True,
             cap_workers_during_otp=False)
     except (asyncio.CancelledError, GeneratorExit):
         return
@@ -22690,7 +22669,7 @@ def adaptive_automatic_scan_workers() -> int:
 
 
 async def hourly_device_scan_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Run a full live scan, then immediately queue the next pass."""
+    """Discover new identities, then immediately queue the next pass."""
     global automatic_scan_cycle_number, automatic_scan_next_run_at
     if not FIREBASE_AUTO_SCAN_ENABLED or application_stopping or is_service_paused():
         return
@@ -22724,13 +22703,13 @@ async def hourly_device_scan_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         await execute_full_cumulative_scan(
             context.bot,
             scan_concurrency=scan_workers,
-            # Re-read every device so number extraction and online state stay
-            # complete across every configured Firebase on every full cycle.
-            skip_existing_devices=False,
+            # Existing identities are ping-maintained by the health loop; only
+            # new identities need another message-history read.
+            skip_existing_devices=True,
         )
         after_devices = cached_device_identity_snapshot()
         scan_telemetry_status["current_pass"] = (
-            "Automatic full scan complete; existing numbers rechecked against filters")
+            "Automatic add-only scan complete; cached nodes ping-checked")
         detected = scan_telemetry_status.get("deactivated_firebase_detected", [])
         added = after_devices - before_devices
         removed = before_devices - after_devices
@@ -22804,9 +22783,12 @@ async def continuous_firebase_scan_job(context: ContextTypes.DEFAULT_TYPE) -> No
         await execute_full_cumulative_scan(
             context.application.bot,
             scan_concurrency=scan_workers,
+            # Cached identities are ping-maintained separately; history reads
+            # are reserved for new devices and explicit full/manual rescans.
+            skip_existing_devices=True,
         )
         scan_telemetry_status["current_pass"] = (
-            "Automatic Firebase scan complete; waiting for next interval")
+            "Automatic add-only scan complete; cached nodes ping-checked")
         scan_telemetry_status["pass_progress"] = (
             f"Completed {len(targets)}/{len(targets)} databases; "
             f"cycle {cycle_number} complete")
@@ -22861,7 +22843,10 @@ async def resume_interrupted_scan_job(context: ContextTypes.DEFAULT_TYPE) -> Non
         await execute_full_cumulative_scan(
             context.application.bot,
             scan_concurrency=min(FIREBASE_STARTUP_SCAN_WORKER_LIMIT,
-                                 FIREBASE_AUTO_SCAN_MAX_CONCURRENCY))
+                                 FIREBASE_AUTO_SCAN_MAX_CONCURRENCY),
+            # Resume only unfinished discovery for new identities; cached
+            # message histories are never reread by recovery scans.
+            skip_existing_devices=True)
     except (asyncio.CancelledError, GeneratorExit):
         return
     except Exception:
