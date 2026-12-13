@@ -2544,13 +2544,12 @@ user_multiple_numbers: Dict[int, List[Dict[str, Any]]] = {}
 # after this lock returns, so concurrent callback handlers cannot get the same
 # number or open a second mode for the same user.
 session_allocation_lock = asyncio.Lock()
-# Multiple-number sessions are capped at five feeds. Premium users can use
-# this mode; regular users remain on the single-number flow.
+# Multiple-number sessions are capped at five feeds for every user.
 MULTIPLE_NUMBER_MODE_LIMIT = 5
 PREMIUM_MULTIPLE_NUMBER_MODE_LIMIT = 5
-# Regular users get one number per session, which prevents a single request
-# from opening multiple live feeds.
-MULTIPLE_NUMBER_MODE_ADMIN_ONLY = True
+# Kept as a compatibility setting for existing deployments; false makes the
+# five-number mode available to all users.
+MULTIPLE_NUMBER_MODE_ADMIN_ONLY = False
 user_session_expiry: Dict[int, float] = {}
 zero_balance_notified_users: set = set()
 user_sent_msg_ids: Dict[int, List[int]] = {}
