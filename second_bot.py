@@ -15177,23 +15177,29 @@ async def background_sms_checker(
                         # Charge after the user's DM has been confirmed, using
                         # the same durable idempotency key.
                         try:
-                            if cache_key in session_otp_deducted_keys:
-                                live_charge_succeeded = False
-                                charged_balance = get_user_balance(user_id)
-                                charge_status = "already_charged"
-                            else:
-                                charge_lock = otp_balance_charge_locks.get(user_id)
-                                if charge_lock is None:
-                                    charge_lock = otp_balance_charge_locks[user_id] = asyncio.Lock()
-                                async with charge_lock:
-                                    live_charge_succeeded, charged_balance, charge_status = (
-                                        await deduct_otp_event_once_async(
-                                            user_id, session_charge_event_key))
+                            # Always verify the durable ledger. The in-memory
+                            # session flag may be stale (for example after a
+                            # non-OTP first message or a worker restart), while
+                            # the Mongo event key safely prevents double charge.
+                            charge_lock = otp_balance_charge_locks.get(user_id)
+                            if charge_lock is None:
+                                charge_lock = otp_balance_charge_locks[user_id] = asyncio.Lock()
+                            async with charge_lock:
+                                live_charge_succeeded, charged_balance, charge_status = (
+                                    await deduct_otp_event_once_async(
+                                        user_id, session_charge_event_key))
                             if charge_status in {
                                     "charged", "already_charged",
                                     "exempt_free_mode", "exempt_time_access"}:
                                 session_otp_deducted_keys.add(cache_key)
                                 balance_after_otp = charged_balance
+                                logger.info(
+                                    "OTP billing decision: user=%s device=%s "
+                                    "firebase_key=%s charged=%s status=%s "
+                                    "balance_after=%s",
+                                    user_id, str(num_key)[:64],
+                                    str(latest_key)[:160], live_charge_succeeded,
+                                    charge_status, charged_balance)
                                 if live_charge_succeeded:
                                     create_background_task(
                                         context,
