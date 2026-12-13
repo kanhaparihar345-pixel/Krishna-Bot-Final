@@ -3131,7 +3131,7 @@ def is_admin(user_id: int) -> bool:
 
 
 def can_use_multiple_number_mode(user_id: int) -> bool:
-    """Allow admins and explicitly granted premium users to use five feeds."""
+    """Allow admins and explicitly granted Premium users to use multi-feed mode."""
     return (not MULTIPLE_NUMBER_MODE_ADMIN_ONLY
             or is_premium(int(user_id)))
 
@@ -3148,7 +3148,26 @@ def multiple_number_button_label(user_id: int, prefix: str) -> str:
 
 
 def is_premium(user_id: int) -> bool:
-    return user_id == OWNER_ID or user_id in admin_users or user_id in premium_users
+    """Recognize IDs persisted as either integers or legacy numeric strings."""
+    try:
+        normalized_user_id = int(user_id)
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+    def includes_user_id(user_ids: Any) -> bool:
+        if not isinstance(user_ids, (list, tuple, set)):
+            return False
+        for candidate in user_ids:
+            try:
+                if int(candidate) == normalized_user_id:
+                    return True
+            except (TypeError, ValueError, OverflowError):
+                continue
+        return False
+
+    return (normalized_user_id == OWNER_ID
+            or includes_user_id(admin_users)
+            or includes_user_id(premium_users))
 
 
 def is_maintenance_active() -> bool:
@@ -11401,7 +11420,10 @@ async def _live_ticker_background_job_impl(
                         "━━━━━━━━━━━━━━━━━━━━━━"
                     )
                     multiple_keyboard = InlineKeyboardMarkup([
-                        [InlineKeyboardButton(btn_fancy(title_case("Next 5 Numbers")), callback_data="multiple_next")],
+                        [InlineKeyboardButton(
+                            btn_fancy(title_case(multiple_number_button_label(
+                                user_id, "Next"))),
+                            callback_data="multiple_next")],
                         [InlineKeyboardButton(btn_fancy(title_case("Back")), callback_data=("apps_otp_menu" if user_custom_app_session.get(user_id) else f"select_srv_{user_active_server_name.get(user_id, 'Server 1')}"))],
                         [InlineKeyboardButton(btn_fancy(title_case("Main Menu")), callback_data="main_menu")],
                         [InlineKeyboardButton(btn_fancy(title_case("Cancel Session")), callback_data="cancel_active_session")],
