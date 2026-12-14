@@ -16111,10 +16111,22 @@ async def _nobelots_verify_payment(info: Dict[str, Any], utr: str) -> Dict[str, 
     verified_transaction_id = str(data.get("transaction_id", "")).strip()
     if verified_transaction_id != provider_transaction_id:
         raise PaymentProviderError("TRANSACTION_ID_MISMATCH")
-    transaction_status = str(data.get("status", "")).strip().lower()
-    if transaction_status not in {"verified", "paid", "completed"}:
+    # The provider's transaction endpoint uses more status/reference aliases
+    # than the verify endpoint. Accept the same successful states handled by
+    # _nobelots_check_transaction, while still requiring exact QR, UTR and
+    # amount matches below before any balance is credited.
+    transaction_status = str(
+        data.get("status", data.get("payment_status", ""))
+    ).strip().casefold()
+    if transaction_status not in {
+            "verified", "paid", "completed", "success", "successful"}:
         raise PaymentProviderError("PAYMENT_NOT_VERIFIED")
-    verified_utr = re.sub(r"\s+", "", str(data.get("utr", data.get("payment_reference", "")))).upper()
+    verified_utr = re.sub(
+        r"\s+", "", str(
+            data.get("utr") or data.get("payment_reference") or
+            data.get("reference") or ""
+        )
+    ).upper()
     expected_utr = re.sub(r"\s+", "", utr).upper()
     if not verified_utr or verified_utr != expected_utr:
         raise PaymentProviderError("UTR_MISMATCH")
