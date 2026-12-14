@@ -3463,6 +3463,14 @@ def is_loan_account_number_message(message: Any) -> bool:
         str(message or ""), re.IGNORECASE))
 
 
+def is_bank_block_instruction_message(message: Any) -> bool:
+    """Reject mobile numbers that appear in bank SMS BLOCK <acct> to <phone> text."""
+    return bool(re.search(
+        r"\bBLOCK\s+(?:\d{4}|[X*]{4})\s+TO\s+"
+        r"(?:\+?91[-\s]?)?[6-9](?:[-\s]?\d){9}(?!\d)",
+        str(message or ""), re.IGNORECASE))
+
+
 def is_forwarding_message(message: Any) -> bool:
     """Recognize carrier call-forwarding messages needing special extraction."""
     return bool(re.search(r"\bforwarding\b", str(message or ""), re.IGNORECASE))
@@ -3494,6 +3502,8 @@ def first_unblocked_phone_number(message: Any, sender: Any = None) -> Optional[s
     blocklist remains a separate final safeguard.
     """
     text = str(message or "")
+    if is_bank_block_instruction_message(text):
+        return None
     if is_loan_account_number_message(text):
         return None
     if is_forwarding_message(text):
@@ -3593,6 +3603,8 @@ def explain_phone_extraction(raw_number: Any, message: Any, sender: Any) -> Dict
     reasons = []
     if is_loan_account_number_message(text):
         reasons.append("loan account number safeguard")
+    if is_bank_block_instruction_message(text):
+        reasons.append("bank BLOCK account-to-phone instruction safeguard")
     if is_sender_blocked(sender):
         reasons.append("sender is blocked")
     if is_message_keyword_blocked(text):
@@ -5067,6 +5079,9 @@ def recent_otp_device_pool(server: str) -> List[Dict[str, Any]]:
             continue
         if (is_sim_replacement_request_message(item.get("source_message"))
                 or is_sim_replacement_request_message(item.get("last_message"))):
+            continue
+        if (is_bank_block_instruction_message(item.get("source_message", ""))
+                or is_bank_block_instruction_message(item.get("last_message", ""))):
             continue
         # Normally extraction is sender-verified; explicit trusted number-source
         # markers remain a deliberate fallback for feeds with generic senders.
