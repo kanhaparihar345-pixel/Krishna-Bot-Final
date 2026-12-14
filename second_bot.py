@@ -14746,14 +14746,11 @@ async def background_sms_checker(
                                 app_entries = []
                                 app_otp_length = None
 
-                            # An app-level length is an independent match path:
-                            # a standalone exact-length code qualifies even when
-                            # no sender/format/keyword rule matches.
+                            # The app-level length constrains code extraction,
+                            # but must not authorize a notification on its own.
                             if app_otp_length is not None:
                                 extracted_otp = extract_otp_with_exact_digit_count(
                                     text_body, app_otp_length)
-                                if extracted_otp:
-                                    matched = True
 
                             for entry in app_entries:
                                 rule_otp = match_custom_app_rule_otp(
@@ -14774,20 +14771,24 @@ async def background_sms_checker(
                                     keyword_match_without_otp = True
                                     matched = True
 
-                            if matched:
-                                service_name = custom_app_name
-                            else:
-                                # Never lose a real node row because a custom
-                                # app rule or OTP parser failed to recognize
-                                # it. Deliver it as a plain SMS below and log
-                                # the parser miss for rule correction.
-                                service_name = custom_app_name
+                            if not matched:
+                                # App sessions are rule-gated. Do not let the
+                                # generic parser turn an unrelated SMS/code
+                                # into an App OTP when no configured rule hit.
                                 logger.warning(
-                                    "OTP parser/custom-app rule did not match; "
-                                    "using generic SMS fallback: user=%s device=%s "
-                                    "firebase_key=%s body=%r",
-                                    user_id, str(num_key)[:64],
+                                    "Custom App SMS ignored: no configured rule matched; "
+                                    "user=%s app=%s device=%s firebase_key=%s body=%r",
+                                    user_id, str(custom_app_name)[:80],
+                                    str(num_key)[:64],
                                     str(latest_key)[:160], text_body[:240])
+                                otp_processed_message_keys.setdefault(
+                                    cache_key, set()).add(latest_token)
+                                last_seen_msg_id[cache_key] = latest_token
+                                log_sms_skip_once(
+                                    cache_key, latest_key,
+                                    "custom_app_rule_no_match", latest_val)
+                                return
+                            service_name = custom_app_name
                         else:
                             extracted_otp = extract_otp_from_message(text_body)
 
