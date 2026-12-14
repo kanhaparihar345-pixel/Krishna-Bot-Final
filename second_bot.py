@@ -335,6 +335,8 @@ scan_telemetry_status = {
     "deactivated_firebase_detected": [],
     "deactivated_firebase_urls": [],
     "deactivated_firebase_cleanup_failed": False,
+    "removed_unsuccessful_firebase_urls": [],
+    "unsuccessful_firebase_cleanup_failed": False,
     "database_errors": [],
     "number_review": {"counts": {}, "records": {}},
     "text_filter_rule_counts": {},
@@ -8313,6 +8315,8 @@ async def firebasestatus_command(
         f"⚠️ <code>{database_outcomes.get('failed', 0) + database_outcomes.get('exception', 0)}</code> failed; "
         f"🗑 <code>{database_outcomes.get('deactivated', 0)}</code> deactivated"
     )
+    removed_database_count = len(
+        scan_telemetry_status.get("removed_unsuccessful_firebase_urls", []))
     completed_databases = min(total_configured_dbs, len(database_results))
     progress_ratio = (
         completed_databases / total_configured_dbs if total_configured_dbs else 0)
@@ -8350,7 +8354,8 @@ async def firebasestatus_command(
         f"🌐 <b>{fancy('Network telemetry')}</b>\n"
         f"   p95 clients/history <code>{scan_request_p95('scan.clients')} / {scan_request_p95('scan.history')}</code>\n"
         f"   Downloaded <code>{clients_mb:.1f} MB / {history_mb:.1f} MB</code>\n"
-        f"   Database reads {database_audit_text}\n\n"
+        f"   Database reads {database_audit_text}\n"
+        f"   Unsuccessful URLs removed from bot: <code>{removed_database_count}</code>\n\n"
         f"⚡ <b>{fancy(f'Scan phases · {len(FIREBASE_SCAN_TIMEOUTS)} checkpoints')}</b>\n"
         f"{phase_lines}\n\n"
         f"<i>{fancy('Use Firebase Stats & Filters for detailed eligibility counts.')}</i>\n"
@@ -9669,6 +9674,8 @@ async def _execute_full_cumulative_scan_unlocked(
     scan_telemetry_status["deactivated_firebase_detected"] = []
     scan_telemetry_status["deactivated_firebase_urls"] = []
     scan_telemetry_status["deactivated_firebase_cleanup_failed"] = False
+    scan_telemetry_status["removed_unsuccessful_firebase_urls"] = []
+    scan_telemetry_status["unsuccessful_firebase_cleanup_failed"] = False
     scan_telemetry_status["database_scan_results"] = []
     total_urls = sum(
         1 for server_name, urls in servers_data.items()
@@ -10078,15 +10085,16 @@ async def _execute_full_cumulative_scan_unlocked(
                     "url", res[0] if isinstance(res, tuple) else "")
                 or ""
             ).strip().rstrip("/")
-            if (str(scan_result_meta.get("outcome", "")).casefold() == "empty"
-                    and result_url):
-                invalid_scan_urls_by_server.setdefault(str(srv_name), set()).add(
-                    normalize_firebase_database_url(result_url) or result_url)
             scan_outcome = str(scan_result_meta.get("outcome", "")).casefold()
-            # Empty, timed-out, or otherwise failed reads are transient scan
-            # results, not proof that an admin-configured Firebase URL should
-            # be deleted. Keep the URL in MongoDB and retain its old cache;
-            # only the explicit deactivation audit below may trigger cleanup.
+            # Owner-approved aggressive cleanup: only URLs that returned a
+            # complete non-empty successful snapshot remain configured. Empty,
+            # failed, exception, and deactivated outcomes are removed after the
+            # full scan commits; unscanned URLs are never touched.
+            if scan_outcome != "success" and result_url:
+                normalized_result_url = (
+                    normalize_firebase_database_url(result_url) or result_url)
+                invalid_scan_urls_by_server.setdefault(
+                    str(srv_name), set()).add(normalized_result_url)
             scan_telemetry_status["database_scan_results"].append({
                 "server": str(srv_name),
                 "url": result_url or "unknown",
@@ -10228,10 +10236,11 @@ async def _execute_full_cumulative_scan_unlocked(
     update_pool = any_snapshot_succeeded or any_deactivated or any_invalid_scan_url
     cleanup_failed = False
     committed_deactivated_urls: List[Dict[str, Any]] = []
+    committed_unsuccessful_urls: List[Dict[str, Any]] = []
 
-    # Commit audit-based URL removals and cache purges together, only after the
-    # complete scan has finished. Failed/empty URLs are removed automatically;
-    # a cancelled scan never reaches this commit block.
+    # Commit all non-success URL removals and matching cache purges together,
+    # only after the complete scan has finished. A cancelled scan never reaches
+    # this commit block.
     async with json_lock:
         async with pool_lock:
             # A server/Firebase import may have completed while this scan was
@@ -10347,8 +10356,46 @@ async def _execute_full_cumulative_scan_unlocked(
                     node_failure_counts.clear()
                 if any_invalid_scan_url:
                     logger.info(
-                        "Removed %s failed/empty Firebase URLs from config and cache",
+                        "Removed %s unsuccessful Firebase URLs from config and cache",
                         len(invalid_scan_urls))
+                original_config_entries = {
+                    (str(server), normalize_firebase_database_url(url)): str(url).strip().rstrip("/")
+                    for server, urls in original_servers.items()
+                    if isinstance(urls, (list, tuple))
+                    for url in urls
+                    if isinstance(url, str) and url.strip()
+                    and normalize_firebase_database_url(url)
+                }
+                updated_config_entries = {
+                    (str(server), normalize_firebase_database_url(url))
+                    for server, urls in updated_servers.items()
+                    if isinstance(urls, (list, tuple))
+                    for url in urls
+                    if isinstance(url, str) and url.strip()
+                    and normalize_firebase_database_url(url)
+                }
+                removed_config_entries = (
+                    set(original_config_entries) - updated_config_entries)
+                result_by_identity = {}
+                result_by_url = {}
+                for result in scan_telemetry_status.get("database_scan_results", []):
+                    if not isinstance(result, dict) or result.get("outcome") == "success":
+                        continue
+                    result_url = normalize_firebase_database_url(result.get("url"))
+                    if not result_url:
+                        continue
+                    result_by_identity[(str(result.get("server", "")), result_url)] = result
+                    result_by_url.setdefault(result_url, result)
+                for identity in sorted(removed_config_entries):
+                    server, normalized_url = identity
+                    source_result = (result_by_identity.get(identity)
+                                     or result_by_url.get(normalized_url, {}))
+                    committed_unsuccessful_urls.append({
+                        "server": server,
+                        "url": original_config_entries[identity],
+                        "outcome": source_result.get("outcome", "unsuccessful"),
+                        "reason": source_result.get("reason", "unsuccessful scan result"),
+                    })
                 if any_deactivated:
                     original_urls = {
                         normalize_firebase_database_url(url)
@@ -10380,6 +10427,8 @@ async def _execute_full_cumulative_scan_unlocked(
     scan_telemetry_status["deactivated_firebase_detected"] = deactivated_firebase_report
     scan_telemetry_status["deactivated_firebase_urls"] = committed_deactivated_urls
     scan_telemetry_status["deactivated_firebase_cleanup_failed"] = cleanup_failed
+    scan_telemetry_status["removed_unsuccessful_firebase_urls"] = committed_unsuccessful_urls
+    scan_telemetry_status["unsuccessful_firebase_cleanup_failed"] = cleanup_failed
 
     if any_snapshot_succeeded:
         final_pool_identities = {
@@ -10872,23 +10921,34 @@ async def run_manual_scan_and_report(
         after_count = sum(len(pool) for pool in cached_servers_pool.values())
         detected = scan_telemetry_status.get("deactivated_firebase_detected", [])
         removed = scan_telemetry_status.get("deactivated_firebase_urls", [])
-        cleanup_failed = bool(scan_telemetry_status.get("deactivated_firebase_cleanup_failed"))
+        removed_unsuccessful = scan_telemetry_status.get(
+            "removed_unsuccessful_firebase_urls", [])
+        cleanup_failed = bool(scan_telemetry_status.get(
+            "unsuccessful_firebase_cleanup_failed"))
+        removed_outcomes = Counter(
+            item.get("outcome", "unsuccessful")
+            for item in removed_unsuccessful if isinstance(item, dict))
         if cleanup_failed:
+            unsuccessful_detected = sum(
+                1 for item in scan_telemetry_status.get("database_scan_results", [])
+                if isinstance(item, dict) and item.get("outcome") != "success")
             cleanup_summary = (
-                f"⚠️ Confirmed deactivated URLs detected: <code>{len(detected)}</code>; "
+                f"⚠️ Unsuccessful URLs detected: <code>{unsuccessful_detected}</code>; "
                 "database save failed, so cleanup was rolled back."
             )
         else:
             cleanup_summary = (
-                f"🗑 Confirmed deactivated Firebase URLs removed: <code>{len(removed)}</code>"
+                f"🗑 Unsuccessful Firebase URLs removed from bot: <code>{len(removed_unsuccessful)}</code> "
+                f"(empty <code>{removed_outcomes.get('empty', 0)}</code>, "
+                f"failed <code>{removed_outcomes.get('failed', 0) + removed_outcomes.get('exception', 0)}</code>, "
+                f"deactivated <code>{removed_outcomes.get('deactivated', 0)}</code>)"
             )
         report = (
             f"✅ <b>{html.escape(report_label)} Firebase scan complete</b>\n\n"
             f"📱 Active devices now: <code>{after_count}</code>\n"
             f"📌 Before scan: <code>{before_count}</code>\n"
             f"{cleanup_summary}\n"
-            "Only complete verified empty/zero-online snapshots or confirmed HTTP 404/410 roots are removed; "
-            "timeouts, permission errors, unknown device states and server errors are preserved."
+            "Only databases with a successful non-empty snapshot remain configured; unscanned URLs are untouched."
         )
     except Exception as exc:
         after_count = sum(len(pool) for pool in cached_servers_pool.values())
@@ -22612,14 +22672,23 @@ def build_automatic_firebase_cycle_report(
     successful = sum(
         1 for result in scan_results
         if isinstance(result, dict)
-        and result.get("outcome") in {"success", "empty"}
+        and result.get("outcome") == "success"
     )
+    removed_urls = scan_telemetry_status.get(
+        "removed_unsuccessful_firebase_urls", [])
+    removed_outcomes = Counter(
+        item.get("outcome", "unsuccessful")
+        for item in removed_urls if isinstance(item, dict))
     lines = [
         "Automatic Firebase full scan cycle complete",
         f"Cycle number: {cycle_number}",
         f"Firebase targets in full cycle: {len(cycle_targets)}",
         f"Databases completed: {len(scan_results)}",
-        f"Successful databases: {successful}",
+        f"Successful databases retained: {successful}",
+        f"Unsuccessful database URLs removed from bot: {len(removed_urls)}",
+        f"  Empty removed: {removed_outcomes.get('empty', 0)}",
+        f"  Failed/exception removed: {removed_outcomes.get('failed', 0) + removed_outcomes.get('exception', 0)}",
+        f"  Deactivated removed: {removed_outcomes.get('deactivated', 0)}",
         f"Devices added: {len(added)}",
         f"Devices removed: {len(removed)}",
         f"Current cached device pool: {len(after_devices)}",
@@ -22634,6 +22703,11 @@ def build_automatic_firebase_cycle_report(
     lines.extend(f"+ {url} | {key}" for url, key in sorted(added))
     lines.extend(["", "Removed device identities:"])
     lines.extend(f"- {url} | {key}" for url, key in sorted(removed))
+    lines.extend(["", "Removed unsuccessful database URLs:"])
+    lines.extend(
+        f"- {item.get('server', 'unknown')}: {item.get('url', 'unknown')} "
+        f"[{item.get('outcome', 'unsuccessful')}: {item.get('reason', 'unknown')}]"
+        for item in removed_urls if isinstance(item, dict))
     return "\n".join(lines) + "\n"
 
 
@@ -22685,6 +22759,8 @@ async def hourly_device_scan_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         scan_telemetry_status["current_pass"] = (
             "Automatic add-only scan complete; cached nodes ping-checked")
         detected = scan_telemetry_status.get("deactivated_firebase_detected", [])
+        removed_unsuccessful = scan_telemetry_status.get(
+            "removed_unsuccessful_firebase_urls", [])
         added = after_devices - before_devices
         removed = before_devices - after_devices
         scan_telemetry_status["pass_progress"] = (
@@ -22692,7 +22768,7 @@ async def hourly_device_scan_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             "next full cycle queued continuously")
         # Avoid sending an owner document for every no-op live cycle. Notify
         # only when the pool or Firebase configuration actually changed.
-        if added or removed or detected:
+        if added or removed or detected or removed_unsuccessful:
             report = build_automatic_firebase_cycle_report(
                 cycle_number, targets, before_devices, after_devices, cycle_started)
             report_bytes = BytesIO(report.encode("utf-8"))
@@ -22702,7 +22778,8 @@ async def hourly_device_scan_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                     chat_id=OWNER_ID, document=report_bytes,
                     filename=report_bytes.name,
                     caption=(f"Firebase live scan cycle {cycle_number} complete: "
-                             f"{len(added)} added, {len(removed)} removed."),
+                             f"{len(added)} devices added, {len(removed)} devices removed, "
+                             f"{len(removed_unsuccessful)} unsuccessful databases removed from bot."),
                 )
             except Exception as notify_exc:
                 logger.warning(
