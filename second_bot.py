@@ -11923,9 +11923,9 @@ async def handle_incoming_text_or_file(
     # or context.user_data was lost.
     if update.message and update.message.text:
         submitted_reference = re.sub(r"\s+", "", update.message.text).upper()
-        looks_like_utr = bool(re.fullmatch(
-            r"(?:\d{12}|\d{10}|FMPIB[A-Z0-9]{5,})", submitted_reference
-        ))
+        # Manual UPI references vary in length; AutoPay's provider-specific
+        # validator runs later, after a matching pending QR has been resolved.
+        looks_like_utr = bool(re.fullmatch(r"[A-Z0-9]{8,35}", submitted_reference))
         current_state = user_search_state.get(user_id)
         if looks_like_utr and current_state is None:
             now_ms = int(time.time() * 1000)
@@ -11936,13 +11936,44 @@ async def handle_incoming_text_or_file(
                 and int(info.get("expires_ms", 0)) > now_ms
             ]
             if len(pending_requests) == 1:
-                user_search_state[user_id] = "waiting_deposit_utr"
-                context.user_data["deposit_request_id"] = pending_requests[0]
+                request_id = pending_requests[0]
+                pending_info = deposit_requests[request_id]
+                if pending_info.get("mode") == "manual":
+                    user_search_state[user_id] = "waiting_manual_utr"
+                    context.user_data["manual_deposit_request_id"] = request_id
+                else:
+                    user_search_state[user_id] = "waiting_deposit_utr"
+                    context.user_data["deposit_request_id"] = request_id
             elif not pending_requests:
-                await update.message.reply_text(
-                    fancy("❌ No active payment session. Generate a QR and tap Check Payment first.")
-                )
-                return
+                # Another bot worker may own the cache; refresh once from the
+                # durable store before telling the user that their QR is missing.
+                try:
+                    latest = await db_load_doc(col_deposits, "deposit_requests", {})
+                    if isinstance(latest, dict):
+                        deposit_requests.update(latest)
+                except Exception:
+                    pass
+                pending_requests = [
+                    request_id for request_id, info in deposit_requests.items()
+                    if isinstance(info, dict)
+                    and int(info.get("user_id", 0)) == int(user_id)
+                    and info.get("status") == "pending"
+                    and int(info.get("expires_ms", 0)) > now_ms
+                ]
+                if len(pending_requests) == 1:
+                    request_id = pending_requests[0]
+                    pending_info = deposit_requests[request_id]
+                    if pending_info.get("mode") == "manual":
+                        user_search_state[user_id] = "waiting_manual_utr"
+                        context.user_data["manual_deposit_request_id"] = request_id
+                    else:
+                        user_search_state[user_id] = "waiting_deposit_utr"
+                        context.user_data["deposit_request_id"] = request_id
+                else:
+                    await update.message.reply_text(
+                        fancy("❌ No active payment session. Aapka QR expire ho gaya ho sakta hai; Deposit menu se status refresh karke naya QR banayein.")
+                    )
+                    return
             else:
                 await update.message.reply_text(
                     fancy("⚠️ Multiple payment QR sessions are active. Tap Check Payment on the QR you paid, then enter its UTR.")
@@ -12822,10 +12853,36 @@ async def handle_incoming_text_or_file(
             request_id = context.user_data.get("deposit_request_id")
             info = deposit_requests.get(request_id) if request_id else None
             if not info or int(info.get("user_id", 0)) != int(user_id):
-                user_search_state[user_id] = None
-                context.user_data.pop("deposit_request_id", None)
-                await update.message.reply_text(fancy("❌ Active payment session nahi mila. Naya QR generate karein."))
-                return
+                # State/context can be lost on restart or when a QR was created
+                # by another worker. Resolve the user's one live automatic QR.
+                now_ms = int(time.time() * 1000)
+                matches = [(rid, item) for rid, item in deposit_requests.items()
+                           if isinstance(item, dict)
+                           and int(item.get("user_id", 0)) == int(user_id)
+                           and item.get("mode") != "manual"
+                           and item.get("status") == "pending"
+                           and int(item.get("expires_ms", 0)) > now_ms]
+                if not matches:
+                    try:
+                        latest = await db_load_doc(col_deposits, "deposit_requests", {})
+                        if isinstance(latest, dict):
+                            deposit_requests.update(latest)
+                    except Exception:
+                        pass
+                    matches = [(rid, item) for rid, item in deposit_requests.items()
+                               if isinstance(item, dict)
+                               and int(item.get("user_id", 0)) == int(user_id)
+                               and item.get("mode") != "manual"
+                               and item.get("status") == "pending"
+                               and int(item.get("expires_ms", 0)) > now_ms]
+                if len(matches) == 1:
+                    request_id, info = matches[0]
+                    context.user_data["deposit_request_id"] = request_id
+                else:
+                    user_search_state[user_id] = None
+                    context.user_data.pop("deposit_request_id", None)
+                    await update.message.reply_text(fancy("❌ Active payment session nahi mila. QR expire hua ho sakta hai; naya QR generate karein."))
+                    return
             if info.get("status") == "paid":
                 user_search_state[user_id] = None
                 context.user_data.pop("deposit_request_id", None)
@@ -19917,8 +19974,16 @@ async def button_handler(
     if data.startswith("manual_utr_"):
         request_id = data.replace("manual_utr_", "", 1)
         info = deposit_requests.get(request_id)
+        if not info:
+            try:
+                latest = await db_load_doc(col_deposits, "deposit_requests", {})
+                if isinstance(latest, dict):
+                    deposit_requests.update(latest)
+                    info = deposit_requests.get(request_id)
+            except Exception:
+                pass
         if not info or info.get("mode") != "manual" or int(info.get("user_id", 0)) != int(user_id) or info.get("status") != "pending":
-            await safe_query_answer(query, fancy("Manual request nahi mila."), show_alert=True)
+            await safe_query_answer(query, fancy("Manual request nahi mila ya QR expire ho gaya."), show_alert=True)
             return
         if int(time.time() * 1000) >= int(info.get("expires_ms", 0)):
             info.update({"status": "expired", "expired_at": time.time()})
@@ -20050,9 +20115,17 @@ async def button_handler(
     if data.startswith("check_deposit_"):
         request_id = data.replace("check_deposit_", "", 1)
         info = deposit_requests.get(request_id)
+        if not info:
+            try:
+                latest = await db_load_doc(col_deposits, "deposit_requests", {})
+                if isinstance(latest, dict):
+                    deposit_requests.update(latest)
+                    info = deposit_requests.get(request_id)
+            except Exception:
+                pass
         if not info or int(info.get("user_id", 0)) != int(user_id):
             if query.message:
-                await query.message.reply_text(fancy("❌ Deposit session nahi mila."))
+                await query.message.reply_text(fancy("❌ Deposit session nahi mila. QR expire hua ho sakta hai; naya QR generate karein."))
             return
         if info.get("status") == "paid":
             if query.message:
@@ -23084,6 +23157,23 @@ async def post_init(application: ApplicationBuilder) -> None:
     # This avoids a redundant extra referral_data read on the startup path.
     load_started = time.monotonic()
     await load_all_from_mongodb()
+    # Re-arm timers for persisted QR sessions after restarts. Without this,
+    # payment QR captions remain frozen and expired requests look active.
+    now_ms = int(time.time() * 1000)
+    for request_id, info in list(deposit_requests.items()):
+        if (not isinstance(info, dict) or info.get("status") != "pending"):
+            continue
+        if int(info.get("expires_ms", 0)) <= now_ms:
+            info.update({"status": "expired", "expired_at": time.time()})
+            continue
+        job_name = f"deposit_countdown_{request_id}"
+        if not job_queue.get_jobs_by_name(job_name):
+            job_queue.run_repeating(
+                deposit_countdown_job, interval=10.0, first=1.0,
+                data=request_id, name=job_name,
+                job_kwargs={"max_instances": 1, "coalesce": True,
+                            "misfire_grace_time": 20},
+            )
     if (not isinstance(referral_data, dict)
             or not isinstance(referral_data.get("users"), dict)):
         raise RuntimeError(
