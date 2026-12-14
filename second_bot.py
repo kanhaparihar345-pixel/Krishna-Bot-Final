@@ -12773,6 +12773,9 @@ async def handle_incoming_text_or_file(
                 await update.message.reply_text(fancy("⏳ Verification chal rahi hai. Kuch seconds baad dobara try karein."))
                 return
             info["last_manual_check"] = time.time()
+            info["recovery_utr"] = utr
+            if not await _persist_deposit_request_patch(request_id, info):
+                logger.warning("Could not persist recovery UTR for request %s", request_id)
             status_message = await update.message.reply_text(fancy("🔎 Provider se UTR aur QR amount verify kar raha hoon..."))
             try:
                 payment = await _nobelots_verify_payment(info, utr)
@@ -17465,8 +17468,10 @@ async def reconcile_paid_deposits_from_ledger() -> None:
             topup_type = info.get("topup_type", "points")
             time_minutes = get_deposit_time_minutes(info) if topup_type == "time" else 0
             expected_transaction_id = str(
-                info.get("provider_transaction_id")
+                info.get("verified_transaction_id")
+                or info.get("provider_transaction_id")
                 or info.get("transaction_id")
+                or info.get("recovery_utr")
                 or info.get("utr")
                 or ""
             )
@@ -17574,6 +17579,17 @@ async def _finish_deposit(context: ContextTypes.DEFAULT_TYPE, request_id: str,
                     logger.error("Rejected duplicate payment reference for request %s", request_id)
                     return False
 
+        # Save the verified transaction identity before attempting the balance
+        # write. If MongoDB commits the ledger but this process loses the write
+        # acknowledgement/restarts, reconciliation can still match the entry.
+        info["verified_transaction_id"] = transaction_id
+        info["verified_payment_reference"] = payment_reference
+        info["verified_payment_at"] = time.time()
+        if not await _persist_deposit_request_patch(request_id, info):
+            logger.warning(
+                "Verified payment identity marker not persisted before credit for %s",
+                request_id)
+
         target_uid = int(info["user_id"])
         amount = int(info["amount"])
         topup_type = "time" if info.get("topup_type", "points") == "time" else "points"
@@ -17591,19 +17607,26 @@ async def _finish_deposit(context: ContextTypes.DEFAULT_TYPE, request_id: str,
             if not manual_mode else None
         )
         credit_paid_at = None
-        try:
-            await col_users.update_one(
-                {"_id": "referral_data"},
-                {"$setOnInsert": {"data": {"users": {}, "payment_ledger": {}}}},
-                upsert=True,
-            )
-            stored_doc = await col_users.find_one(
-                {"_id": "referral_data"},
-                {"data.payment_ledger": 1, f"data.users.{user_str}": 1},
-            )
-        except Exception as exc:
-            logger.error("Could not read balance state for request %s (%s)",
-                         request_id, type(exc).__name__)
+        stored_doc = None
+        for read_attempt in range(3):
+            try:
+                await col_users.update_one(
+                    {"_id": "referral_data"},
+                    {"$setOnInsert": {"data": {"users": {}, "payment_ledger": {}}}},
+                    upsert=True,
+                )
+                stored_doc = await col_users.find_one(
+                    {"_id": "referral_data"},
+                    {"data.payment_ledger": 1, f"data.users.{user_str}": 1},
+                )
+                break
+            except Exception as exc:
+                logger.warning(
+                    "Could not read balance state for request %s (attempt %s/3, %s)",
+                    request_id, read_attempt + 1, type(exc).__name__)
+                if read_attempt < 2:
+                    await asyncio.sleep(0.2 * (2 ** read_attempt))
+        else:
             return False
         stored_data = copy.deepcopy(
             stored_doc.get("data") if isinstance(stored_doc, dict) and
@@ -17695,53 +17718,39 @@ async def _finish_deposit(context: ContextTypes.DEFAULT_TYPE, request_id: str,
                 "new_balance": copy.deepcopy(new_balance_expr),
                 "new_access_until": copy.deepcopy(new_access_expr),
             }
-            try:
-                result = await col_users.update_one(
-                    {"_id": "referral_data", f"data.payment_ledger.{ledger_key}": {"$exists": False}},
-                    [{"$set": {
-                        f"data.users.{user_str}.balance": new_balance_expr,
-                        f"data.users.{user_str}.referral_access_until": new_access_expr,
-                        f"data.users.{user_str}.access_time_paused_at": {
-                            "$cond": [authorized_expr, 0, pause_anchor_expr]},
-                        f"data.payment_ledger.{ledger_key}": ledger_entry,
-                    }}],
-                )
-                write_confirmed = (
-                    getattr(result, "acknowledged", True) is not False
-                    and getattr(result, "matched_count", 0) > 0
-                )
-            except Exception as exc:
-                write_confirmed = False
-                logger.warning("Balance/time+ledger write returned %s for request %s; checking commit state",
-                               type(exc).__name__, request_id)
-
-            if not write_confirmed:
+            # The ledger-key absence predicate makes every retry idempotent: if
+            # MongoDB committed but the client timed out, a retry cannot credit
+            # the balance twice. Read the ledger after each attempt to resolve
+            # ambiguous write acknowledgements before reporting failure.
+            latest_data = {}
+            existing_entry = None
+            for commit_attempt in range(3):
                 try:
-                    latest_doc = await col_users.find_one(
-                        {"_id": "referral_data"},
-                        {"data.payment_ledger": 1, f"data.users.{user_str}": 1},
+                    result = await col_users.update_one(
+                        {"_id": "referral_data",
+                         f"data.payment_ledger.{ledger_key}": {"$exists": False}},
+                        [{"$set": {
+                            f"data.users.{user_str}.balance": new_balance_expr,
+                            f"data.users.{user_str}.referral_access_until": new_access_expr,
+                            f"data.users.{user_str}.access_time_paused_at": {
+                                "$cond": [authorized_expr, 0, pause_anchor_expr]},
+                            f"data.payment_ledger.{ledger_key}": ledger_entry,
+                        }}],
                     )
-                    latest_data = latest_doc.get("data", {}) if isinstance(latest_doc, dict) else {}
-                    existing_entry = latest_data.get("payment_ledger", {}).get(ledger_key)
-                except Exception:
-                    existing_entry = None
-                    latest_data = {}
-                if not _ledger_entry_matches(
-                        existing_entry, request_id, target_uid, amount, transaction_id,
-                        topup_type, time_minutes, provider_account):
-                    logger.error("Balance/time+ledger commit not confirmed for request %s", request_id)
-                    return False
-                stored_data = latest_data
-                new_balance = int(existing_entry["new_balance"])
-                new_access_until = float(existing_entry.get("new_access_until", 0) or 0)
-                credit_paid_at = (
-                    _payment_timestamp_seconds(existing_entry.get("paid_at")) or credit_paid_at
-                )
-                provider_payment_at = (
-                    _payment_timestamp_seconds(existing_entry.get("leaderboard_at"))
-                    or provider_payment_at
-                )
-            else:
+                    write_confirmed = (
+                        getattr(result, "acknowledged", True) is not False
+                        and getattr(result, "matched_count", 0) > 0
+                    )
+                    if not write_confirmed:
+                        logger.warning(
+                            "Payment ledger write not acknowledged for %s (attempt %s/3); checking commit state",
+                            request_id, commit_attempt + 1)
+                except Exception as exc:
+                    write_confirmed = False
+                    logger.warning(
+                        "Balance/time+ledger write returned %s for request %s (attempt %s/3); checking commit state",
+                        type(exc).__name__, request_id, commit_attempt + 1)
+
                 try:
                     latest_doc = await col_users.find_one(
                         {"_id": "referral_data"},
@@ -17750,24 +17759,32 @@ async def _finish_deposit(context: ContextTypes.DEFAULT_TYPE, request_id: str,
                     latest_data = latest_doc.get("data", {}) if isinstance(latest_doc, dict) else {}
                     existing_entry = latest_data.get("payment_ledger", {}).get(ledger_key)
                 except Exception as exc:
-                    logger.error("Credit committed but reward readback failed for %s (%s)",
-                                 request_id, type(exc).__name__)
-                    return False
-                if not _ledger_entry_matches(
+                    latest_data = {}
+                    existing_entry = None
+                    logger.warning(
+                        "Payment ledger readback failed for %s (attempt %s/3, %s)",
+                        request_id, commit_attempt + 1, type(exc).__name__)
+
+                if _ledger_entry_matches(
                         existing_entry, request_id, target_uid, amount, transaction_id,
                         topup_type, time_minutes, provider_account):
-                    logger.error("Atomic payment+reward write not visible for request %s", request_id)
-                    return False
-                stored_data = latest_data
-                new_balance = int(existing_entry["new_balance"])
-                new_access_until = float(existing_entry.get("new_access_until", 0) or 0)
-                credit_paid_at = (
-                    _payment_timestamp_seconds(existing_entry.get("paid_at")) or credit_paid_at
-                )
-                provider_payment_at = (
-                    _payment_timestamp_seconds(existing_entry.get("leaderboard_at"))
-                    or provider_payment_at
-                )
+                    break
+                if commit_attempt < 2:
+                    await asyncio.sleep(0.2 * (2 ** commit_attempt))
+            else:
+                logger.error("Balance/time+ledger commit not confirmed for request %s", request_id)
+                return False
+
+            stored_data = latest_data
+            new_balance = int(existing_entry["new_balance"])
+            new_access_until = float(existing_entry.get("new_access_until", 0) or 0)
+            credit_paid_at = (
+                _payment_timestamp_seconds(existing_entry.get("paid_at")) or credit_paid_at
+            )
+            provider_payment_at = (
+                _payment_timestamp_seconds(existing_entry.get("leaderboard_at"))
+                or provider_payment_at
+            )
 
         # This one-document write is the authoritative, idempotent balance commit.
         # The DB reads above use a projection; never replace the full in-memory
@@ -17885,14 +17902,39 @@ async def recover_deposit_command(
         return
     if len(context.args) not in {1, 2}:
         await update.effective_message.reply_text(
-            f"{fancy('Usage:')} <code>/recoverdeposit &lt;UTR&gt;</code> {fancy('ya')} "
+            f"{fancy('Usage:')} <code>/recoverdeposit &lt;RequestID&gt;</code>, "
+            f"<code>/recoverdeposit &lt;UTR&gt;</code> {fancy('ya')} "
             f"<code>/recoverdeposit &lt;RequestID&gt; &lt;UTR&gt;</code>",
             parse_mode="HTML",
         )
         return
 
-    request_id = context.args[0].strip().upper() if len(context.args) == 2 else None
+    await refresh_payment_state_from_mongodb()
+    first_arg = context.args[0].strip().upper()
+    request_id = first_arg if len(context.args) == 2 else None
     utr = context.args[-1].strip().upper()
+    if len(context.args) == 1:
+        possible_request = deposit_requests.get(first_arg)
+        if (isinstance(possible_request, dict)
+                and int(possible_request.get("user_id", 0)) == int(user.id)):
+            request_id = first_arg
+            if possible_request.get("status") == "paid":
+                await update.effective_message.reply_text(
+                    f"✅ {fancy('Is request ka balance ledger mein already credited hai.')} "
+                    f"{fancy('Request:')} <code>{html.escape(first_arg)}</code>",
+                    parse_mode="HTML",
+                )
+                return
+            utr = str(possible_request.get("recovery_utr")
+                      or possible_request.get("utr") or "").strip().upper()
+            if not utr:
+                await update.effective_message.reply_text(
+                    f"{fancy('Is request ka UTR saved nahi hai. Recovery ke liye')} "
+                    f"<code>/recoverdeposit {html.escape(first_arg)} &lt;UTR&gt;</code> "
+                    f"{fancy('bhejein.')}",
+                    parse_mode="HTML",
+                )
+                return
     if not re.fullmatch(r"(?:\d{12}|\d{10}|FMPIB[A-Z0-9]{5,})", re.sub(r"\s+", "", utr)):
         await update.effective_message.reply_text(fancy("❌ UTR format sahi nahi lag raha."))
         return
