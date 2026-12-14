@@ -6976,41 +6976,6 @@ async def deduct_otp_event_once_async(
         return False, get_user_balance(user_id), "charge_exception"
 
 
-async def charge_first_session_message_once(
-    user_id: int, cache_key: str, firebase_url: Any,
-    number_key: Any, sim: Any,
-) -> tuple[bool, int, str]:
-    """Charge the first post-baseline message independently of OTP parsing.
-
-    The event key is derived only from the selected session, so the first
-    eligible Firebase row consumes the normal OTP cost whether or not its body
-    contains a code or the parser recognizes that code. MongoDB remains the
-    duplicate-charge boundary; the in-memory set is only a fast cache.
-    """
-    started_ms = otp_session_started_ms.get(cache_key, time.time() * 1000)
-    session_key = (
-        f"{user_id}:{str(firebase_url).rstrip('/')}:{number_key}:{started_ms}")
-    event_key = f"otp-first-in-session:{session_key}"
-    charge_lock = otp_balance_charge_locks.get(user_id)
-    if charge_lock is None:
-        charge_lock = otp_balance_charge_locks[user_id] = asyncio.Lock()
-    async with charge_lock:
-        charged, balance_after, status = await deduct_otp_event_once_async(
-            user_id, event_key)
-    if charged or status in {
-            "already_charged", "exempt_free_mode", "exempt_time_access"}:
-        session_otp_deducted_keys.add(cache_key)
-    if charged:
-        create_background_task(
-            None,
-            mark_automatic_otp_number_charge(
-                user_id,
-                str(exact_source_clean_number(sim) or sim)),
-            name="mark-first-session-message-charge",
-        )
-    return charged, balance_after, status
-
-
 async def deduct_session_otp_once_async(user_id: int, session_key: str) -> bool:
     """Charge the first OTP from one selected number/session exactly once."""
     if is_service_paused() or is_free_mode_active() or has_referral_time_access(user_id):
@@ -14698,8 +14663,6 @@ async def background_sms_checker(
                 latest_key, latest_val = pending_sms
                 latest_token = f"{latest_key}:{otp_message_fingerprint(latest_val)}"
                 if latest_token not in otp_processed_message_keys.get(cache_key, set()):
-                        first_message_balance = None
-                        first_message_charge_status = None
                         text_body = firebase_message_text(latest_val)
                         if is_sms_keyword_ignored(text_body):
                             # An explicitly configured ignore keyword is a hard
@@ -14720,24 +14683,10 @@ async def background_sms_checker(
                                 str(latest_key)[:160], text_body[:240])
                             return
 
-                        # Billing is deliberately before extraction: the first
-                        # post-session message costs the session amount even
-                        # when it has no OTP or the parser cannot recognize it.
-                        processed_before = otp_processed_message_keys.get(
-                            cache_key, set())
-                        if (not processed_before
-                                or cache_key not in session_otp_deducted_keys):
-                            first_message_charged, first_message_balance, first_message_charge_status = (
-                                await charge_first_session_message_once(
-                                    user_id, cache_key, url, num_key,
-                                    active_obj.get("sim", "")))
-                            logger.info(
-                                "First post-session message billing decision: "
-                                "user=%s device=%s firebase_key=%s charged=%s "
-                                "status=%s balance_after=%s otp_parser_pending=true",
-                                user_id, str(num_key)[:64],
-                                str(latest_key)[:160], first_message_charged,
-                                first_message_charge_status, first_message_balance)
+                        # Do not charge before classifying/delivering an OTP.
+                        # The OTP event is charged below only after Telegram
+                        # confirms its DM. The non-OTP first-row rule remains
+                        # handled in the explicit no-OTP branch below.
                         sender = firebase_message_sender(latest_val)
                         custom_app_name = user_custom_app_session.get(user_id)
 
@@ -14820,8 +14769,6 @@ async def background_sms_checker(
                                     user_id, str(num_key)[:64],
                                     str(latest_key)[:160], len(extracted_otp))
 
-                        otp_detected = bool(extracted_otp)
-
                         if extracted_otp:
                             active_obj["last_otp_ms"] = (
                                 _parse_sms_timestamp_ms(
@@ -14835,13 +14782,12 @@ async def background_sms_checker(
                                 or active_obj.get("last_seen", "N/A")
                             )
 
-                        if not extracted_otp:
+                        if not extracted_otp and not keyword_match_without_otp:
                             # This session is OTP-only: never send a generic
                             # SMS notification when no 4–10 digit code was
-                            # found. The first message still consumes the
-                            # session's normal OTP cost, exactly once, because
-                            # session activation is charged on first use even
-                            # when that first SMS is not an OTP.
+                            # found. A first non-OTP message still consumes the
+                            # session's normal cost exactly once; OTP messages
+                            # are charged only after successful DM delivery.
                             # Always ask the durable ledger. The in-memory set
                             # can be stale after a worker restart or a failed
                             # previous attempt; the Mongo event key prevents
@@ -15016,16 +14962,13 @@ async def background_sms_checker(
                                 user_id, str(num_key)[:32], str(latest_key)[:32])
                             return
 
-                        # All OTPs for this number/session share one durable
-                        # idempotency key. The first post-session charge may
-                        # already have happened before parsing; use its actual
-                        # balance in the notification instead of estimating it.
+                        # OTPs and explicitly keyword-matched App messages share
+                        # the session's durable charge key. A prior non-OTP row
+                        # may already have used it; otherwise charging follows
+                        # successful Telegram delivery below.
                         session_charge_event_key = (
                             f"otp-first-in-session:{claim_session_key}")
-                        balance_after_otp = (
-                            first_message_balance
-                            if first_message_balance is not None
-                            else get_user_balance(user_id))
+                        balance_after_otp = get_user_balance(user_id)
 
                         time_str = latest_val.get("dateTime") or latest_val.get("date")
                         if not time_str:
@@ -15041,8 +14984,13 @@ async def background_sms_checker(
                         safe_body = html.escape(str(text_body), quote=False)
                         safe_service_name = html.escape(str(service_name), quote=False)
                         balance_line = (
-                            f"<b>{fancy('Balance after OTP:')}</b> "
+                            f"<b>{fancy('Balance before charge:')}</b> "
                             f"<code>{balance_after_otp}</code>\n"
+                        )
+                        verification_code_line = (
+                            '<tg-emoji emoji-id="6262700906190475958">➡️</tg-emoji> '
+                            f"<b>𝐕ᴇʀɪғɪᴄᴀᴛɪᴏɴ 𝐂ᴏᴅᴇ:</b> <code>{extracted_otp}</code>\n\n"
+                            if extracted_otp else ""
                         )
 
                         service_line_priv = f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> <b>{fancy('Service:')}</b> <code>{safe_service_name}</code>\n" if custom_app_name else ""
@@ -15076,8 +15024,7 @@ async def background_sms_checker(
                             f"<b>𝐒ᴇɴᴅᴇʀ 𝐈𝐃:</b> <code>{safe_sender}</code>\n"
                             '<tg-emoji emoji-id="6262700906190475958">➡️</tg-emoji> '
                             f"<b>𝐃ᴀᴛᴇ &amp; 𝐓ɪᴍᴇ:</b> <code>{safe_time}</code>\n\n"
-                            '<tg-emoji emoji-id="6262700906190475958">➡️</tg-emoji> '
-                            f"<b>𝐕ᴇʀɪғɪᴄᴀᴛɪᴏɴ 𝐂ᴏᴅᴇ:</b> <code>{extracted_otp}</code>\n\n"
+                            f"{verification_code_line}"
                             '<tg-emoji emoji-id="5253742260054409879">✉️</tg-emoji> '
                             '<b>𝐌ᴇssᴀɢᴇ:</b>\n'
                             f"<code>{safe_body}</code>\n\n"
@@ -15091,7 +15038,8 @@ async def background_sms_checker(
                             f"{user_id}:{num_key}:{latest_key}:"
                             f"{otp_message_fingerprint(latest_val)}")
                         logger.info(
-                            "OTP detected; starting DM delivery for user %s/device %s/message %s",
+                            "%s matched; starting DM delivery for user %s/device %s/message %s",
+                            "OTP" if extracted_otp else "App keyword",
                             user_id, str(num_key)[:32], str(latest_key)[:32])
                         if is_blocked_phone_number(active_obj.get("sim")):
                             return
@@ -15167,30 +15115,32 @@ async def background_sms_checker(
 
                         schedule_user_dashboard_refresh(context, user_id)
 
-                        history_time = datetime.now(
-                            timezone(timedelta(hours=5, minutes=30))
-                        ).strftime("%Y-%m-%d %H:%M:%S")
-                        # Delivery, billing, and cursor advancement are already
-                        # complete. History is audit/UI data and must not hold
-                        # the global poll lock or delay the next OTP cycle.
-                        create_background_task(
-                            context,
-                            append_user_number_history(
-                                user_id, str(priv_sim), history_time,
-                                str(service_name), str(extracted_otp)),
-                            name="persist-otp-history",
-                        )
+                        if extracted_otp:
+                            history_time = datetime.now(
+                                timezone(timedelta(hours=5, minutes=30))
+                            ).strftime("%Y-%m-%d %H:%M:%S")
+                            # Delivery, billing, and cursor advancement are already
+                            # complete. History is audit/UI data and must not hold
+                            # the global poll lock or delay the next OTP cycle.
+                            create_background_task(
+                                context,
+                                append_user_number_history(
+                                    user_id, str(priv_sim), history_time,
+                                    str(service_name), str(extracted_otp)),
+                                name="persist-otp-history",
+                            )
                         otp_processed_message_keys.setdefault(cache_key, set()).add(
                                 f"{latest_key}:{otp_message_fingerprint(latest_val)}")
                         last_seen_msg_id[cache_key] = latest_token
-                        user_otps_count[user_id] = user_otps_count.get(user_id, 0) + 1
-                        create_background_task(
-                            context,
-                            db_save_doc(
-                                col_otps_count, "otps_count", {
-                                    str(k): v for k, v in user_otps_count.items()}),
-                            name="persist-otp-counts",
-                        )
+                        if extracted_otp:
+                            user_otps_count[user_id] = user_otps_count.get(user_id, 0) + 1
+                            create_background_task(
+                                context,
+                                db_save_doc(
+                                    col_otps_count, "otps_count", {
+                                        str(k): v for k, v in user_otps_count.items()}),
+                                name="persist-otp-counts",
+                            )
                         if (get_user_balance(user_id) <= 0
                                 and not is_free_mode_active()
                                 and not has_referral_time_access(user_id)
@@ -15204,7 +15154,8 @@ async def background_sms_checker(
                             except Exception:
                                 pass
                         logger.info(
-                            "OTP notification delivered by DM for user %s/device %s/message %s",
+                            "%s notification delivered by DM for user %s/device %s/message %s",
+                            "OTP" if extracted_otp else "App keyword SMS",
                             user_id, str(num_key)[:32], str(latest_key)[:32])
 
         active_sessions = [
