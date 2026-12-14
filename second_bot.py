@@ -18029,6 +18029,41 @@ async def recover_deposit_command(
         fancy("🔎 Saved QR session ke against provider se payment verify kar raha hoon...")
     )
     for candidate_id, info in candidates:
+        # The normal verification path persists this identity only after the
+        # provider has confirmed the UTR, QR transaction ID and amount. Reuse
+        # that durable proof before asking the provider to consume the same UTR
+        # again; the ledger write in _finish_deposit remains idempotent and
+        # authoritative.
+        verified_transaction_id = str(
+            info.get("verified_transaction_id", "")
+        ).strip()
+        verified_payment_reference = str(
+            info.get("verified_payment_reference", "")
+        ).strip()
+        if (info.get("mode") != "manual"
+                and verified_transaction_id
+                and verified_payment_reference):
+            saved_verified_payment = {
+                "verified": True,
+                "verification_source": "nobelots_api",
+                "transaction_id": verified_transaction_id,
+                "payment_reference": verified_payment_reference,
+                "amount": info.get("amount"),
+                "paid_at": info.get("verified_payment_at"),
+            }
+            if await _finish_deposit(context, candidate_id, saved_verified_payment):
+                await status_message.edit_text(
+                    f"✅ {fancy('Saved verified payment recovered and balance credited. Request:')} "
+                    f"<code>{candidate_id}</code>",
+                    parse_mode="HTML",
+                )
+            else:
+                await status_message.edit_text(
+                    f"⚠️ {fancy('Provider-verified payment proof was found, but MongoDB ledger credit is still not confirmed. No duplicate credit was issued. Request:')} "
+                    f"<code>{candidate_id}</code>",
+                    parse_mode="HTML",
+                )
+            return
         try:
             payment = await _nobelots_verify_payment(info, utr)
         except PaymentProviderError as exc:
