@@ -289,7 +289,11 @@ OTP_POLL_INTERVAL_SECONDS = _bounded_env_float(
     "OTP_POLL_INTERVAL_SECONDS", 0.50, 0.50, 60.0)
 OTP_POLL_CACHE_TTL_SECONDS = _bounded_env_float(
     "OTP_POLL_CACHE_TTL_SECONDS", 0.25, 0.0, 60.0)
-OTP_POLL_REQUEST_TIMEOUT_SECONDS = 1.0
+# The previous 1s deadline was shorter than measured event-loop lag (p95
+# ~1.8s), so healthy Firebase responses were frequently counted as timeouts.
+# Keep polling single-attempt to avoid amplifying load during provider slowness.
+OTP_POLL_REQUEST_TIMEOUT_SECONDS = _bounded_env_float(
+    "OTP_POLL_REQUEST_TIMEOUT_SECONDS", 3.0, 1.5, 8.0)
 OTP_POLL_MAX_DRAIN_PER_SESSION = 1
 # A priority poll must not wait behind a slow full-pool cycle. It only runs
 # concurrently for the explicitly requested user; durable claim/delivery keys
@@ -15405,7 +15409,7 @@ async def show_multiple_numbers_dashboard(query: Any, user_id: int,
                 f"{quote(str(active['key']), safe='')}.json"
             )
             current_messages = await fetch_json_async(
-                session, messages_url, timeout=2.5, source="otp.multi_baseline")
+                session, messages_url, timeout=5.0, source="otp.multi_baseline")
             if isinstance(current_messages, (dict, list)):
                 record_otp_session_baseline(
                     current_messages, cache_key, session_started_ms)
@@ -15638,7 +15642,7 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
                 f"{quote(str(item['key']), safe='')}.json"
             )
             current_messages = await fetch_json_async(
-                session, history_url, timeout=4.0, retries=1,
+                session, history_url, timeout=6.0, retries=0,
                 source="otp.dashboard_baseline")
             if history_has_sim_replacement_request(current_messages):
                 logger.info(
