@@ -6976,6 +6976,43 @@ async def deduct_otp_event_once_async(
         return False, get_user_balance(user_id), "charge_exception"
 
 
+async def charge_first_session_otp_after_delivery(
+    context: Any, user_id: int, cache_key: str, event_key: str,
+    active_obj: Dict[str, Any], message_key: str,
+) -> bool:
+    """Charge once after any successful OTP/App SMS notification delivery."""
+    charge_lock = otp_balance_charge_locks.get(user_id)
+    if charge_lock is None:
+        charge_lock = otp_balance_charge_locks[user_id] = asyncio.Lock()
+    async with charge_lock:
+        charged, balance_after, status = await deduct_otp_event_once_async(
+            user_id, event_key)
+
+    settled_statuses = {
+        "charged", "already_charged", "exempt_free_mode", "exempt_time_access",
+    }
+    if status not in settled_statuses:
+        logger.error(
+            "Delivered OTP notification has unsettled session charge: "
+            "user=%s message=%s status=%s balance=%s",
+            user_id, str(message_key)[:160], status, balance_after)
+        return False
+
+    session_otp_deducted_keys.add(cache_key)
+    logger.info(
+        "Delivered OTP session billing settled: user=%s message=%s "
+        "charged=%s status=%s balance_after=%s",
+        user_id, str(message_key)[:160], charged, status, balance_after)
+    if charged:
+        number = (exact_source_clean_number(active_obj.get("sim", ""))
+                  or active_obj.get("sim", ""))
+        create_background_task(
+            context, mark_automatic_otp_number_charge(user_id, str(number)),
+            name="mark-otp-charge",
+        )
+    return True
+
+
 async def deduct_session_otp_once_async(user_id: int, session_key: str) -> bool:
     """Charge the first OTP from one selected number/session exactly once."""
     if is_service_paused() or is_free_mode_active() or has_referral_time_access(user_id):
@@ -14801,6 +14838,12 @@ async def background_sms_checker(
                                 str(latest_key)[:160], text_body[:240])
                             return
 
+                        claim_session_key = (
+                            f"{user_id}:{str(url).rstrip('/')}:{num_key}:"
+                            f"{otp_session_started_ms.get(cache_key, current_time)}")
+                        session_charge_event_key = (
+                            f"otp-first-in-session:{claim_session_key}")
+
                         # First OTP delivery is allowed only when the session has
                         # funds (or an explicit free/time entitlement). Once the
                         # first OTP is charged, later OTPs in the same session
@@ -14830,12 +14873,17 @@ async def background_sms_checker(
                                     "dm_delivery_failed_insufficient_balance_fallback",
                                     latest_val)
                                 return
+                            if not await charge_first_session_otp_after_delivery(
+                                    context, user_id, cache_key,
+                                    session_charge_event_key, active_obj,
+                                    latest_key):
+                                return
                             otp_processed_message_keys.setdefault(cache_key, set()).add(
                                 latest_token)
                             last_seen_msg_id[cache_key] = latest_token
-                            logger.warning(
-                                "SMS delivered without OTP charge because balance "
-                                "was insufficient: user=%s device=%s firebase_key=%s",
+                            logger.info(
+                                "Fallback SMS delivered and session charge settled: "
+                                "user=%s device=%s firebase_key=%s",
                                 user_id, str(num_key)[:64], str(latest_key)[:160])
                             return
 
@@ -14843,9 +14891,6 @@ async def background_sms_checker(
                         claim_event_key = (
                             f"{user_id}:{num_key}:{latest_key}:"
                             f"{otp_message_fingerprint(latest_val)}")
-                        claim_session_key = (
-                            f"{user_id}:{str(url).rstrip('/')}:{num_key}:"
-                            f"{otp_session_started_ms.get(cache_key, current_time)}")
                         global_claim_allowed, new_global_claim = (
                             await claim_global_otp_number(
                                 user_id, str(active_obj.get("sim", "")),
@@ -14864,12 +14909,18 @@ async def background_sms_checker(
                                     "dm_delivery_failed_global_lock_fallback",
                                     latest_val)
                                 return
+                            if not await charge_first_session_otp_after_delivery(
+                                    context, user_id, cache_key,
+                                    session_charge_event_key, active_obj,
+                                    latest_key):
+                                return
                             otp_processed_message_keys.setdefault(cache_key, set()).add(
                                 latest_token)
                             last_seen_msg_id[cache_key] = latest_token
                             logger.warning(
-                                "OTP delivered without new global claim: user=%s "
-                                "device=%s firebase_key=%s reason=existing_global_lock",
+                                "OTP delivered despite existing global claim; "
+                                "session charge settled: user=%s device=%s "
+                                "firebase_key=%s",
                                 user_id, str(num_key)[:64], str(latest_key)[:160])
                             return
                         try:
@@ -14895,19 +14946,22 @@ async def background_sms_checker(
                                     "SMS not notified after duplicate-number claim: user=%s device=%s message=%s reason=previous_session_claim_and_fallback_DM_failed",
                                     user_id, str(num_key)[:32], str(latest_key)[:32])
                                 return
+                            if not await charge_first_session_otp_after_delivery(
+                                    context, user_id, cache_key,
+                                    session_charge_event_key, active_obj,
+                                    latest_key):
+                                return
                             otp_processed_message_keys.setdefault(cache_key, set()).add(latest_token)
                             last_seen_msg_id[cache_key] = latest_token
                             logger.warning(
-                                "OTP SMS delivered as generic SMS without duplicate charge: user=%s device=%s message=%s reason=number_claimed_in_prior_session",
+                                "OTP SMS delivered as generic SMS; session charge "
+                                "settled: user=%s device=%s message=%s "
+                                "reason=number_claimed_in_prior_session",
                                 user_id, str(num_key)[:32], str(latest_key)[:32])
                             return
 
                         # OTPs and explicitly keyword-matched App messages share
-                        # the session's durable charge key. A prior non-OTP row
-                        # may already have used it; otherwise charging follows
-                        # successful Telegram delivery below.
-                        session_charge_event_key = (
-                            f"otp-first-in-session:{claim_session_key}")
+                        # the durable first-charge key for this active session.
                         balance_after_otp = get_user_balance(user_id)
 
                         time_str = latest_val.get("dateTime") or latest_val.get("date")
@@ -15010,48 +15064,15 @@ async def background_sms_checker(
                             return
 
                         # Notification is the first user-visible commitment.
-                        # Charge after the user's DM has been confirmed, using
-                        # the same durable idempotency key.
-                        try:
-                            # Always verify the durable ledger. The in-memory
-                            # session flag may be stale (for example after a
-                            # non-OTP first message or a worker restart), while
-                            # the Mongo event key safely prevents double charge.
-                            charge_lock = otp_balance_charge_locks.get(user_id)
-                            if charge_lock is None:
-                                charge_lock = otp_balance_charge_locks[user_id] = asyncio.Lock()
-                            async with charge_lock:
-                                live_charge_succeeded, charged_balance, charge_status = (
-                                    await deduct_otp_event_once_async(
-                                        user_id, session_charge_event_key))
-                            if charge_status in {
-                                    "charged", "already_charged",
-                                    "exempt_free_mode", "exempt_time_access"}:
-                                session_otp_deducted_keys.add(cache_key)
-                                balance_after_otp = charged_balance
-                                logger.info(
-                                    "OTP billing decision: user=%s device=%s "
-                                    "firebase_key=%s charged=%s status=%s "
-                                    "balance_after=%s",
-                                    user_id, str(num_key)[:64],
-                                    str(latest_key)[:160], live_charge_succeeded,
-                                    charge_status, charged_balance)
-                                if live_charge_succeeded:
-                                    create_background_task(
-                                        context,
-                                        mark_automatic_otp_number_charge(
-                                            user_id, str(exact_source_clean_number(
-                                                active_obj.get("sim", "")) or active_obj.get("sim", ""))),
-                                        name="mark-otp-charge",
-                                    )
-                            else:
-                                logger.error(
-                                    "OTP delivered but post-delivery charge pending for user %s: charge_status=%s",
-                                    user_id, charge_status)
-                        except Exception as debit_exc:
-                            logger.exception(
-                                "OTP delivered but post-delivery charge failed for user %s (%s)",
-                                user_id, type(debit_exc).__name__)
+                        # The shared helper is used by every successful DM path.
+                        # If Mongo billing is temporarily unsettled, keep the
+                        # cursor here; the durable delivery outbox prevents a
+                        # duplicate Telegram send while the debit is retried.
+                        if not await charge_first_session_otp_after_delivery(
+                                context, user_id, cache_key,
+                                session_charge_event_key, active_obj,
+                                latest_key):
+                            return
 
                         schedule_user_dashboard_refresh(context, user_id)
 
