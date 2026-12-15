@@ -7721,8 +7721,8 @@ async def show_main_menu(update_or_query: Any, context: ContextTypes.DEFAULT_TYP
         [main_menu_button(btn_fancy(title_case("Get Number")), "6066743259533681175", callback_data="server_menu"),
          main_menu_button(btn_fancy(title_case("App Otp")), "5798875804368637832", callback_data="apps_otp_menu")],
         [main_menu_button("ɴᴏᴛɪꜰɪᴇʀ", "5039649904264217620", callback_data="notifier_menu"),
-         main_menu_button(btn_fancy(title_case("Deposit Money")), "6129870117619634982", callback_data="deposit_menu")],
-        [main_menu_button(btn_fancy(title_case("Search Number")), "5039649904264217620", callback_data="search_prompt")],
+         main_menu_button(btn_fancy(title_case("Search")), "5039649904264217620", callback_data="search_prompt")],
+        [main_menu_button(btn_fancy(title_case("Deposit Money")), "6129870117619634982", callback_data="deposit_menu")],
         [
             main_menu_button(btn_fancy(title_case("Gift Code")), "6310073892954183468", callback_data="claim_gift_prompt"),
             main_menu_button(btn_fancy(title_case("Stats")), "6239868765555659354", callback_data="show_stats")
@@ -7797,6 +7797,7 @@ async def render_apps_otp_menu(query: Any, context: ContextTypes.DEFAULT_TYPE,
     apps = sorted(
         custom_apps_data.items(),
         key=lambda item: (
+            str(item[0]).casefold() != "yono_service_menu",
             (0, official_order[item[0]]) if item[0] in official_set else
             (1, personal_order[item[0]]) if item[0] in pinned_set else
             (2, str(item[0]).casefold())
@@ -7810,7 +7811,11 @@ async def render_apps_otp_menu(query: Any, context: ContextTypes.DEFAULT_TYPE,
     page_apps = apps[start_idx:start_idx + items_per_page]
     keyboard = []
     for app_key, info in page_apps:
-        app_title = str(info.get("name", app_key) if isinstance(info, dict) else app_key)
+        app_title = (
+            "Yono / Casino Service"
+            if str(app_key).casefold() == "yono_service_menu"
+            else str(info.get("name", app_key) if isinstance(info, dict) else app_key)
+        )
         pin_label = "📌" if app_key in pinned_set else "📍"
         title_pin_label = "⭐" if app_key in official_set else pin_label
         app_cost = get_custom_app_otp_cost(app_key)
