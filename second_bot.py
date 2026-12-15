@@ -5,9 +5,11 @@
 import logging
 import re
 import aiohttp
+from aiohttp import web
 import asyncio
 import copy
 import hashlib
+import hmac
 import heapq
 import json
 import os
@@ -24,10 +26,10 @@ import unicodedata
 import itertools
 from io import BytesIO
 import qrcode
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 from collections import Counter
 from datetime import datetime, timedelta, timezone
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Dict, Any, List, Optional
 try:
     from dotenv import load_dotenv
     load_dotenv()
@@ -35,9 +37,7 @@ except ImportError:
     pass
 from apscheduler.jobstores.base import JobLookupError
 from dateutil import parser as date_parser
-from telegram import (InlineKeyboardButton as TelegramInlineKeyboardButton,
-                      InlineKeyboardMarkup, Update, BotCommand,
-                      BotCommandScopeChat)
+from telegram import InlineKeyboardButton as TelegramInlineKeyboardButton, InlineKeyboardMarkup, Update, BotCommand
 from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter
 from telegram.request import HTTPXRequest
 
@@ -116,11 +116,13 @@ from telegram.ext import (
     CommandHandler,
     ContextTypes,
     MessageHandler,
+    ChatJoinRequestHandler,
+    ChatMemberHandler,
     TypeHandler,
     filters,
 )
 from motor.motor_asyncio import AsyncIOMotorClient
-from pymongo import ReturnDocument, UpdateOne
+from pymongo import ReturnDocument
 from pymongo.errors import InvalidOperation
 
 try:
@@ -207,6 +209,7 @@ col_servers = db["servers"]
 col_settings = db["settings"]
 col_channels = db["channels"]
 col_groups = db["groups"]
+col_join_requests = db["join_requests"]
 col_gift_codes = db["gift_codes"]
 col_blocked_sms = db["blocked_sms"]
 col_blocked_senders = db["blocked_senders"]
@@ -221,13 +224,18 @@ col_app_requests = db["app_requests"]
 col_otps_count = db["otps_count"]
 col_user_number_history = db["user_number_history"]
 col_user_otp_number_usage = db["user_otp_number_usage"]
-col_user_synced_numbers = db["user_synced_numbers"]
 col_user_pinned_apps = db["user_pinned_apps"]
-col_locked_otp_numbers = db["locked_otp_numbers"]
-col_otp_notification_outbox = db["otp_notification_outbox"]
 
+ALERT_GROUP_USERNAME = os.getenv("ALERT_GROUP_USERNAME", "@KrishnaaAlerts")
 BOT_USERNAME = os.getenv("BOT_USERNAME", "KrishnnnaaOtpBot")
+# Public HTTPS URL of this service, used as the Telegram WebApp URL.
+VERIFICATION_WEBAPP_URL = os.getenv("VERIFICATION_WEBAPP_URL", os.getenv("WEBAPP_URL", "")).strip().rstrip("/")
+VERIFICATION_PORT = _bounded_env_int("VERIFICATION_PORT", _bounded_env_int("PORT", 8080, 1, 65535), 1, 65535)
+verification_web_runner = None
+verification_web_site = None
+verification_application = None
 OTP_RECONCILIATION_VERSION = "otp_number_charge_v1"
+NUMBER_ALERT_CHANNEL_ID = -1004335927455
 
 # Keep discovery traffic in its own connector so scan requests do not consume
 # live OTP-poller HTTP slots.
@@ -253,21 +261,22 @@ FIREBASE_DATABASE_SCAN_TIMEOUT_SECONDS = _bounded_env_int(
 # eligibility; do not require a minimum history length.
 FIREBASE_MIN_DEVICE_MESSAGES = 0
 REPEATED_NON_OTP_SPAM_MIN_COUNT = 5
-REWARD_CODE_SPAM_MARKER = "success! your reward code is"
-REWARD_CODE_SPAM_MIN_COUNT = 5
 FIREBASE_SCAN_MAX_CONCURRENCY = _bounded_env_int(
     "FIREBASE_SCAN_WORKER_LIMIT", 15, 1, 32)
-# Automatic Firebase discovery stays at its configured bounded concurrency
-# during live OTP polling so scans do not stall at a single worker.
-FIREBASE_AUTO_SCAN_MAX_CONCURRENCY = 15
-FIREBASE_STARTUP_SCAN_WORKER_LIMIT = 15
-ZERO_POOL_RESCAN_WORKERS = 50
+# Normal discovery and startup use fifteen bounded workers. Live OTP polling
+# has its own worker pool and must not downgrade Firebase discovery.
+FIREBASE_SCAN_DURING_OTP_MAX_CONCURRENCY = _bounded_env_int(
+    "FIREBASE_SCAN_DURING_OTP_WORKER_LIMIT", 15, 1, 24)
+FIREBASE_AUTO_SCAN_MAX_CONCURRENCY = _bounded_env_int(
+    "FIREBASE_AUTO_SCAN_WORKER_LIMIT", 15, 1, 32)
+FIREBASE_STARTUP_SCAN_WORKER_LIMIT = _bounded_env_int(
+    "FIREBASE_STARTUP_SCAN_WORKER_LIMIT", 15, 1, 32)
 FIREBASE_FAST_SCAN_WORKER_LIMIT = _bounded_env_int(
     "FIREBASE_FAST_SCAN_WORKER_LIMIT", 30, 1, 50)
-# Full discovery repeats at a bounded cadence so it cannot monopolize the event loop.
-FIREBASE_AUTO_SCAN_INTERVAL_SECONDS = _bounded_env_int(
-    "FIREBASE_AUTO_SCAN_INTERVAL_SECONDS", 300, 30, 3600)
-FIREBASE_AUTO_SCAN_ENABLED = True
+ZERO_POOL_RESCAN_WORKERS = _bounded_env_int(
+    "ZERO_POOL_RESCAN_WORKERS", 50, 1, 50)
+# Kept for compatibility; continuous discovery does not wait on this timer.
+FIREBASE_AUTO_SCAN_INTERVAL_SECONDS = 0
 OWNER_SCAN_REVIEW_MAX_RECORDS = 1000
 OWNER_SCAN_REVIEW_PAGE_SIZE = 5
 FIREBASE_JSON_DECODE_OFFLOAD_THRESHOLD_BYTES = 64 * 1024
@@ -275,39 +284,21 @@ FIREBASE_SCAN_JSON_DECODE_OFFLOAD_THRESHOLD_BYTES = 32 * 1024
 FIREBASE_HISTORY_SORT_OFFLOAD_THRESHOLD = 2000
 FIREBASE_HISTORY_COOPERATIVE_YIELD_EVERY = 32
 FIREBASE_SCAN_HISTORY_MESSAGE_LIMIT = 300
-FIREBASE_SCAN_RETRY_ATTEMPTS = _bounded_env_int(
-    "FIREBASE_SCAN_RETRY_ATTEMPTS", 4, 1, 8)
-FIREBASE_SCAN_RETRY_BACKOFF_SECONDS = _bounded_env_float(
-    "FIREBASE_SCAN_RETRY_BACKOFF_SECONDS", 0.75, 0.1, 10.0)
 FIREBASE_SCAN_24H_FILTER_MESSAGE_LIMIT = 20
+# The user requested that the admin 24-hour text-match device exclusion be
+# removed. Hard blocked sender/keyword and number safety checks remain intact.
+FIREBASE_ADMIN_24H_TEXT_FILTER_ENABLED = False
 # Nodes whose last OTP is 48 hours old or older are excluded from the number
 # pool. Missing or invalid OTP timestamps are rejected too.
 FIREBASE_LAST_SEEN_MIN_AGE_MS = 48 * 60 * 60 * 1000
 # Poll only after the previous cycle completes. Keep a short gap between
 # completed cycles while the single-cycle lock prevents overlapping requests.
 OTP_POLL_INTERVAL_SECONDS = _bounded_env_float(
-    "OTP_POLL_INTERVAL_SECONDS", 0.50, 0.50, 60.0)
+    "OTP_POLL_INTERVAL_SECONDS", 0.20, 0.05, 60.0)
 OTP_POLL_CACHE_TTL_SECONDS = _bounded_env_float(
     "OTP_POLL_CACHE_TTL_SECONDS", 0.25, 0.0, 60.0)
-# The previous 1s deadline was shorter than measured event-loop lag (p95
-# ~1.8s), so healthy Firebase responses were frequently counted as timeouts.
-# Keep polling single-attempt to avoid amplifying load during provider slowness.
-OTP_POLL_REQUEST_TIMEOUT_SECONDS = _bounded_env_float(
-    "OTP_POLL_REQUEST_TIMEOUT_SECONDS", 3.0, 1.5, 8.0)
+OTP_POLL_REQUEST_TIMEOUT_SECONDS = 1.0
 OTP_POLL_MAX_DRAIN_PER_SESSION = 1
-# A priority poll must not wait behind a slow full-pool cycle. It only runs
-# concurrently for the explicitly requested user; durable claim/delivery keys
-# keep the overlapping read idempotent.
-
-
-class _NoopAsyncLock:
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, exc_type, exc, tb):
-        return False
-
-
 # Poll the complete active-device feed. A fixed recent-window limit can silently
 # drop valid session messages if more SMS arrive than fit inside that window.
 
@@ -335,12 +326,11 @@ scan_telemetry_status = {
     "deactivated_firebase_detected": [],
     "deactivated_firebase_urls": [],
     "deactivated_firebase_cleanup_failed": False,
-    "removed_unsuccessful_firebase_urls": [],
-    "unsuccessful_firebase_cleanup_failed": False,
     "database_errors": [],
     "number_review": {"counts": {}, "records": {}},
     "text_filter_rule_counts": {},
 }
+owner_zero_online_cleanup_pending: Dict[str, Any] = {}
 
 OPERATOR_REGEXES = [
     r"jio", r"jionet", r"jioinf", r"jiomsg",
@@ -408,6 +398,7 @@ EXCLUDED_SENDERS = [
 ]
 
 PREMIUM_EMOJIS = [
+    '<tg-emoji emoji-id="6310029319783584812">✅</tg-emoji>',
     '<tg-emoji emoji-id="6332102329243802775">💎</tg-emoji>',
     '<tg-emoji emoji-id="6309781611839755414">🔥</tg-emoji>',
     '<tg-emoji emoji-id="6219654746790173513">👑</tg-emoji>',
@@ -482,8 +473,6 @@ logger = logging.getLogger(__name__)
 
 logging.getLogger("apscheduler.executors.base").setLevel(logging.CRITICAL)
 logging.getLogger("telegram.ext._jobqueue").setLevel(logging.CRITICAL)
-# User requested silent runtime: suppress all Python logging output.
-logging.disable(logging.CRITICAL)
 
 app_start_time = time.time()
 metrics_telemetry = {
@@ -538,34 +527,17 @@ def log_error_metric(err_msg: str) -> None:
         metrics_telemetry["recent_errors"].pop(0)
 
 
-def log_sms_skip_once(cache_key: str, message_key: str, reason: str,
-                      entry: Any = None) -> None:
-    """Log one actionable decision per Firebase row and reason.
-
-    The previous logger used the literal ``session-baseline`` as the message
-    key for every timestamp decision, so after the first row it hid all other
-    skipped rows. Keep de-duplication across poll cycles, but always identify
-    the actual Firebase key and include enough payload metadata to diagnose a
-    parser/baseline/filter decision from logs alone.
-    """
+def log_sms_skip_once(cache_key: str, message_key: str, reason: str) -> None:
+    """Print one actionable reason for each session/message skip, not every poll."""
     log_key = (str(cache_key), str(message_key), str(reason))
     if log_key in sms_skip_log_seen:
         return
     if len(sms_skip_log_seen) >= 10_000:
         sms_skip_log_seen.clear()
     sms_skip_log_seen.add(log_key)
-    if isinstance(entry, dict):
-        body = firebase_message_text(entry).replace("\n", " ")[:240]
-        sender = firebase_message_sender(entry)[:120]
-        stamp = str(entry.get("dateTime") or entry.get("date")
-                    or entry.get("timestamp") or "")[:80]
-    else:
-        body, sender, stamp = "", "", ""
     logger.warning(
-        "SMS not notified: session=%s firebase_key=%s reason=%s "
-        "sender=%r timestamp=%r body=%r",
-        str(cache_key)[:120], str(message_key)[:160], str(reason)[:240],
-        sender, stamp, body)
+        "SMS not notified: session=%s message=%s reason=%s",
+        str(cache_key)[:80], str(message_key)[:80], str(reason)[:240])
 
 
 def log_firebase_feed_failure_once(session_key: str) -> None:
@@ -622,7 +594,8 @@ async def event_loop_lag_probe_scheduler_job(context: Any) -> None:
 
 
 json_lock = asyncio.Lock()
-# Keep Telegram channel-admin status checks bounded.
+# Keep membership checks bounded so a /start burst cannot consume Telegram's
+# whole HTTP pool or trigger a burst of rate-limit failures.
 channel_check_semaphore = asyncio.Semaphore(32)
 sms_checker_lock = asyncio.Lock()
 # Share Firebase capacity across simultaneous admin lookups; three /lookup
@@ -635,13 +608,12 @@ admin_lookup_http_semaphore = asyncio.Semaphore(ADMIN_LOOKUP_HTTP_CONCURRENCY)
 BROADCAST_MAX_CONCURRENCY = _bounded_env_int(
     "BROADCAST_WORKER_LIMIT", 64, 1, 64)
 broadcast_send_semaphore = asyncio.Semaphore(BROADCAST_MAX_CONCURRENCY)
-# OTP messages are DM-only. Keep concurrent sends bounded while avoiding
-# Telegram flood-control sleeps inside the global SMS poll cycle.
-otp_dm_send_semaphore = asyncio.Semaphore(48)
-otp_dm_retry_after_until: Dict[str, float] = {}
-# Two overlapping poll paths can observe the same Firebase row. Keep the lock
-# keyed by the durable event so separate OTPs for one user remain concurrent.
-otp_delivery_locks: Dict[str, asyncio.Lock] = {}
+# DM delivery is the critical path. Alert-channel delivery is isolated because
+# a slow/degraded alert group must not fill the user DM queue.
+otp_dm_send_semaphore = asyncio.Semaphore(32)
+# Alert sends remain bounded, but must not serialize every user's DM behind a
+# single slow group request during a busy OTP poll cycle.
+otp_alert_send_semaphore = asyncio.Semaphore(8)
 broadcast_rate_lock = asyncio.Lock()
 broadcast_active = False
 broadcast_next_send_at = 0.0
@@ -675,7 +647,7 @@ async def wait_for_broadcast_send_slot(message_count: int = 1) -> None:
 # Keep enough live workers for large active pools without creating an
 # unbounded Firebase request burst. These remain environment-configurable.
 SMS_POLL_MAX_CONCURRENCY = _bounded_env_int(
-    "SMS_POLL_MAX_CONCURRENCY", 96, 8, 192)
+    "SMS_POLL_MAX_CONCURRENCY", 64, 8, 192)
 DASHBOARD_TICKER_MAX_CONCURRENCY = _bounded_env_int(
     "DASHBOARD_TICKER_MAX_CONCURRENCY", 8, 2, 96)
 DASHBOARD_TICKER_INTERVAL_SECONDS = _bounded_env_float(
@@ -799,11 +771,6 @@ async def ensure_performance_indexes() -> None:
     try:
         await col_user_otp_number_usage.create_index(
             "user_id", name="user_id_lookup")
-        await col_user_synced_numbers.create_index(
-            "user_id", name="synced_user_id_lookup")
-        await col_otp_notification_outbox.create_index(
-            [("status", 1), ("created_at", 1)],
-            name="otp_notification_pending_lookup")
     except Exception as exc:
         logger.warning("Performance index setup skipped (%s)", type(exc).__name__)
 
@@ -925,119 +892,47 @@ async def render_user_number_history(query: Any, user_id: int, page: int = 0) ->
 
 
 legacy_otp_history_seeded_users: set[int] = set()
-legacy_otp_history_seed_locks: Dict[int, asyncio.Lock] = {}
-user_used_otp_numbers_cache: Dict[int, set[str]] = {}
-user_used_otp_numbers_loaded: set[int] = set()
-user_used_otp_numbers_locks: Dict[int, asyncio.Lock] = {}
+legacy_otp_history_seed_lock = asyncio.Lock()
 
 
 async def seed_legacy_otp_numbers(user_id: int) -> None:
     """Preserve numbers in the old visible history before it rolls over."""
-    user_id = int(user_id)
     if user_id in legacy_otp_history_seeded_users:
         return
-    lock = legacy_otp_history_seed_locks.setdefault(user_id, asyncio.Lock())
-    async with lock:
+    async with legacy_otp_history_seed_lock:
         if user_id in legacy_otp_history_seeded_users:
             return
         history_doc = await col_user_number_history.find_one({"_id": str(user_id)})
         history = history_doc.get("data", []) if isinstance(history_doc, dict) else []
         if isinstance(history, list):
-            legacy_numbers: Dict[str, str] = {}
             for entry in history:
                 if not isinstance(entry, dict):
                     continue
                 number = exact_source_clean_number(entry.get("number"))
                 if not number:
                     continue
-                legacy_numbers.setdefault(
-                    number, str(entry.get("received_at", "")))
-            operations = [
-                UpdateOne(
+                await col_user_otp_number_usage.update_one(
                     {"_id": f"{user_id}:{number}"},
                     {"$setOnInsert": {
-                        "user_id": user_id, "number": number,
-                        "source": "legacy_history", "received_at": received_at,
+                        "user_id": int(user_id), "number": number,
+                        "source": "legacy_history",
+                        "received_at": str(entry.get("received_at", "")),
                     }},
                     upsert=True,
                 )
-                for number, received_at in legacy_numbers.items()
-            ]
-            # The visible history is capped at 1,000 rows. Batch it in bounded
-            # chunks rather than awaiting one Mongo round-trip per legacy row.
-            for offset in range(0, len(operations), 500):
-                await col_user_otp_number_usage.bulk_write(
-                    operations[offset:offset + 500], ordered=False)
         legacy_otp_history_seeded_users.add(user_id)
 
 
 async def get_user_used_otp_numbers(user_id: int) -> set[str]:
     """Return every normalized number that has already delivered an OTP to this user."""
-    user_id = int(user_id)
-    if user_id in user_used_otp_numbers_loaded:
-        return set(user_used_otp_numbers_cache.get(user_id, set()))
-    lock = user_used_otp_numbers_locks.setdefault(user_id, asyncio.Lock())
-    async with lock:
-        if user_id not in user_used_otp_numbers_loaded:
-            await seed_legacy_otp_numbers(user_id)
-            rows = await col_user_otp_number_usage.find(
-                {"user_id": user_id}, {"number": 1}).to_list(length=None)
-            user_used_otp_numbers_cache[user_id] = {
-                number for row in rows
-                if isinstance(row, dict)
-                and (number := exact_source_clean_number(row.get("number")))
-            }
-            user_used_otp_numbers_loaded.add(user_id)
-    return set(user_used_otp_numbers_cache.get(user_id, set()))
-
-
-async def get_user_seen_devices(user_id: int) -> set[str]:
-    """Load canonical phone numbers already synced to this user, once per process."""
-    user_id = int(user_id)
-    if user_id in user_seen_devices_loaded:
-        return user_seen_devices.setdefault(user_id, set())
-    lock = user_seen_devices_locks.setdefault(user_id, asyncio.Lock())
-    async with lock:
-        if user_id not in user_seen_devices_loaded:
-            rows = await col_user_synced_numbers.find(
-                {"user_id": user_id}, {"number": 1}).to_list(length=None)
-            seen = user_seen_devices.setdefault(user_id, set())
-            seen.update(
-                number for row in rows if isinstance(row, dict)
-                and (number := exact_source_clean_number(row.get("number")))
-            )
-            user_seen_devices_loaded.add(user_id)
-    return user_seen_devices.setdefault(user_id, set())
-
-
-async def mark_user_device_seen(user_id: int, item: Dict[str, Any]) -> bool:
-    """Persist a first-time synced phone atomically; return false if already seen."""
-    number = exact_source_clean_number(item.get("sim"))
-    if not number:
-        return False
-    seen = await get_user_seen_devices(user_id)
-    lock = user_seen_devices_locks.setdefault(int(user_id), asyncio.Lock())
-    async with lock:
-        if number in seen:
-            return False
-        try:
-            result = await col_user_synced_numbers.update_one(
-                {"_id": f"{int(user_id)}:{number}"},
-                {"$setOnInsert": {
-                    "user_id": int(user_id), "number": number,
-                    "device_key": str(item.get("key", "")),
-                    "synced_at": time.time(),
-                }}, upsert=True)
-        except Exception as exc:
-            if getattr(exc, "code", None) == 11000:
-                seen.add(number)
-                return False
-            raise
-        if getattr(result, "upserted_id", None) is None:
-            seen.add(number)
-            return False
-        seen.add(number)
-        return True
+    await seed_legacy_otp_numbers(user_id)
+    rows = await col_user_otp_number_usage.find(
+        {"user_id": int(user_id)}, {"number": 1}).to_list(length=None)
+    return {
+        number for row in rows
+        if isinstance(row, dict)
+        and (number := exact_source_clean_number(row.get("number")))
+    }
 
 
 async def reconcile_historical_otp_number_charges() -> None:
@@ -1315,14 +1210,15 @@ def build_otp_period_reconciliation_txt(result: Dict[str, Any]) -> str:
 
 
 async def get_user_available_device_pool(user_id: int, server: str) -> List[Dict[str, Any]]:
-    """Return unique live numbers; past use does not permanently consume them."""
+    """Exclude numbers already used by this Telegram user; invalid phones fail closed."""
+    used_numbers = await get_user_used_otp_numbers(user_id)
     available = []
     seen_numbers = set()
     for item in recent_otp_device_pool(server):
         if not isinstance(item, dict):
             continue
         number = exact_source_clean_number(item.get("sim"))
-        if not number or number in seen_numbers:
+        if not number or number in used_numbers or number in seen_numbers:
             continue
         seen_numbers.add(number)
         available.append(item)
@@ -1379,77 +1275,6 @@ async def get_unreserved_session_devices(
                 if isinstance(item, dict)
                 and (owners.get(exact_source_clean_number(item.get("sim")))
                      in (None, int(user_id)))]
-
-
-def has_active_user_session(user_id: int) -> bool:
-    """Return true only while the user's single active session is usable."""
-    try:
-        expiry = float(user_session_expiry.get(user_id, 0) or 0)
-    except (TypeError, ValueError, OverflowError):
-        expiry = 0.0
-    return bool(expiry > time.time() and (
-        user_active_number.get(user_id) or user_multiple_numbers.get(user_id)))
-
-
-async def resume_active_session_dashboard(
-    query: Any, context: Any, user_id: int,
-) -> bool:
-    """Reopen the current session without allocating or charging again."""
-    if not has_active_user_session(user_id):
-        return False
-
-    is_multiple = bool(
-        user_selection_mode.get(user_id) == "multiple"
-        or user_multiple_numbers.get(user_id))
-    if is_multiple:
-        if not can_use_multiple_number_mode(user_id):
-            await cancel_user_active_session(context, user_id, clear_messages=False)
-            await render_no_active_session(query)
-            return False
-        await show_active_multiple_session_dashboard(query, user_id)
-    else:
-        active_position = user_active_index.get(user_id)
-        active_obj = user_active_number.get(user_id)
-        if not active_obj or not active_position:
-            return False
-        srv_name, idx = active_position
-        await show_device_dashboard(
-            query, user_id, srv_name, idx,
-            return_to_grid=user_selection_mode.get(user_id) == "grid",
-            page_idx=user_grid_page.get(user_id, 0),
-            preserve_current=True, context=context)
-
-    # A user explicitly asking to resume/Get OTP should not wait for the
-    # next continuous scheduler tick. Single sessions already get this
-    # priority poll from show_device_dashboard; schedule it here for the
-    # multiple-number dashboard as well.
-    if is_multiple and context is not None:
-        create_background_task(
-            context,
-            background_sms_checker(context, only_user_id=user_id),
-            name=f"priority-resume-otp-poll-{user_id}",
-        )
-    return True
-
-
-async def cancel_user_active_session(
-    context: Any, user_id: int, clear_messages: bool = True,
-) -> bool:
-    """Close the user's active session and release its process-local ownership."""
-    had_session = bool(user_active_number.get(user_id) or user_multiple_numbers.get(user_id))
-    if had_session:
-        await clear_user_session_sms_messages(context, user_id)
-    user_active_number.pop(user_id, None)
-    user_multiple_numbers.pop(user_id, None)
-    user_active_index.pop(user_id, None)
-    user_session_expiry.pop(user_id, None)
-    user_active_server_name.pop(user_id, None)
-    user_custom_app_session.pop(user_id, None)
-    user_selection_mode.pop(user_id, None)
-    user_current_screen[user_id] = "menu"
-    if clear_messages:
-        await clear_user_previous_messages(context, user_id)
-    return had_session
 
 
 def session_allocation_message(reason: str) -> str:
@@ -1532,51 +1357,6 @@ async def release_user_otp_number_claim(user_id: int, number: str,
         })
 
 
-async def claim_global_otp_number(
-    user_id: int, number: str, session_key: str, event_key: str,
-) -> tuple[bool, bool]:
-    """Atomically reserve a number globally before its first OTP delivery."""
-    cleaned = exact_source_clean_number(number)
-    if not cleaned:
-        raise ValueError("Cannot globally lock an invalid phone number")
-    doc = {
-        "_id": cleaned,
-        "number": cleaned,
-        "user_id": int(user_id),
-        "session_key": str(session_key),
-        "event_key": str(event_key),
-        "locked_at": time.time(),
-        "source": "delivered_otp",
-    }
-    try:
-        await col_locked_otp_numbers.insert_one(doc)
-        return True, True
-    except Exception as exc:
-        if getattr(exc, "code", None) != 11000:
-            raise
-        existing = await col_locked_otp_numbers.find_one({"_id": cleaned})
-        if not existing:
-            return False, False
-        same_session = (
-            int(existing.get("user_id", -1)) == int(user_id)
-            and str(existing.get("session_key", "")) == str(session_key))
-        return same_session, False
-
-
-async def release_global_otp_number_claim(
-    user_id: int, number: str, session_key: str, event_key: str,
-) -> None:
-    """Release only an in-flight global lock created by this failed delivery."""
-    cleaned = exact_source_clean_number(number)
-    if cleaned:
-        await col_locked_otp_numbers.delete_one({
-            "_id": cleaned,
-            "user_id": int(user_id),
-            "session_key": str(session_key),
-            "event_key": str(event_key),
-        })
-
-
 async def persist_referral_user_entry(user_id: str, user_data: Dict[str, Any]) -> bool:
     """Persist profile/pending state without overwriting a committed reward.
 
@@ -1611,12 +1391,6 @@ async def persist_referral_user_entry(user_id: str, user_data: Dict[str, Any]) -
             "input": {"$ifNull": [f"{user_path}.referral_access_until", 0]},
             "to": "double", "onError": 0, "onNull": 0,
         }},
-        "access_time_paused_at": {"$ifNull": [
-            f"{user_path}.access_time_paused_at",
-            user_data.get("access_time_paused_at", 0)]},
-        "access_bot_authorized": {"$ifNull": [
-            f"{user_path}.access_bot_authorized",
-            user_data.get("access_bot_authorized", False)]},
         "balance_ledger": {"$cond": [
             {"$isArray": f"{user_path}.balance_ledger"},
             f"{user_path}.balance_ledger", []]},
@@ -1650,6 +1424,7 @@ premium_users: List[int] = []
 referral_data: Dict[str, Any] = {"users": {}}
 required_channels: List[Dict[str, Any]] = []
 required_groups: List[Dict[str, Any]] = []
+join_requests_cache: Dict[str, List[int]] = {}
 gift_codes_data: Dict[str, Any] = {}
 blocked_sms_patterns: List[str] = []
 blocked_senders: List[str] = []
@@ -1668,10 +1443,15 @@ payment_lock = asyncio.Lock()
 active_payment_poll_requests: set[str] = set()
 manual_payment_processing: set[str] = set()
 referral_lock = asyncio.Lock()
+verification_lock = asyncio.Lock()
+VERIFICATION_DB_TIMEOUT = 8
 referral_completion_tasks: Dict[int, asyncio.Task] = {}
 balance_transfer_lock = asyncio.Lock()
 payment_recovery_attempts: Dict[int, float] = {}
 PAYMENT_SESSION_SECONDS = 300
+YONO_SERVICE_NAME = "Yono / Casino Service"
+YONO_SERVICE_SESSION = "__yono_service_session__"
+YONO_SERVICE_COST = 2
 GMAIL_TOKEN_FILE = os.getenv("GMAIL_TOKEN_FILE", "/root/fampay_token.json")
 GMAIL_SCOPES = ["https://www.googleapis.com/auth/gmail.readonly"]
 custom_apps_data: Dict[str, Any] = {}
@@ -1697,7 +1477,6 @@ bot_settings: Dict[str, Any] = {
 DEFAULT_SEARCH_COST = 1
 MAX_SEARCH_COST = 1000
 DEFAULT_OTP_COST = 2
-DEFAULT_CUSTOM_APP_OTP_COSTS = {"yono_service_menu": 2}
 MAX_OTP_COST = 1_000_000
 
 
@@ -1711,27 +1490,22 @@ def get_otp_cost() -> int:
 
 
 def get_custom_app_otp_cost(app_name: Any) -> int:
-    """Return an app-specific first-OTP charge; Yono defaults to 2 points."""
-    app_key = str(app_name) if app_name is not None else ""
-    default_cost = DEFAULT_CUSTOM_APP_OTP_COSTS.get(
-        app_key.casefold(), DEFAULT_OTP_COST)
-    app_info = custom_apps_data.get(app_key) if app_key else None
-    raw = (
-        app_info.get("price", app_info.get("otp_cost", default_cost))
-        if isinstance(app_info, dict) else default_cost
-    )
+    """Return the app-specific first-OTP/session charge (default: 2 points)."""
+    app_info = custom_apps_data.get(str(app_name)) if app_name is not None else None
+    raw_cost = app_info.get("price", DEFAULT_OTP_COST) if isinstance(app_info, dict) else DEFAULT_OTP_COST
     try:
-        value = int(raw)
+        value = int(raw_cost)
     except (TypeError, ValueError, OverflowError):
-        value = default_cost
+        value = DEFAULT_OTP_COST
     return min(MAX_OTP_COST, max(0, value))
 
 
-def get_user_otp_cost(user_id: int) -> int:
-    """Resolve the active App OTP price or fall back to the global OTP cost."""
-    app_name = user_custom_app_session.get(int(user_id))
-    if app_name and app_name in custom_apps_data:
-        return get_custom_app_otp_cost(app_name)
+def get_service_otp_cost(service_name: Any) -> int:
+    """Return the first-OTP/session charge for the active service."""
+    if service_name == YONO_SERVICE_SESSION:
+        return YONO_SERVICE_COST
+    if service_name:
+        return get_custom_app_otp_cost(service_name)
     return get_otp_cost()
 
 
@@ -2115,18 +1889,6 @@ def get_autopay_upi_id(account: Any) -> str:
     return str(configured or "").strip()
 
 
-def get_manual_upi_id(account: Any = 1) -> str:
-    """Return a shared manual UPI slot, migrating old single-ID config in memory."""
-    try:
-        account_id = int(account)
-    except (TypeError, ValueError, OverflowError):
-        return ""
-    if account_id not in (1, 2):
-        return ""
-    fallback = upi_settings.get("manual_upi_id", upi_settings.get("upi_id", "")) if account_id == 1 else ""
-    return str(upi_settings.get(f"manual_upi_id_{account_id}") or fallback or "").strip()
-
-
 def autopay_account_available(account: Any) -> bool:
     account_id = _normalize_autopay_account(account)
     return bool(os.getenv(_autopay_api_key_env(account_id), "").strip()) and bool(
@@ -2245,14 +2007,12 @@ def build_autopay_account_keyboard(
 
 def build_deposit_amount_keyboard(
     manual: bool = False, provider_account: Optional[int] = None,
-    manual_upi_slot: Optional[int] = None,
 ) -> InlineKeyboardMarkup:
     min_amount = get_minimum_deposit_amount()
-    prefix = (f"manual_amt_{manual_upi_slot}_" if manual and manual_upi_slot in (1, 2)
-              else "manual_amt_" if manual else (
+    prefix = "manual_amt_" if manual else (
         f"autodep_{_normalize_autopay_account(provider_account)}_"
         if provider_account is not None else "dep_amt_"
-    ))
+    )
     amounts = [amount for amount in get_deposit_preset_amounts() if amount >= min_amount]
     rows = [
         [InlineKeyboardButton(deposit_button_label(f"₹{amount}"), callback_data=f"{prefix}{amount}")
@@ -2262,23 +2022,6 @@ def build_deposit_amount_keyboard(
     rows.append([InlineKeyboardButton(
         deposit_button_label("Other Amount"), callback_data=f"{prefix}other")])
     rows.append([InlineKeyboardButton(deposit_button_label("Back"), callback_data="deposit_menu")])
-    return InlineKeyboardMarkup(rows)
-
-
-def build_manual_upi_keyboard(flow: str = "points", amount: Optional[int] = None,
-                              time_minutes: Optional[int] = None) -> InlineKeyboardMarkup:
-    rows = []
-    for slot in (1, 2):
-        if not get_manual_upi_id(slot):
-            continue
-        if flow == "time" and amount is not None and time_minutes is not None:
-            callback = f"manual_upi_time_{slot}_{amount}_{time_minutes}"
-        else:
-            callback = f"manual_upi_select_{slot}"
-        rows.append([InlineKeyboardButton(
-            deposit_button_label(f"UPI {slot}"), callback_data=callback)])
-    rows.append([InlineKeyboardButton(
-        deposit_button_label("Back"), callback_data=("deposit_time" if flow == "time" else "deposit_points"))])
     return InlineKeyboardMarkup(rows)
 
 
@@ -2294,13 +2037,12 @@ def is_payment_flow_callback(data: str) -> bool:
         "deposit_time_offer_", "deposit_auto_time_", "deposit_manual_time_",
         "manual_utr_", "manual_approve_", "manual_reject_", "generate_invoice_",
         "autopay_select_", "autopay_time_", "autodep_",
-        "manual_upi_select_", "manual_upi_time_",
     ))
 
 
 async def load_all_from_mongodb():
     global servers_data, admin_users, premium_users, referral_data, bot_settings
-    global required_channels, required_groups, gift_codes_data
+    global required_channels, required_groups, join_requests_cache, gift_codes_data
     global blocked_sms_patterns, blocked_senders, blocked_sms_keywords, ignored_sms_keywords, number_extraction_keywords, blocked_firebase_urls, support_tickets, upi_settings, deposit_requests
     global custom_apps_data, app_requests_data, user_otps_count, blocked_phone_numbers
     global blocked_user_ids
@@ -2309,7 +2051,7 @@ async def load_all_from_mongodb():
     global scan_recovery_pending, scan_recovery_attempts, scan_recovery_exhausted
 
     (servers_data, admin_users, premium_users, referral_data, bot_settings,
-     required_channels, required_groups, gift_codes_data,
+     required_channels, required_groups, join_requests_cache, gift_codes_data,
      blocked_sms_patterns, support_tickets, upi_settings, deposit_requests,
      custom_apps_data, app_requests_data, raw_otps, saved_official_pins,
      blocked_senders, blocked_sms_keywords, ignored_sms_keywords, number_extraction_keywords,
@@ -2319,9 +2061,10 @@ async def load_all_from_mongodb():
         db_load_doc(col_settings, "admin_users", [OWNER_ID]),
         db_load_doc(col_settings, "premium_users", []),
         db_load_required_user_state(),
-        db_load_doc(col_settings, "bot_settings", {"otp_cost": 2, "search_cost": 1, "free_mode": False, "maintenance_mode": False, "old_users_skip_enabled": False, "old_users_skip_user_ids": [], "ref_bonus_balance": 10, "ref_bonus_time_hours": 1, "daily_referral_limit": 0, "time_topup_package_hours": 24, "time_topup_package_price": 100, "leaderboard_rewards": {"weekly": [0, 0, 0], "monthly": [0, 0, 0]}, "leaderboard_started_at": None, "minimum_deposit_amount": 50, "deposit_preset_amounts": [50, 100, 500]}),
+        db_load_doc(col_settings, "bot_settings", {"otp_cost": 2, "search_cost": 1, "free_mode": False, "maintenance_mode": False, "old_users_skip_enabled": False, "old_users_skip_user_ids": [], "verification_exempt_user_ids": [], "ref_bonus_balance": 10, "ref_bonus_time_hours": 1, "daily_referral_limit": 0, "time_topup_package_hours": 24, "time_topup_package_price": 100, "leaderboard_rewards": {"weekly": [0, 0, 0], "monthly": [0, 0, 0]}, "leaderboard_started_at": None, "minimum_deposit_amount": 50, "deposit_preset_amounts": [50, 100, 500]}),
         db_load_doc(col_channels, "required_channels", []),
         db_load_doc(col_groups, "required_groups", []),
+        db_load_doc(col_join_requests, "join_requests", {}),
         db_load_doc(col_gift_codes, "gift_codes", {}),
         db_load_doc(col_blocked_sms, "blocked_sms", []),
         db_load_doc(col_support, "support_tickets", {}),
@@ -2378,14 +2121,18 @@ async def load_all_from_mongodb():
         str(user_id) for user_id in bot_settings["old_users_skip_user_ids"]
         if str(user_id).lstrip("-").isdigit()
     ]
+    if not isinstance(bot_settings.get("verification_exempt_user_ids"), list):
+        bot_settings["verification_exempt_user_ids"] = []
+    bot_settings["verification_exempt_user_ids"] = list(dict.fromkeys(
+        str(user_id) for user_id in bot_settings["verification_exempt_user_ids"]
+        if str(user_id).isdigit() and int(user_id) > 0
+    ))
     bot_settings.setdefault("repeated_non_otp_spam_filter_enabled", True)
     bot_settings["minimum_deposit_amount"] = normalize_minimum_deposit_amount(
         bot_settings.get("minimum_deposit_amount", DEFAULT_MINIMUM_DEPOSIT))
     bot_settings["deposit_preset_amounts"] = normalize_deposit_preset_amounts(
         bot_settings.get("deposit_preset_amounts", DEFAULT_DEPOSIT_PRESET_AMOUNTS))
     upi_settings.setdefault("manual_upi_id", upi_settings.get("upi_id", "merchant@upi"))
-    upi_settings.setdefault("manual_upi_id_1", upi_settings.get("manual_upi_id", upi_settings.get("upi_id", "merchant@upi")))
-    upi_settings.setdefault("manual_upi_id_2", "")
     upi_settings.setdefault("autopay_upi_1", upi_settings.get("upi_id", ""))
     upi_settings.setdefault("autopay_upi_2", "")
     upi_settings.setdefault("autopay_upi_3", "")
@@ -2559,7 +2306,7 @@ RECENT_POOL_CACHE_SECONDS = 0.75
 cached_device_pool_initialized = False
 node_failure_counts: Dict[tuple, int] = {}
 NODE_HEALTH_CHECK_CONCURRENCY = _bounded_env_int(
-    "FIREBASE_HEALTH_CHECK_WORKER_LIMIT", 18, 2, 48)
+    "FIREBASE_HEALTH_CHECK_WORKER_LIMIT", 20, 2, 48)
 user_active_index: Dict[int, tuple] = {}
 user_active_number: Dict[int, Dict[str, Any]] = {}
 user_multiple_numbers: Dict[int, List[Dict[str, Any]]] = {}
@@ -2568,28 +2315,20 @@ user_multiple_numbers: Dict[int, List[Dict[str, Any]]] = {}
 # after this lock returns, so concurrent callback handlers cannot get the same
 # number or open a second mode for the same user.
 session_allocation_lock = asyncio.Lock()
-# Multiple-number sessions use five feeds for regular users and ten for
-# premium users.
+# Multiple-number sessions are intentionally smaller for regular users to keep
+# OTP polling and Firebase load predictable. Premium/admin users retain the
+# larger 10-number option.
 MULTIPLE_NUMBER_MODE_LIMIT = 5
 PREMIUM_MULTIPLE_NUMBER_MODE_LIMIT = 10
-# Kept as a compatibility setting for existing deployments; false makes the
-# five-number mode available to all users.
-MULTIPLE_NUMBER_MODE_ADMIN_ONLY = False
-SINGLE_SESSION_SECONDS = 10 * 60
-MULTIPLE_SESSION_SECONDS = 15 * 60
 user_session_expiry: Dict[int, float] = {}
 zero_balance_notified_users: set = set()
 user_sent_msg_ids: Dict[int, List[int]] = {}
-user_session_sms_msg_ids: Dict[Tuple[int, str], List[int]] = {}
-closed_session_sms_tokens: Dict[str, float] = {}
 user_full_names: Dict[int, str] = {}
 user_active_dashboard_msg: Dict[int, int] = {}
 dashboard_edit_retry_after_until: Dict[int, float] = {}
 user_current_screen: Dict[int, str] = {}
 last_seen_msg_id: Dict[str, str] = {}
 otp_notification_delivery_state: Dict[str, Dict[str, bool]] = {}
-otp_notification_retry_tasks: Dict[str, asyncio.Task] = {}
-otp_outbox_recovery_running = False
 # Per-session OTP queue state. Firebase feeds can append malformed entries after a
 # valid OTP or return entries out of order, so cursor-only polling can miss a code.
 otp_session_started_ms: Dict[str, float] = {}
@@ -2610,15 +2349,22 @@ session_otp_deducted_keys: set = set()
 session_otp_deduction_lock = asyncio.Lock()
 otp_balance_charge_locks: Dict[int, asyncio.Lock] = {}
 user_seen_devices: Dict[int, set] = {}
-user_seen_devices_loaded: set[int] = set()
-user_seen_devices_locks: Dict[int, asyncio.Lock] = {}
-startup_access_migration_task: Optional[asyncio.Task] = None
 
+MEMBERSHIP_CACHE_TTL_SECONDS = 600.0
+MEMBERSHIP_ERROR_CACHE_TTL_SECONDS = 2.0
+MEMBERSHIP_STALE_GRACE_SECONDS = 900.0
 MEMBERSHIP_API_TIMEOUT_SECONDS = _bounded_env_float(
     "MEMBERSHIP_API_TIMEOUT_SECONDS", 5.0, 1.0, 8.0)
+FORCE_JOIN_BATCH_TIMEOUT_SECONDS = _bounded_env_float(
+    "FORCE_JOIN_BATCH_TIMEOUT_SECONDS", 4.0, 0.75, 6.0)
 BOT_ADMIN_CACHE_TTL_SECONDS = 900.0
 BOT_ADMIN_ERROR_CACHE_TTL_SECONDS = 5.0
+membership_cache: Dict[str, tuple] = {}
+membership_inflight: Dict[str, asyncio.Task] = {}
+# Avoid rebuilding the full force-join UI on every ordinary button click.
 # Explicit Check Join Status still bypasses this shortcut.
+full_membership_cache: Dict[int, float] = {}
+membership_cache_last_cleanup = 0.0
 bot_admin_status_cache: Dict[str, tuple] = {}
 bot_admin_status_inflight: Dict[str, asyncio.Task] = {}
 notified_non_admin_channels = set()
@@ -2679,12 +2425,75 @@ def extract_firebase_url_candidates(text: str) -> List[str]:
     return [match.rstrip(".,;:)]}>") for match in FIREBASE_URL_EXTRACT_PATTERN.findall(text or "")]
 
 
+def build_firebase_url_export_content(urls: Any) -> tuple[str, int]:
+    """Return clean, deduplicated Firebase root URLs and rejected-entry count."""
+    if not isinstance(urls, (list, tuple)):
+        return "", 1 if urls else 0
+    clean_urls = []
+    seen = set()
+    rejected = 0
+    for raw_url in urls:
+        normalized = normalize_firebase_database_url(raw_url)
+        if not normalized:
+            rejected += 1
+        elif normalized not in seen:
+            clean_urls.append(normalized)
+            seen.add(normalized)
+    return "\n".join(clean_urls) + ("\n" if clean_urls else ""), rejected
 
 
+def firebase_url_export_filename(server_name: Any, index: int) -> str:
+    safe_name = re.sub(r"[^A-Za-z0-9_-]+", "_", str(server_name)).strip("_-")[:48]
+    return f"firebase_urls_{index:02d}_{safe_name or f'server_{index}'}.txt"
 
 
+async def send_firebase_url_exports(bot: Any, chat_id: int) -> Dict[str, int]:
+    """Send one URL-only .txt file per server; never query Firebase data."""
+    result = {"servers": len(servers_data), "sent": 0, "failed": 0,
+              "rejected": 0, "failure_types": []}
+    for index, (server_name, urls) in enumerate(servers_data.items(), 1):
+        content, rejected = build_firebase_url_export_content(urls)
+        result["rejected"] += rejected
+        filename = firebase_url_export_filename(server_name, index)
+        document = BytesIO((content or "\n").encode("utf-8"))
+        document.name = filename
+        try:
+            await bot.send_document(
+                chat_id=chat_id,
+                document=document,
+                filename=filename,
+                caption=f"Firebase URL config · {server_name} (URLs only)",
+                connect_timeout=15.0,
+                read_timeout=60.0,
+                write_timeout=120.0,
+                pool_timeout=10.0,
+            )
+            result["sent"] += 1
+        except Exception as exc:
+            failure_type = type(exc).__name__
+            result["failure_types"].append(failure_type)
+            logger.warning(
+                "Firebase URL export delivery failed for server index %s (%s)",
+                index, failure_type,
+            )
+            result["failed"] += 1
+    return result
 
 
+def firebase_url_export_summary(result: Dict[str, int]) -> str:
+    if not result["servers"]:
+        return "Koi Firebase server configured nahi hai."
+    summary = f"Firebase URL export: {result['sent']}/{result['servers']} server files bheji gayi."
+    if result["failed"]:
+        summary += f" {result['failed']} file deliver nahi hui; dobara try karein."
+        failure_types = sorted(set(result.get("failure_types", [])))
+        if failure_types:
+            summary += f" Telegram error: {', '.join(failure_types)}."
+    if result["rejected"]:
+        summary += (
+            f" {result['rejected']} invalid ya credential-bearing URL entries safety ke liye omit ki gayi."
+        )
+    return summary
 
 
 def is_firebase_url_blocked(raw_url: Any) -> bool:
@@ -3117,9 +2926,9 @@ async def get_http_session() -> aiohttp.ClientSession:
         async with http_session_init_lock:
             if global_http_session is None or global_http_session.closed:
                 connector = aiohttp.TCPConnector(
-                    limit=_bounded_env_int("LIVE_HTTP_LIMIT", 128, 16, 192),
+                    limit=_bounded_env_int("LIVE_HTTP_LIMIT", 96, 16, 192),
                     limit_per_host=_bounded_env_int(
-                        "LIVE_HTTP_PER_HOST_LIMIT", 96, 8, 128),
+                        "LIVE_HTTP_PER_HOST_LIMIT", 64, 8, 128),
                     ssl=False,
                     force_close=False,
                     ttl_dns_cache=600
@@ -3160,44 +2969,8 @@ def is_admin(user_id: int) -> bool:
     return user_id == OWNER_ID or user_id in admin_users
 
 
-def can_use_multiple_number_mode(user_id: int) -> bool:
-    """Allow admins and explicitly granted Premium users to use multi-feed mode."""
-    return (not MULTIPLE_NUMBER_MODE_ADMIN_ONLY
-            or is_premium(int(user_id)))
-
-
-def multiple_number_limit_for_user(user_id: int) -> int:
-    """Return the concurrent multiple-number allocation for this user."""
-    return (PREMIUM_MULTIPLE_NUMBER_MODE_LIMIT
-            if is_premium(int(user_id)) else MULTIPLE_NUMBER_MODE_LIMIT)
-
-
-def multiple_number_button_label(user_id: int, prefix: str) -> str:
-    """Build a multiple-number button label with the user's actual limit."""
-    return f"{prefix} {multiple_number_limit_for_user(user_id)} Numbers"
-
-
 def is_premium(user_id: int) -> bool:
-    """Recognize IDs persisted as either integers or legacy numeric strings."""
-    try:
-        normalized_user_id = int(user_id)
-    except (TypeError, ValueError, OverflowError):
-        return False
-
-    def includes_user_id(user_ids: Any) -> bool:
-        if not isinstance(user_ids, (list, tuple, set)):
-            return False
-        for candidate in user_ids:
-            try:
-                if int(candidate) == normalized_user_id:
-                    return True
-            except (TypeError, ValueError, OverflowError):
-                continue
-        return False
-
-    return (normalized_user_id == OWNER_ID
-            or includes_user_id(admin_users)
-            or includes_user_id(premium_users))
+    return user_id == OWNER_ID or user_id in admin_users or user_id in premium_users
 
 
 def is_maintenance_active() -> bool:
@@ -3235,48 +3008,13 @@ async def end_access_time_pause(reason: str) -> None:
         for user_key, record in users.items():
             if not isinstance(record, dict):
                 continue
-            # Unpurchased accounts already have a per-user frozen clock. Do not
-            # shift their expiry here; Access Bot authorization applies the
-            # complete pre-purchase pause exactly once.
-            if not record.get("access_bot_authorized"):
-                try:
-                    cached_expiry = float(record.get("referral_access_until", 0) or 0)
-                except (TypeError, ValueError, OverflowError):
-                    cached_expiry = 0.0
-                if cached_expiry <= 0:
-                    continue
-                try:
-                    latest_doc = await col_users.find_one(
-                        {"_id": "referral_data"},
-                        {f"data.users.{user_key}.access_bot_authorized": 1,
-                         f"data.users.{user_key}.access_bot_authorized_at": 1,
-                         f"data.users.{user_key}.referral_access_until": 1},
-                    ) or {}
-                    latest_data = latest_doc.get("data", {})
-                    latest_user = (latest_data.get("users", {}) or {}).get(user_key, {})
-                except Exception as exc:
-                    logger.warning("Could not refresh access authorization for %s (%s)",
-                                   user_key, type(exc).__name__)
-                    continue
-                if not isinstance(latest_user, dict) or not latest_user.get(
-                        "access_bot_authorized"):
-                    continue
-                record.update(latest_user)
-            try:
-                authorized_at = float(record.get("access_bot_authorized_at", 0) or 0)
-            except (TypeError, ValueError, OverflowError):
-                authorized_at = 0.0
-            pause_effective_start = max(started, authorized_at) if authorized_at > 0 else started
-            user_paused_seconds = max(0.0, time.time() - pause_effective_start)
-            if user_paused_seconds <= 0:
-                continue
             try:
                 expiry = float(record.get("referral_access_until", 0) or 0)
             except (TypeError, ValueError, OverflowError):
                 continue
-            if expiry <= pause_effective_start:
+            if expiry <= started:
                 continue
-            new_expiry = expiry + user_paused_seconds
+            new_expiry = expiry + paused_seconds
             try:
                 result = await col_users.update_one(
                     {"_id": "referral_data",
@@ -3309,145 +3047,6 @@ def effective_access_now() -> float:
     return time.time()
 
 
-def user_access_clock_now(user_id: int, now: Optional[float] = None) -> float:
-    """Return this user's logical clock, frozen until Access Bot authorization."""
-    now = effective_access_now() if now is None else float(now)
-    record = referral_data.get("users", {}).get(str(user_id), {})
-    if not isinstance(record, dict):
-        return now
-    if record.get("access_bot_authorized"):
-        if access_time_pause_reasons and access_time_pause_started is not None:
-            try:
-                authorized_at = float(record.get("access_bot_authorized_at", 0) or 0)
-            except (TypeError, ValueError, OverflowError):
-                authorized_at = 0.0
-            if authorized_at > 0:
-                return max(float(access_time_pause_started), authorized_at)
-        return now
-    try:
-        paused_at = float(record.get("access_time_paused_at", 0) or 0)
-    except (TypeError, ValueError, OverflowError):
-        paused_at = 0.0
-    # Startup migration and every time-grant path persist this anchor. The
-    # fallback is fail-closed for any legacy record missed by migration.
-    return paused_at if paused_at > 0 else now
-
-
-def prepare_unpurchased_access_time_freezes() -> tuple[float, list[tuple[str, Dict[str, Any], bool]]]:
-    """Apply rollout access-clock fixes in memory and prepare durable updates."""
-    users = referral_data.get("users", {}) if isinstance(referral_data, dict) else {}
-    ledger = referral_data.get("payment_ledger", {}) if isinstance(referral_data, dict) else {}
-    if not isinstance(users, dict):
-        return time.time(), []
-
-    purchased_ids = {}
-    if isinstance(ledger, dict):
-        for entry in ledger.values():
-            if not isinstance(entry, dict) or entry.get("access_purchase") is not True:
-                continue
-            try:
-                uid = str(int(entry.get("user_id", 0) or 0))
-            except (TypeError, ValueError, OverflowError):
-                continue
-            if uid != "0":
-                purchased_ids.setdefault(uid, entry)
-
-    now = time.time()
-    work: list[tuple[str, Dict[str, Any], bool]] = []
-    for raw_user_key, record in users.items():
-        if not isinstance(record, dict) or record.get("access_bot_authorized"):
-            continue
-        user_key = str(raw_user_key)
-        purchase = purchased_ids.get(user_key)
-        if purchase:
-            try:
-                paid_at = float(purchase.get("paid_at", now) or now)
-            except (TypeError, ValueError, OverflowError):
-                paid_at = now
-            try:
-                pause_at = float(record.get("access_time_paused_at", 0) or 0)
-            except (TypeError, ValueError, OverflowError):
-                pause_at = 0.0
-            update: Dict[str, Any] = {
-                "access_bot_authorized": True,
-                "access_bot_authorized_at": paid_at,
-            }
-            if pause_at > 0:
-                try:
-                    old_expiry = float(record.get("referral_access_until", 0) or 0)
-                except (TypeError, ValueError, OverflowError):
-                    old_expiry = 0.0
-                update.update({
-                    "referral_access_until": (
-                        old_expiry + max(0.0, paid_at - pause_at)
-                        if old_expiry > 0 else old_expiry),
-                    "access_time_paused_at": 0,
-                })
-            record.update(update)
-            work.append((user_key, update, True))
-            continue
-        try:
-            expiry = float(record.get("referral_access_until", 0) or 0)
-            pause_at = float(record.get("access_time_paused_at", 0) or 0)
-        except (TypeError, ValueError, OverflowError):
-            continue
-        if expiry > 0 and pause_at <= 0:
-            update = {"access_time_paused_at": now}
-            record.update(update)
-            work.append((user_key, update, False))
-    return now, work
-
-
-async def persist_unpurchased_access_time_freezes(
-    work: list[tuple[str, Dict[str, Any], bool]],
-) -> None:
-    """Persist precomputed access-clock migration updates in bounded workers."""
-    if not work:
-        return
-
-    async def persist_one(user_key: str, update: Dict[str, Any], purchased: bool) -> None:
-        query = {"_id": "referral_data"}
-        if purchased:
-            query[f"data.users.{user_key}.access_bot_authorized"] = {"$ne": True}
-        else:
-            query.update({
-                f"data.users.{user_key}.access_bot_authorized": {"$ne": True},
-                "$or": [
-                    {f"data.users.{user_key}.access_time_paused_at": {"$exists": False}},
-                    {f"data.users.{user_key}.access_time_paused_at": {"$lte": 0}},
-                ],
-            })
-        await col_users.update_one(
-            query,
-            {"$set": {f"data.users.{user_key}.{key}": value
-                      for key, value in update.items()}},
-        )
-
-    failures = []
-    for offset in range(0, len(work), 8):
-        batch = work[offset:offset + 8]
-        results = await asyncio.gather(
-            *(persist_one(user_key, update, purchased)
-              for user_key, update, purchased in batch),
-            return_exceptions=True,
-        )
-        failures.extend(result for result in results
-                        if isinstance(result, Exception))
-        await asyncio.sleep(0)
-    if failures:
-        logger.error("Access-time startup migration failed for %s records (%s)",
-                     len(failures), type(failures[0]).__name__)
-        raise failures[0]
-    logger.info("Access-time freeze migration completed for %s records",
-                len(work))
-
-
-async def initialize_unpurchased_access_time_freezes() -> None:
-    """Freeze existing unpaid expiries at rollout and recognize legacy purchases."""
-    _, work = prepare_unpurchased_access_time_freezes()
-    await persist_unpurchased_access_time_freezes(work)
-
-
 def is_free_mode_active() -> bool:
     return bool(bot_settings.get("free_mode", False))
 
@@ -3460,6 +3059,10 @@ def is_old_user_skip_active(user_id: int) -> bool:
     return str(user_id) in {str(saved_id) for saved_id in saved_ids}
 
 
+def is_verification_exempt(user_id: int) -> bool:
+    """Return whether an admin explicitly exempted this user from device verification."""
+    saved_ids = bot_settings.get("verification_exempt_user_ids", [])
+    return str(user_id) in {str(saved_id) for saved_id in saved_ids}
 
 
 BLOCKED_PHONE_NUMBERS = frozenset({"8777787777"})
@@ -3740,43 +3343,6 @@ def is_sms_keyword_ignored(message: Any) -> bool:
                for keyword in ignored_sms_keywords if str(keyword).strip())
 
 
-def extract_otp_with_exact_digit_count(message: Any, digit_count: Any) -> Optional[str]:
-    """Extract an exact app-configured 4–10 digit code next to symbols."""
-    try:
-        expected_digits = int(str(digit_count).strip())
-    except (TypeError, ValueError, OverflowError):
-        return None
-    if not 4 <= expected_digits <= 10:
-        return None
-
-    text = str(message or "")
-
-    def valid_span(start: int, end: int, code: str) -> bool:
-        return bool(
-            len(code) == expected_digits
-            and (start == 0 or not text[start - 1].isalnum())
-            and (end == len(text) or not text[end].isalnum()))
-
-    # Prefer a code near an explicit OTP/verification label over other numbers.
-    labelled_pattern = re.compile(
-        OTP_LABEL_PATTERN.pattern
-        + rf"[^0-9]{{0,32}}?([0-9]{{{expected_digits}}})(?![0-9])",
-        re.IGNORECASE,
-    )
-    for match in labelled_pattern.finditer(text):
-        code = match.group(1)
-        if valid_span(*match.span(1), code):
-            return code
-
-    exact_token_pattern = re.compile(
-        rf"(?<![A-Za-z0-9])([0-9]{{{expected_digits}}})(?![A-Za-z0-9])")
-    for match in exact_token_pattern.finditer(text):
-        code = match.group(1)
-        if valid_span(*match.span(1), code):
-            return code
-    return None
-
-
 def match_custom_app_rule_otp(
     rule: Any, sender: Any, message: Any,
 ) -> Optional[str]:
@@ -3789,9 +3355,6 @@ def match_custom_app_rule_otp(
         return None
 
     text = str(message or "")
-    if rule_type == "digits":
-        return extract_otp_with_exact_digit_count(text, value)
-
     if rule_type == "format":
         placeholder_pattern = re.compile(r"\{\{OTP\}\}|\[OTP\]", re.IGNORECASE)
         placeholders = list(placeholder_pattern.finditer(value))
@@ -3801,7 +3364,7 @@ def match_custom_app_rule_otp(
         cursor = 0
         for placeholder in placeholders:
             regex_parts.append(re.escape(value[cursor:placeholder.start()]))
-            regex_parts.append(r"(\d{4,10})(?!\d)")
+            regex_parts.append(r"(\d{4,8})(?!\d)")
             cursor = placeholder.end()
         regex_parts.append(re.escape(value[cursor:]))
         regex_str = "".join(regex_parts)
@@ -3826,7 +3389,31 @@ def match_custom_app_rule_otp(
     return None
 
 
-OTP_TOKEN_PATTERN = re.compile(r"(?<![A-Za-z0-9])(\d{4,10})(?![A-Za-z0-9])")
+def matches_any_custom_app_keyword(message: Any) -> bool:
+    """Return whether any configured App OTP keyword matches this SMS body."""
+    text = str(message or "").casefold()
+    if not text:
+        return False
+    for app_info in custom_apps_data.values():
+        if isinstance(app_info, dict):
+            rules = app_info.get("rules", [])
+        elif isinstance(app_info, list):
+            rules = app_info
+        else:
+            continue
+        if not isinstance(rules, list):
+            continue
+        for rule in rules:
+            if not isinstance(rule, dict):
+                continue
+            rule_type = str(rule.get("type", "format") or "format").strip().casefold()
+            keyword = str(rule.get("value", "") or "").strip().casefold()
+            if rule_type in {"keyword", "match"} and keyword and keyword in text:
+                return True
+    return False
+
+
+OTP_TOKEN_PATTERN = re.compile(r"(?<=\s)(\d{4,6})(?=$|[\s.,!?;:)\]}])")
 OTP_LABEL_PATTERN = re.compile(
     r"(?:otp|one[\s-]*time(?:\s+password)?|verification(?:\s+code)?|"
     r"passcode|password|security\s+code|login(?:\s+code)?|sign[- ]?in|"
@@ -3835,25 +3422,26 @@ OTP_LABEL_PATTERN = re.compile(
 
 
 def is_valid_otp_span(message: Any, start: int, end: int, digits: Any) -> bool:
-    """Accept 4–10 digit codes attached to punctuation or other symbols."""
+    """Accept 4–8 digit codes with safe token boundaries."""
     text = str(message or "")
     code = str(digits or "")
-    if not re.fullmatch(r"\d{4,10}", code) or end - start != len(code):
+    if not re.fullmatch(r"\d{4,8}", code) or end - start != len(code):
         return False
     if (text[start:end] != code
-            or (start > 0 and text[start - 1].isalnum())
-            or (end < len(text) and text[end].isalnum())):
+            or (start > 0 and not (
+                text[start - 1].isspace() or text[start - 1] in ":=#-("
+            ))):
         return False
-    return True
+    return end == len(text) or text[end].isspace() or text[end] in ".,!?;:)]}"
 
 
 def extract_otp_from_message(message: Any) -> Optional[str]:
-    """Prefer labeled 4–10 digit codes, including codes next to symbols."""
+    """Prefer labeled codes; otherwise accept only a standalone space-delimited token."""
     text = str(message or "")
     # WhatsApp commonly formats its six-digit login code as `123-456`, which
     # the generic token parser intentionally rejects as a non-standalone code.
     # Keep this exception narrow: require both a WhatsApp mention and an OTP
-    # label, then return only a nearby 4–10 digit code (grouped or contiguous).
+    # label, then return only a nearby 4–8 digit code (grouped or contiguous).
     whatsapp_match = re.search(r"\bwhats\s*app\b", text, re.IGNORECASE)
     code_label = re.search(
         r"\b(?:code|otp|verification|verify|passcode)\b", text,
@@ -3862,7 +3450,7 @@ def extract_otp_from_message(message: Any) -> Optional[str]:
     if whatsapp_match and code_label:
         grouped_codes = list(re.finditer(
             r"(?<!\d)(\d{3})[-\s](\d{3})(?!\d)", text))
-        contiguous_codes = list(re.finditer(r"(?<!\d)(\d{4,10})(?!\d)", text))
+        contiguous_codes = list(re.finditer(r"(?<!\d)(\d{4,8})(?!\d)", text))
         candidates = sorted(
             [
                 (match.start(), match.end(), "".join(match.groups()))
@@ -3874,13 +3462,13 @@ def extract_otp_from_message(message: Any) -> Optional[str]:
             key=lambda candidate: abs(candidate[0] - code_label.start()),
         )
         for start, end, code in candidates:
-            if (4 <= len(code) <= 10
+            if (4 <= len(code) <= 8
                     and abs(start - whatsapp_match.start()) <= 120
                     and abs(start - code_label.start()) <= 80):
                 return code
 
     labeled_pattern = re.compile(
-        OTP_LABEL_PATTERN.pattern + r"[^\d]{0,32}?([0-9]{4,10})(?!\d)",
+        OTP_LABEL_PATTERN.pattern + r"[^\d]{0,32}?([0-9]{4,8})(?!\d)",
         re.IGNORECASE,
     )
     for match in labeled_pattern.finditer(text):
@@ -3889,7 +3477,7 @@ def extract_otp_from_message(message: Any) -> Optional[str]:
         if is_valid_otp_span(text, start, end, code):
             return code
     leading_match = re.match(
-        r"^(\d{4,10})(?=$|[^A-Za-z0-9])", text)
+        r"^(\d{4,8})(?=$|[\s.,!?;:)\]}])", text)
     if leading_match:
         start, end = leading_match.span(1)
         code = leading_match.group(1)
@@ -3904,7 +3492,7 @@ def extract_otp_from_message(message: Any) -> Optional[str]:
 
 
 def message_has_otp_code(message: Any) -> bool:
-    """Return whether the SMS contains a valid 4–10 digit OTP token."""
+    """True only when the SMS contains a valid whitespace-delimited OTP token."""
     return extract_otp_from_message(message) is not None
 
 
@@ -4101,27 +3689,6 @@ async def has_repeated_non_otp_spam_in_24h(
     return latest_otp_ms is None or latest_otp_ms <= latest_spam_ms
 
 
-def has_repeated_reward_code_without_later_otp(messages: Any) -> bool:
-    """Reject nodes with repeated reward-code notices and no later OTP SMS."""
-    ordered = order_firebase_messages_latest_first(messages)
-    matching_indices = [
-        index for index, entry in enumerate(ordered)
-        if REWARD_CODE_SPAM_MARKER in firebase_message_text(entry).casefold()
-    ]
-    if len(matching_indices) < REWARD_CODE_SPAM_MIN_COUNT:
-        return False
-
-    # ``ordered`` is newest-first. Only an OTP in a separate, newer message
-    # proves that the node has since delivered a usable verification message.
-    newest_reward_index = matching_indices[0]
-    for entry in ordered[:newest_reward_index]:
-        body = firebase_message_text(entry)
-        if (REWARD_CODE_SPAM_MARKER not in body.casefold()
-                and message_has_otp_code(body)):
-            return False
-    return True
-
-
 def sms_timestamp_is_minute_precision(raw_timestamp: Any) -> bool:
     text = str(raw_timestamp or "")
     has_minute_time = re.search(
@@ -4141,24 +3708,18 @@ def sms_message_is_since_session(entry: Any, key: Any,
     raw_timestamp = (entry.get("dateTime") or entry.get("date")
                      or entry.get("timestamp"))
     push_timestamp_ms = firebase_push_key_timestamp_ms(key)
-    sms_timestamp_ms = _parse_sms_timestamp_ms(raw_timestamp)
-    if push_timestamp_ms is None and sms_timestamp_ms is None:
-        # Without either an arrival-key timestamp or an SMS timestamp we
-        # cannot prove that this row arrived after the session began. Prefer
-        # preventing old OTP replay over guessing and delivering stale rows.
-        return False
-    if (push_timestamp_ms is not None and push_timestamp_ms >= start_ms
-            or sms_timestamp_ms is not None and sms_timestamp_ms >= start_ms):
-        # Firebase push IDs use the device clock too. If that clock disagrees
-        # with the SMS's own timestamp, either post-session signal is enough to
-        # keep a newly arrived OTP eligible rather than silently dropping it.
+    timestamp_ms = (push_timestamp_ms if push_timestamp_ms is not None
+                    else _parse_sms_timestamp_ms(raw_timestamp))
+    if timestamp_ms is None:
+        # Unknown time/key must not make a post-session SMS disappear.
         return True
-    if push_timestamp_ms is not None and sms_timestamp_ms is None:
-        # Preserve strict key-time behavior when no SMS timestamp is available.
+    if timestamp_ms >= start_ms:
+        return True
+    if push_timestamp_ms is not None:
         return False
-    # Both clocks are known and both place the SMS before session start: this
-    # is an old node row, not a new OTP. Do not deliver it.
-    return False
+    tolerance_ms = (60_000 if sms_timestamp_is_minute_precision(raw_timestamp)
+                    else 2_000)
+    return timestamp_ms + tolerance_ms >= start_ms
 
 
 def session_baseline_cursor(messages: Any, session_started_ms: Optional[float]) -> str:
@@ -4200,10 +3761,11 @@ def record_otp_session_baseline(messages: Any, cache_key: str,
                    if isinstance(value, dict)]
     else:
         return False
-    # Baseline means "present when the session started", not "timestamped
-    # before the session started". Node/device clocks are often stale, so
-    # filtering this snapshot by SMS time would fail to remember old rows and
-    # replay them as new OTPs on the next poll.
+    if session_started_ms is not None:
+        entries = [
+            (key, entry) for key, entry in entries
+            if not sms_message_is_since_session(entry, key, session_started_ms)
+        ]
     otp_session_initial_keys[cache_key] = {key for key, _ in entries}
     otp_session_initial_fingerprints[cache_key] = {
         key: otp_message_fingerprint(entry) for key, entry in entries
@@ -4212,23 +3774,7 @@ def record_otp_session_baseline(messages: Any, cache_key: str,
     return True
 
 
-def _verified_sms_limit_timestamp(entry: Any, stamp_ms: Optional[float]) -> Optional[float]:
-    if stamp_ms is None or not isinstance(entry, dict):
-        return None
-    body = entry.get("message", entry.get("text", ""))
-    sender = entry.get("sender", entry.get("from", ""))
-    if (not is_daily_sms_limit_message(body)
-            or not is_verified_operator_sender(sender)
-            or is_message_keyword_blocked(body)
-            or any(str(pattern).casefold() in str(body).casefold()
-                   for pattern in blocked_sms_patterns)):
-        return None
-    return stamp_ms
-
-
-def _collect_pending_session_candidates(
-    messages: Any, cache_key: str,
-) -> Tuple[List[Any], Optional[float]]:
+def _collect_pending_session_candidates(messages: Any, cache_key: str):
     """Build the same ordered candidate rows used by the OTP session poller."""
     if isinstance(messages, dict):
         entries = [(str(key), value) for key, value in messages.items()
@@ -4242,22 +3788,14 @@ def _collect_pending_session_candidates(
     if not entries:
         if cache_key in otp_session_baseline_pending and isinstance(messages, (dict, list)):
             record_otp_session_baseline(messages, cache_key, started_ms)
-        return [], None
+        return []
     if cache_key in otp_session_baseline_pending:
         record_otp_session_baseline(messages, cache_key, started_ms)
     processed = otp_processed_message_keys.setdefault(cache_key, set())
-    initial_keys = otp_session_initial_keys.get(cache_key, set())
     initial_fingerprints = otp_session_initial_fingerprints.get(cache_key, {})
     baseline_fingerprint_values = set(initial_fingerprints.values())
     candidates = []
-    latest_limit_candidate = None
     for order, (key, entry) in enumerate(entries):
-        limit_stamp_ms = _parse_sms_timestamp_ms(
-            entry.get("dateTime", entry.get("date")))
-        if (limit_stamp_ms is not None
-                and (latest_limit_candidate is None
-                     or (limit_stamp_ms, order) > latest_limit_candidate[:2])):
-            latest_limit_candidate = (limit_stamp_ms, order, entry)
         fingerprint = otp_message_fingerprint(entry)
         message_token = f"{key}:{fingerprint}"
         if message_token in processed:
@@ -4267,53 +3805,32 @@ def _collect_pending_session_candidates(
         push_timestamp_ms = firebase_push_key_timestamp_ms(key)
         stamp_ms = (push_timestamp_ms if push_timestamp_ms is not None
                     else _parse_sms_timestamp_ms(raw_timestamp))
-        key_is_new_since_session = key not in initial_keys
         is_since_session = (
             sms_message_is_since_session(entry, key, started_ms)
             if started_ms is not None else False
         )
         # Match baseline fingerprints across Firebase key changes only when
         # the row cannot be a post-session arrival.
-        if (key in initial_keys
-                or fingerprint in baseline_fingerprint_values):
+        if fingerprint in baseline_fingerprint_values and not is_since_session:
             log_sms_skip_once(
-                cache_key, key,
-                "pre_session_message_matches_existing_baseline", entry)
+                cache_key, "session-baseline",
+                "pre_session_message_matches_existing_baseline")
             continue
-        if (started_ms is not None and not is_since_session
-                and not key_is_new_since_session):
+        if started_ms is not None and not is_since_session:
             log_sms_skip_once(
-                cache_key, key,
-                "message_arrived_before_session_start_or_timestamp_unknown",
-                entry)
+                cache_key, "session-baseline",
+                "message_timestamp_predates_session_start")
             continue
-        if started_ms is not None and key_is_new_since_session and not is_since_session:
-            logger.debug(
-                "New Firebase row accepted by post-session key arrival: "
-                "session=%s firebase_key=%s timestamp=%r",
-                str(cache_key)[:120], str(key)[:160],
-                str(raw_timestamp)[:80])
         body = firebase_message_text(entry)
         if not str(body or "").strip():
             processed.add(message_token)
-            log_sms_skip_once(cache_key, key,
-                              "firebase_message_body_empty_or_unsupported", entry)
+            log_sms_skip_once(cache_key, key, "firebase_message_body_empty_or_unsupported")
             continue
-        # At this point the row has a timestamp proving it is post-session;
-        # unknown/ambiguous rows were rejected above to prevent old replay.
+        # Unknown timestamps are ordered after timestamped candidates but
+        # remain eligible when their Firebase key is new.
         sort_stamp = stamp_ms if stamp_ms is not None else float("inf")
         candidates.append((sort_stamp, order, key, entry))
-        logger.debug(
-            "OTP node row accepted as pending candidate: session=%s "
-            "firebase_key=%s stale_timestamp=%s",
-            str(cache_key)[:120], str(key)[:160],
-            bool(started_ms is not None and not is_since_session))
-    latest_limit_timestamp = (
-        _verified_sms_limit_timestamp(
-            latest_limit_candidate[2], latest_limit_candidate[0])
-        if latest_limit_candidate is not None else None
-    )
-    return candidates, latest_limit_timestamp
+    return candidates
 
 
 def next_pending_session_message(
@@ -4336,8 +3853,7 @@ def next_pending_session_message(
             id(otp_session_initial_fingerprints.get(cache_key)),
         )
         if cached is None or cached[0] != snapshot_token:
-            candidates, latest_limit_timestamp = _collect_pending_session_candidates(
-                messages, cache_key)
+            candidates = _collect_pending_session_candidates(messages, cache_key)
             heapq.heapify(candidates)
             # Baseline initialization may replace the fingerprint mapping;
             # key the cache against its final post-seeding identity.
@@ -4346,8 +3862,7 @@ def next_pending_session_message(
                 otp_session_started_ms.get(cache_key),
                 id(otp_session_initial_fingerprints.get(cache_key)),
             )
-            prepared_cache[cache_key] = (
-                snapshot_token, candidates, latest_limit_timestamp)
+            prepared_cache[cache_key] = (snapshot_token, candidates)
         else:
             candidates = cached[1]
         if not candidates:
@@ -4410,241 +3925,114 @@ async def _send_otp_destination(
     bot: Any, chat_id: Any, text: str, reply_markup: Any = None,
     semaphore: Optional[asyncio.Semaphore] = None,
 ) -> Any:
-    cooldown_key = str(chat_id)
-    loop = asyncio.get_running_loop()
-    if otp_dm_retry_after_until.get(cooldown_key, 0.0) > loop.time():
-        return RuntimeError("Telegram DM is waiting for RetryAfter cooldown")
-    otp_dm_retry_after_until.pop(cooldown_key, None)
     send_semaphore = semaphore or otp_dm_send_semaphore
-
-    async def send_once(message_text: str = text) -> Any:
-        async with send_semaphore:
-            return await bot.send_message(
-                chat_id=chat_id, text=message_text, parse_mode="HTML",
+    async with send_semaphore:
+        try:
+            sent = await bot.send_message(
+                chat_id=chat_id, text=text, parse_mode="HTML",
                 reply_markup=reply_markup, disable_notification=False,
             )
-
-    try:
-        sent = await send_once()
-        otp_dm_retry_after_until.pop(cooldown_key, None)
-        return getattr(sent, "message_id", None)
-    except RetryAfter as first_exc:
-        retry_after = first_exc.retry_after
-        if isinstance(retry_after, timedelta):
-            retry_after = retry_after.total_seconds()
-        try:
-            delay = min(3600.0, max(0.1, float(retry_after)))
-        except (TypeError, ValueError, OverflowError):
-            delay = 5.0
-        otp_dm_retry_after_until[cooldown_key] = loop.time() + delay
-        return first_exc
-    except NetworkError as first_exc:
-        # Do not hold a scarce send slot while backing off; each bounded retry
-        # reacquires it only for the actual Telegram request.
-        last_exc: BaseException = first_exc
-        for retry_no, delay in enumerate((0.15, 0.35, 0.75), start=1):
+            return getattr(sent, "message_id", None)
+        except RetryAfter as first_exc:
+            retry_after = first_exc.retry_after
+            if isinstance(retry_after, timedelta):
+                retry_after = retry_after.total_seconds()
             try:
-                await asyncio.sleep(delay)
-                sent = await send_once()
-                otp_dm_retry_after_until.pop(cooldown_key, None)
-                logger.info(
-                    "OTP notification recovered after network retry %s for %s",
-                    retry_no, str(chat_id))
+                await asyncio.sleep(max(0.0, float(retry_after)))
+                sent = await bot.send_message(
+                    chat_id=chat_id, text=text, parse_mode="HTML",
+                    reply_markup=reply_markup, disable_notification=False,
+                )
                 return getattr(sent, "message_id", None)
-            except NetworkError as retry_exc:
-                last_exc = retry_exc
             except Exception as retry_exc:
                 return retry_exc
-        return last_exc
-    except BadRequest as first_exc:
-        error_text = str(first_exc).casefold()
-        if not any(token in error_text for token in ("parse", "entity", "tag")):
-            return first_exc
-        # Only malformed HTML/custom-emoji markup should trigger a plain
-        # text retry; network and rate-limit errors can be ambiguous.
-        try:
-            sent = await send_once(notification_fallback_text(text))
-            logger.warning("OTP notification HTML fallback used for %s (%s)",
-                           str(chat_id), type(first_exc).__name__)
-            return getattr(sent, "message_id", None)
-        except Exception as fallback_exc:
-            return fallback_exc
-    except Exception as send_exc:
-        return send_exc
+        except NetworkError as first_exc:
+            # Bad Gateway and short Telegram flaps are transient. Retry with
+            # bounded backoff so the first OTP is not lost, while keeping the
+            # total delay short enough for the next poll cycle.
+            last_exc: BaseException = first_exc
+            for retry_no, delay in enumerate((0.15, 0.35, 0.75), start=1):
+                try:
+                    await asyncio.sleep(delay)
+                    sent = await bot.send_message(
+                        chat_id=chat_id, text=text, parse_mode="HTML",
+                        reply_markup=reply_markup, disable_notification=False,
+                    )
+                    logger.info(
+                        "OTP notification recovered after network retry %s for %s",
+                        retry_no, str(chat_id))
+                    return getattr(sent, "message_id", None)
+                except NetworkError as retry_exc:
+                    last_exc = retry_exc
+                except Exception as retry_exc:
+                    return retry_exc
+            return last_exc
+        except BadRequest as first_exc:
+            error_text = str(first_exc).casefold()
+            if not any(token in error_text for token in ("parse", "entity", "tag")):
+                return first_exc
+            # Only malformed HTML/custom-emoji markup should trigger a plain
+            # text retry; network and rate-limit errors can be ambiguous.
+            try:
+                sent = await bot.send_message(
+                    chat_id=chat_id, text=notification_fallback_text(text),
+                    reply_markup=reply_markup, disable_notification=False,
+                )
+                logger.warning("OTP notification HTML fallback used for %s (%s)",
+                               str(chat_id), type(first_exc).__name__)
+                return getattr(sent, "message_id", None)
+            except Exception as fallback_exc:
+                return fallback_exc
+        except Exception as send_exc:
+            return send_exc
 
 
 async def deliver_otp_notifications(
-    bot: Any, user_id: int, private_text: str, delivery_key: str,
-    session_token: Optional[str] = None,
+    bot: Any, user_id: int, alert_chat_id: Any, private_text: str,
+    group_text: str, reply_markup: Any, delivery_key: str,
 ) -> bool:
-    """Deliver a private OTP DM with at-least-once retry semantics.
+    state = otp_notification_delivery_state.setdefault(
+        delivery_key, {"dm": False, "alert": False})
+    pending = []
+    if not state.get("dm", False):
+        pending.append(("user DM", "dm", _send_otp_destination(
+            bot, user_id, private_text)))
+    if not state.get("alert", False):
+        pending.append(("alert channel", "alert", _send_otp_destination(
+            bot, alert_chat_id, group_text, reply_markup,
+            semaphore=otp_alert_send_semaphore)))
 
-    Firebase polling can overlap during fast number switching, and Telegram can
-    reject a send temporarily with flood control or a network error. The old
-    in-memory flag did not survive either overlap or a process restart. Store a
-    pending outbox row before the request, and only let the poller advance its
-    Firebase cursor after this function returns ``True``.
-    """
-    lock = otp_delivery_locks.setdefault(delivery_key, asyncio.Lock())
-    async with lock:
-        state = otp_notification_delivery_state.setdefault(
-            delivery_key, {"dm": False})
-        if state.get("dm", False):
-            otp_notification_delivery_state.pop(delivery_key, None)
-            return True
-        try:
-            outbox_row = await col_otp_notification_outbox.find_one(
-                {"_id": delivery_key}, {"status": 1})
-            if isinstance(outbox_row, dict) and outbox_row.get("status") == "delivered":
-                otp_notification_delivery_state.pop(delivery_key, None)
-                otp_delivery_locks.pop(delivery_key, None)
-                return True
-        except Exception as exc:
-            logger.warning("OTP outbox status read failed for %s (%s)",
-                           delivery_key[:80], type(exc).__name__)
+    # Send both destinations concurrently. Each destination remains awaited and
+    # idempotently tracked, but a slow alert request no longer delays the DM.
+    if pending:
+        results = await asyncio.gather(
+            *(entry[2] for entry in pending), return_exceptions=True)
+        for (label, destination, _), result in zip(pending, results):
+            if isinstance(result, BaseException):
+                log_error_metric(
+                    f"OTP {label} delivery failed ({type(result).__name__}: {str(result)[:240]})")
+                logger.warning(
+                    "OTP %s delivery failed for user %s/message %s (%s)",
+                    label, user_id, delivery_key.rsplit(":", 1)[-1][:32],
+                    type(result).__name__)
+                continue
+            state[destination] = True
+            if destination == "dm" and isinstance(result, int):
+                user_sent_msg_ids.setdefault(user_id, []).append(result)
 
-        try:
-            await col_otp_notification_outbox.update_one(
-                {"_id": delivery_key},
-                {"$setOnInsert": {
-                    "_id": delivery_key,
-                    "user_id": int(user_id),
-                    "text": private_text,
-                    "session_token": str(session_token or ""),
-                    "status": "pending",
-                    "created_at": time.time(),
-                    "attempts": 0,
-                }, "$set": {"last_attempt_at": time.time()},
-                 "$inc": {"attempts": 1}},
-                upsert=True,
-            )
-        except Exception as exc:
-            # Delivery can still proceed if Mongo is briefly unavailable; the
-            # Firebase cursor remains held on failure, so the next poll retries.
-            logger.warning("OTP outbox write failed for %s (%s)",
-                           delivery_key[:80], type(exc).__name__)
-
-        result = await _send_otp_destination(bot, user_id, private_text)
-        if isinstance(result, BaseException):
-            # Keep the poll cursor held, but do not make a transient Telegram
-            # flood-control/network rejection wait for another full poll cycle.
-            # One scheduled retry per delivery key prevents concurrent DMs.
-            retry_delay = None
-            if isinstance(result, RetryAfter):
-                retry_after = result.retry_after
-                if isinstance(retry_after, timedelta):
-                    retry_after = retry_after.total_seconds()
-                try:
-                    retry_delay = min(3600.0, max(0.1, float(retry_after))) + 0.1
-                except (TypeError, ValueError, OverflowError):
-                    retry_delay = 5.0
-            elif isinstance(result, NetworkError):
-                retry_delay = 1.0
-            elif isinstance(result, RuntimeError) and "cooldown" in str(result).casefold():
-                retry_delay = max(
-                    0.1,
-                    otp_dm_retry_after_until.get(str(user_id), 0.0)
-                    - asyncio.get_running_loop().time() + 0.1,
-                )
-            if retry_delay is not None:
-                current_task = otp_notification_retry_tasks.get(delivery_key)
-                if current_task is None or current_task.done():
-                    async def delayed_retry() -> None:
-                        await asyncio.sleep(retry_delay)
-                        # Clear before retrying so another transient rejection
-                        # can schedule the next bounded retry.
-                        otp_notification_retry_tasks.pop(delivery_key, None)
-                        await deliver_otp_notifications(
-                            bot, user_id, private_text, delivery_key, session_token)
-
-                    retry_task = asyncio.create_task(
-                        delayed_retry(), name=f"otp-dm-retry-{delivery_key[:48]}")
-                    otp_notification_retry_tasks[delivery_key] = retry_task
-                    retry_task.add_done_callback(_consume_background_exception)
-            return False
-        state["dm"] = True
-        try:
-            await col_otp_notification_outbox.update_one(
-                {"_id": delivery_key},
-                {"$set": {"status": "delivered",
-                          "delivered_at": time.time(),
-                          "telegram_message_id": result}},
-            )
-        except Exception as exc:
-            # A successful Telegram response is still a successful delivery;
-            # the row is only an audit/recovery marker at this point.
-            logger.warning("OTP outbox completion write failed for %s (%s)",
-                           delivery_key[:80], type(exc).__name__)
-        if isinstance(result, int):
-            user_sent_msg_ids.setdefault(user_id, []).append(result)
-            await track_user_session_sms_message(
-                bot, user_id, session_token, result)
+    # Advance the Firebase cursor only after both the user's DM and the alert
+    # channel have been confirmed. A failed channel is retried without sending
+    # the already-confirmed destination again.
+    complete = bool(state.get("dm") and state.get("alert"))
+    if complete:
         otp_notification_delivery_state.pop(delivery_key, None)
-        otp_delivery_locks.pop(delivery_key, None)
-        return True
-
-
-async def retry_pending_otp_notifications(bot: Any) -> None:
-    """Retry outbox rows left pending by a transient Telegram/process failure."""
-    try:
-        rows = await col_otp_notification_outbox.find(
-            {"status": "pending"}).sort("created_at", 1).limit(64).to_list(length=64)
-    except Exception as exc:
-        logger.warning("Could not read OTP notification outbox (%s)",
-                       type(exc).__name__)
-        return
-    async def retry_one(row: Dict[str, Any]) -> None:
-        if not isinstance(row, dict):
-            return
-        user_id = row.get("user_id")
-        delivery_key = str(row.get("_id", ""))
-        text = row.get("text")
-        if not delivery_key or not str(user_id).lstrip("-").isdigit() or not text:
-            return
-        delivered = await deliver_otp_notifications(
-            bot, int(user_id), str(text), delivery_key,
-            str(row.get("session_token", "")),
-        )
-        if not delivered:
-            logger.info(
-                "Pending OTP outbox retry remains pending: user=%s delivery_key=%s",
-                user_id, delivery_key[:100])
-
-    # Recovery is deliberately bounded and concurrent. A single throttled
-    # destination must not serialize dozens of pending rows.
-    await run_bounded_work(rows, retry_one, 8)
-
-
-async def _run_pending_otp_recovery(bot: Any) -> None:
-    global otp_outbox_recovery_running
-    try:
-        await retry_pending_otp_notifications(bot)
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:
-        logger.warning("Background OTP outbox recovery failed (%s)",
-                       type(exc).__name__)
-    finally:
-        otp_outbox_recovery_running = False
-
-
-def schedule_pending_otp_recovery(context: Any) -> None:
-    """Recover pending DMs without delaying the next Firebase poll cycle."""
-    global otp_outbox_recovery_running
-    if otp_outbox_recovery_running or application_stopping:
-        return
-    otp_outbox_recovery_running = True
-    create_background_task(
-        context,
-        _run_pending_otp_recovery(context.bot),
-        name="otp-outbox-recovery",
-    )
+    return complete
 
 
 async def deliver_session_sms_notification(
     context: Any, user_id: int, active_obj: Dict[str, Any],
     message_key: str, message: Dict[str, Any], service_name: str = "General",
-    dm_only: bool = False, premium: bool = True,
+    dm_only: bool = False, premium: bool = False,
 ) -> bool:
     body = firebase_message_text(message)
     sender = firebase_message_sender(message)
@@ -4657,48 +4045,76 @@ async def deliver_session_sms_notification(
     raw_sim = active_obj.get("sim", "N/A")
     private_sim = exact_source_clean_number(raw_sim) or raw_sim
     safe_private_sim = html.escape(str(private_sim), quote=False)
+    safe_group_sim = html.escape(str(mask_number(raw_sim)), quote=False)
     safe_sender = html.escape(sender, quote=False)
     safe_time = html.escape(str(time_value), quote=False)
     safe_body = html.escape(body, quote=False)
     safe_service = html.escape(str(service_name or "General"), quote=False)
-    # OTP/SMS notification headers must be deterministic. Do not prepend a
-    # random premium emoji; the fixed down-arrow is the only header emoji.
-    premium_prefix = ""
+    premium_prefix = f"{get_rand_emoji()} " if premium else ""
     service_line_private = (
         f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> "
         f"<b>{fancy('Service:')}</b> <code>{safe_service}</code>\n")
+    service_line_group = (
+        f"<tg-emoji emoji-id=\"6262736541534131955\">👉</tg-emoji>"
+        f"{fancy('Service:')}<code>{safe_service}</code>\n")
     private_text = (
         f"{premium_prefix}"
         '<tg-emoji emoji-id="6260027284753750258">⬇️</tg-emoji> '
         '<b>𝐍ᴇᴡ 𝐒𝐌𝐒 𝐑ᴇᴄᴇɪᴠᴇᴅ</b>\n'
         '━━━━━━━━━━━━━━━━━━━━━━\n\n'
-        f'<tg-emoji emoji-id="6262700906190475958">➡️</tg-emoji> '
-        f"<b>𝐍ᴜᴍʙᴇʀ:</b> <code>{safe_private_sim}</code>\n"
+        f"➡️ <b>𝐍ᴜᴍʙᴇʀ:</b> <code>{safe_private_sim}</code>\n"
         f"{service_line_private}"
-        f'<tg-emoji emoji-id="6262700906190475958">➡️</tg-emoji> '
-        f"<b>𝐒ᴇɴᴅᴇʀ 𝐈𝐃:</b> <code>{safe_sender}</code>\n"
-        f'<tg-emoji emoji-id="6262700906190475958">➡️</tg-emoji> '
-        f"<b>𝐃ᴀᴛᴇ &amp; 𝐓ɪᴍᴇ:</b> <code>{safe_time}</code>\n\n"
-        '<tg-emoji emoji-id="5253742260054409879">✉️</tg-emoji> '
-        f"<b>𝐌ᴇssᴀɢᴇ:</b>\n<code>{safe_body}</code>\n\n"
-        '<tg-emoji emoji-id="6219558848760383033">⚡️</tg-emoji> '
-        '<b>𝐊ʀɪsʜɴᴀ 𝐗 𝐎ᴛᴘs</b> '
-        '<tg-emoji emoji-id="6219558848760383033">⚡️</tg-emoji>'
+        f"➡️ <b>𝐒ᴇɴᴅᴇʀ:</b> <code>{safe_sender}</code>\n"
+        f"➡️ <b>𝐃ᴀᴛᴇ &amp; 𝐓ɪᴍᴇ:</b> <code>{safe_time}</code>\n\n"
+        f"✉️ <b>𝐌ᴇssᴀɢᴇ:</b>\n<code>{safe_body}</code>"
     )
+    user_name = user_full_names.get(user_id, "User")
+    user_mention = (
+        f'<a href="tg://user?id={user_id}">'
+        f'{html.escape(fancy(user_name), quote=True)}</a>')
+    server_name = user_active_server_name.get(user_id, "Server 1")
+    group_text = (
+        '<tg-emoji emoji-id="6066777159710548393">🔔</tg-emoji> '
+        f"<b>{fancy('New SMS Received')}</b> "
+        '<tg-emoji emoji-id="6260500268027222082">🔔</tg-emoji>\n\n'
+        f"<tg-emoji emoji-id=\"6262736541534131955\">👉</tg-emoji> "
+        f"<b>{fancy('User:')}</b> {user_mention}\n"
+        f"<tg-emoji emoji-id=\"6262736541534131955\">👉</tg-emoji> "
+        f"<b>{fancy('ID:')}</b> <code>{user_id}</code>\n"
+        f"{service_line_group}\n"
+        f"<tg-emoji emoji-id=\"6242168853686653607\">✅</tg-emoji> "
+        f"<b>{fancy('Server Name')}</b> {fancy(server_name)}\n\n"
+        f"<tg-emoji emoji-id=\"6262491371915973196\">🚨</tg-emoji> "
+        f"<code>{safe_group_sim}</code>\n"
+        f"<tg-emoji emoji-id=\"5253742260054409879\">✉️</tg-emoji> "
+        f"<code>{safe_sender}</code>\n"
+        f"<tg-emoji emoji-id=\"5440621591387980068\">🔜</tg-emoji> "
+        f"<code>{safe_time}</code>\n\n"
+        f"<tg-emoji emoji-id=\"5040036030414062506\">💬</tg-emoji> "
+        f"<code>{safe_body}</code>"
+    )
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton(
+            btn_fancy(title_case("Get Otp")),
+            url=f"https://t.me/{BOT_USERNAME}?start=getotp")
+    ]])
     delivery_key = (
         f"{user_id}:{active_obj.get('key', '')}:{message_key}:"
         f"{otp_message_fingerprint(message)}")
-    session_token = str(active_obj.get("_session_token", "") or "")
     logger.info(
         "New session SMS notification queued for user %s/device %s/message %s",
         user_id, str(active_obj.get("key", ""))[:32], str(message_key)[:32])
     if dm_only:
-        # Keyword-only App DMs must have the same retry/idempotency guarantees
-        # as OTP DMs; otherwise those apps could still disappear silently.
-        return await deliver_otp_notifications(
-            context.bot, user_id, private_text, delivery_key, session_token)
+        # Keyword-only App notifications are private-only; never send them to
+        # the alert group/channel. Track the DM message for normal cleanup.
+        result = await _send_otp_destination(context.bot, user_id, private_text)
+        if isinstance(result, int):
+            user_sent_msg_ids.setdefault(user_id, []).append(result)
+            return True
+        return False
     return await deliver_otp_notifications(
-        context.bot, user_id, private_text, delivery_key, session_token)
+        context.bot, user_id, ALERT_GROUP_USERNAME, private_text, group_text,
+        keyboard, delivery_key)
 
 
 def history_has_sim_replacement_request(messages: Any) -> bool:
@@ -4833,7 +4249,15 @@ def latest_verified_sms_limit_timestamp_ms(messages: Any) -> Optional[float]:
             latest = (stamp_ms, index, entry)
     if latest is None:
         return None
-    return _verified_sms_limit_timestamp(latest[2], latest[0])
+    body = latest[2].get("message", latest[2].get("text", ""))
+    sender = latest[2].get("sender", latest[2].get("from", ""))
+    if (not is_daily_sms_limit_message(body)
+            or not is_verified_operator_sender(sender)
+            or is_message_keyword_blocked(body)
+            or any(str(pattern).casefold() in str(body).casefold()
+                   for pattern in blocked_sms_patterns)):
+        return None
+    return latest[0]
 
 
 def has_today_daily_sms_limit(messages: Any) -> bool:
@@ -4900,6 +4324,8 @@ def has_recent_otp_activity(item: Dict[str, Any], now_ms: Optional[float] = None
 
 
 def _configured_24h_text_rules() -> List[str]:
+    if not FIREBASE_ADMIN_24H_TEXT_FILTER_ENABLED:
+        return []
     return sorted({
         str(rule).strip().casefold()
         for rule in (*blocked_sms_patterns, *blocked_sms_keywords)
@@ -4937,7 +4363,8 @@ def has_24h_text_filter_hit_in_recent_messages(
     messages: Any, rules: List[str], now_ms: Optional[float] = None,
 ) -> bool:
     """Check configured filter text only in the 20 newest messages from today."""
-    if not rules or messages is None:
+    if (not FIREBASE_ADMIN_24H_TEXT_FILTER_ENABLED
+            or not rules or messages is None):
         return False
     current_ms = now_ms if now_ms is not None else time.time() * 1000
     today = current_ist_calendar_date(current_ms)
@@ -5068,7 +4495,8 @@ def matching_24h_text_filter_rules(item: Any) -> List[str]:
 
 def device_matches_24h_text_filter(item: Any) -> bool:
     """Whether inspection found configured filter text in today's recent window."""
-    if (not isinstance(item, dict)
+    if (not FIREBASE_ADMIN_24H_TEXT_FILTER_ENABLED
+            or not isinstance(item, dict)
             or item.get("text_filter_trigger_found") is not True
             or item.get("text_filter_rule_signature")
             != _configured_24h_text_rule_signature()):
@@ -5109,9 +4537,6 @@ def recent_otp_device_pool(server: str) -> List[Dict[str, Any]]:
             continue
         if (is_sim_replacement_request_message(item.get("source_message"))
                 or is_sim_replacement_request_message(item.get("last_message"))):
-            continue
-        if (is_bank_block_instruction_message(item.get("source_message", ""))
-                or is_bank_block_instruction_message(item.get("last_message", ""))):
             continue
         # Normally extraction is sender-verified; explicit trusted number-source
         # markers remain a deliberate fallback for feeds with generic senders.
@@ -5356,22 +4781,12 @@ async def safe_edit_message_html(query_or_message: Any, text: str,
 
 
 async def clear_user_previous_messages(
-    context: ContextTypes.DEFAULT_TYPE, user_id: int,
-    keep_message_id: Optional[int] = None,
-    delete_messages: bool = False,
-) -> None:
-    # Session/menu callbacks must never delete chat posts. Only /start opts in
-    # to this cleanup; all other callers intentionally leave messages intact.
-    if not delete_messages:
-        return
+    context: ContextTypes.DEFAULT_TYPE, user_id: int) -> None:
     if user_id in user_sent_msg_ids:
         msg_ids = list(user_sent_msg_ids[user_id])
-        user_sent_msg_ids[user_id] = (
-            [keep_message_id] if keep_message_id is not None and keep_message_id in msg_ids else [])
+        user_sent_msg_ids[user_id] = []
 
         async def delete_one(message_id: int) -> None:
-            if keep_message_id is not None and message_id == keep_message_id:
-                return
             async with message_cleanup_semaphore:
                 try:
                     await context.bot.delete_message(chat_id=user_id, message_id=message_id)
@@ -5382,110 +4797,6 @@ async def clear_user_previous_messages(
             await asyncio.gather(*(delete_one(message_id) for message_id in msg_ids),
                                  return_exceptions=True)
     user_active_dashboard_msg.pop(user_id, None)
-
-
-def active_user_session_sms_token(user_id: int) -> Optional[str]:
-    active = user_active_number.get(user_id)
-    if isinstance(active, dict) and active.get("_session_token"):
-        return str(active["_session_token"])
-    multiple_active = user_multiple_numbers.get(user_id, [])
-    if not isinstance(multiple_active, (list, tuple)):
-        return None
-    for active in multiple_active:
-        if isinstance(active, dict) and active.get("_session_token"):
-            return str(active["_session_token"])
-    return None
-
-
-async def track_user_session_sms_message(
-    bot: Any, user_id: int, session_token: Optional[str], message_id: int,
-) -> None:
-    """Track a delivered notification or immediately remove it if its session ended."""
-    token = str(session_token or active_user_session_sms_token(user_id) or "")
-    if not token:
-        return
-
-    now = time.monotonic()
-    for closed_token, expires_at in list(closed_session_sms_tokens.items()):
-        if expires_at <= now:
-            closed_session_sms_tokens.pop(closed_token, None)
-    if (closed_session_sms_tokens.get(token, 0.0) > now
-            or active_user_session_sms_token(user_id) != token):
-        async with message_cleanup_semaphore:
-            try:
-                await bot.delete_message(chat_id=user_id, message_id=message_id)
-                user_sent_msg_ids[user_id] = [
-                    item for item in user_sent_msg_ids.get(user_id, [])
-                    if item != message_id
-                ]
-                if not user_sent_msg_ids[user_id]:
-                    user_sent_msg_ids.pop(user_id, None)
-            except Exception:
-                pass
-        return
-
-    key = (user_id, token)
-    tracked = user_session_sms_msg_ids.setdefault(key, [])
-    if message_id not in tracked:
-        tracked.append(message_id)
-
-
-async def clear_user_session_sms_messages(
-    context: Any, user_id: int, session_token: Optional[str] = None,
-) -> None:
-    """Delete every OTP/SMS notification belonging to the specified session."""
-    token = str(session_token or active_user_session_sms_token(user_id) or "")
-    if token:
-        tokens = [token]
-    else:
-        tokens = [
-            tracked_token for tracked_user, tracked_token in user_session_sms_msg_ids
-            if tracked_user == user_id
-        ]
-    now = time.monotonic()
-    message_ids = []
-    for closed_token, expires_at in list(closed_session_sms_tokens.items()):
-        if expires_at <= now:
-            closed_session_sms_tokens.pop(closed_token, None)
-    for token in tokens:
-        closed_session_sms_tokens[token] = now + 900.0
-        message_ids.extend(user_session_sms_msg_ids.pop((user_id, token), []))
-    message_ids = list(dict.fromkeys(message_ids))
-    if not message_ids:
-        return
-
-    tracked_ids = set(message_ids)
-    remaining_ids = [
-        item for item in user_sent_msg_ids.get(user_id, [])
-        if item not in tracked_ids
-    ]
-    if remaining_ids:
-        user_sent_msg_ids[user_id] = remaining_ids
-    else:
-        user_sent_msg_ids.pop(user_id, None)
-
-    bot = getattr(context, "bot", None)
-    if bot is None:
-        return
-
-    async def delete_one(message_id: int) -> None:
-        async with message_cleanup_semaphore:
-            try:
-                await bot.delete_message(chat_id=user_id, message_id=message_id)
-            except Exception:
-                pass
-
-    await asyncio.gather(*(delete_one(message_id) for message_id in message_ids),
-                         return_exceptions=True)
-
-
-def schedule_user_session_sms_cleanup(
-    context: Any, user_id: int, session_token: Optional[str],
-) -> None:
-    """Delete outgoing-session OTP messages without delaying Next rendering."""
-    task = asyncio.create_task(
-        clear_user_session_sms_messages(context, user_id, session_token))
-    task.add_done_callback(_consume_background_exception)
 
 
 def get_user_balance(user_id: int) -> int:
@@ -5542,7 +4853,7 @@ def get_referral_penalty_details(referred_user_record: Dict[str, Any]) -> Dict[s
         ) or "points"
     ).strip().lower()
     if reward_mode != "time":
-        return {"reward_mode": "points", "points": 2, "time_minutes": 0}
+        return {"reward_mode": "points", "points": 10, "time_minutes": 0}
     try:
         time_minutes = int(
             referred_user_record.get("referral_reward_duration_minutes")
@@ -5570,8 +4881,7 @@ def get_referral_access_until(user_id: int) -> float:
 
 
 def get_referral_access_remaining_seconds(user_id: int) -> int:
-    return max(0, int(
-        get_referral_access_until(user_id) - user_access_clock_now(user_id)))
+    return max(0, int(get_referral_access_until(user_id) - effective_access_now()))
 
 
 def format_referral_access_remaining(user_id: int) -> str:
@@ -5591,64 +4901,6 @@ def format_referral_access_remaining(user_id: int) -> str:
     return " ".join(parts) or "less than 1m"
 
 
-async def admin_grant_access_bot_authorization(
-    target_user_id: int, actor_id: int,
-) -> Dict[str, Any]:
-    """Grant Access Bot authorization without requiring an Access Bot payment."""
-    if target_user_id <= 0 or target_user_id > 10**18:
-        return {"ok": False, "error": "invalid_input"}
-    user_key = str(int(target_user_id))
-    now = time.time()
-    access_path = f"$data.users.{user_key}.referral_access_until"
-    pause_path = f"$data.users.{user_key}.access_time_paused_at"
-    current_expiry = {"$convert": {
-        "input": {"$ifNull": [access_path, 0]},
-        "to": "double", "onError": 0, "onNull": 0,
-    }}
-    pause_at = {"$convert": {
-        "input": {"$ifNull": [pause_path, 0]},
-        "to": "double", "onError": 0, "onNull": 0,
-    }}
-    resumed_expiry = {"$cond": [
-        {"$and": [{"$gt": [pause_at, 0]}, {"$gt": [current_expiry, 0]}]},
-        {"$add": [current_expiry, {"$max": [0, {"$subtract": [now, pause_at]}]}]},
-        current_expiry,
-    ]}
-    try:
-        result = await col_users.update_one(
-            {"_id": "referral_data"},
-            [{"$set": {
-                f"data.users.{user_key}.referral_access_until": resumed_expiry,
-                f"data.users.{user_key}.access_time_paused_at": 0,
-                f"data.users.{user_key}.access_bot_authorized": True,
-                f"data.users.{user_key}.access_bot_authorized_by": int(actor_id),
-                f"data.users.{user_key}.access_bot_authorized_at": now,
-            }}],
-        )
-        if (getattr(result, "acknowledged", True) is False
-                or getattr(result, "matched_count", 0) <= 0):
-            return {"ok": False, "error": "save_failed"}
-    except Exception as exc:
-        logger.error("Admin Access Bot authorization grant failed for %s (%s)",
-                     target_user_id, type(exc).__name__)
-        return {"ok": False, "error": "database_error"}
-
-    record = _ensure_user_record(referral_data, target_user_id)
-    record["access_bot_authorized"] = True
-    record["access_bot_authorized_by"] = int(actor_id)
-    record["access_bot_authorized_at"] = now
-    try:
-        expiry = float(record.get("referral_access_until", 0) or 0)
-        pause_at = float(record.get("access_time_paused_at", 0) or 0)
-        if expiry > 0 and pause_at > 0:
-            record["referral_access_until"] = expiry + max(0.0, now - pause_at)
-    except (TypeError, ValueError, OverflowError):
-        pass
-    record["access_time_paused_at"] = 0
-    _access_bot_auth_cache.pop(int(target_user_id), None)
-    return {"ok": True, "already_authorized": False}
-
-
 async def admin_adjust_referral_access_time(
     target_user_id: int, duration_minutes: int, add_time: bool, actor_id: int,
     change_id: Optional[str] = None,
@@ -5658,24 +4910,9 @@ async def admin_adjust_referral_access_time(
         return {"ok": False, "error": "invalid_input"}
     user_key = str(int(target_user_id))
     now = time.time()
-    cached_record = referral_data.get("users", {}).get(user_key, {})
-    is_authorized = bool(
-        isinstance(cached_record, dict)
-        and cached_record.get("access_bot_authorized"))
-    try:
-        pause_at_cached = float(
-            cached_record.get("access_time_paused_at", 0) or 0)
-    except (AttributeError, TypeError, ValueError, OverflowError):
-        pause_at_cached = 0.0
-    access_now = now if is_authorized else (pause_at_cached or now)
     change_id = str(change_id or f"{actor_id}-{time.time_ns()}")
     access_path = f"$data.users.{user_key}.referral_access_until"
-    pause_path = f"$data.users.{user_key}.access_time_paused_at"
     ledger_path = f"$data.users.{user_key}.access_time_ledger"
-    pause_value_expr = {"$convert": {
-        "input": {"$ifNull": [pause_path, 0]},
-        "to": "double", "onError": 0, "onNull": 0,
-    }}
     try:
         # Only fetch the selected user's record. The referral document also
         # contains payment/history data and can be very large.
@@ -5713,12 +4950,12 @@ async def admin_adjust_referral_access_time(
     }}
     duration_seconds = int(duration_minutes) * 60
     if add_time:
-        new_expiry_expr = {"$add": [{"$max": [current_expr, access_now]}, duration_seconds]}
+        new_expiry_expr = {"$add": [{"$max": [current_expr, now]}, duration_seconds]}
         action = "admin_add_time"
     else:
         new_expiry_expr = {"$cond": [
-            {"$gt": [current_expr, access_now]},
-            {"$max": [access_now, {"$subtract": [current_expr, duration_seconds]}]},
+            {"$gt": [current_expr, now]},
+            {"$max": [now, {"$subtract": [current_expr, duration_seconds]}]},
             0,
         ]}
         action = "admin_reduce_time"
@@ -5743,12 +4980,6 @@ async def admin_adjust_referral_access_time(
             [{"$set": {
                 f"data.users.{user_key}.referral_access_until": new_expiry_expr,
                 f"data.users.{user_key}.access_time_ledger": ledger_append_expr,
-                f"data.users.{user_key}.access_time_paused_at": (
-                    0 if is_authorized else {
-                        "$cond": [{"$gt": [pause_value_expr, 0]},
-                                  pause_value_expr, now]
-                    }
-                ),
             }}],
         )
         if (getattr(result, "acknowledged", True) is False
@@ -5794,8 +5025,6 @@ async def admin_adjust_referral_access_time(
 
     cached_record = _ensure_user_record(referral_data, target_user_id)
     cached_record["referral_access_until"] = new_expiry
-    cached_record["access_time_paused_at"] = latest_record.get(
-        "access_time_paused_at", 0)
     if isinstance(latest_record, dict) and isinstance(latest_record.get("access_time_ledger"), list):
         cached_record["access_time_ledger"] = latest_record["access_time_ledger"]
     return {"ok": True, "new_expiry": new_expiry}
@@ -5835,8 +5064,6 @@ def has_referral_or_successful_deposit(user_id: int) -> bool:
         return False
     users = referral_data.get("users", {})
     user_record = users.get(str(user_id), {}) if isinstance(users, dict) else {}
-    if isinstance(user_record, dict) and user_record.get("access_bot_authorized") is True:
-        return True
     try:
         if int(user_record.get("refs", 0) or 0) > 0:
             return True
@@ -5858,18 +5085,23 @@ def build_referral_link(user_id: int, reward_mode: str) -> str:
     return f"https://t.me/{BOT_USERNAME}?start={payload_type}_{int(user_id)}"
 
 
-def _cached_referral_user(user_id: int) -> dict:
+def _verification_record(user_id: int) -> dict:
     record = referral_data.get("users", {}).get(str(user_id), {})
     return record if isinstance(record, dict) else {}
 
 
+def is_user_verified(user_id: int) -> bool:
+    "Return cached verification state; admins and explicitly exempt users remain exempt."
+    if is_admin(user_id) or is_verification_exempt(user_id):
+        return True
+    return _verification_record(user_id).get("verification_status") == "verified"
 
 
 async def refresh_referral_user_from_mongo(user_id: int) -> Dict[str, Any]:
     """Refresh one referral user so completion is not limited to this process cache."""
     global referral_data
     user_key = str(user_id)
-    cached = _cached_referral_user(user_id)
+    cached = _verification_record(user_id)
     try:
         latest_doc = await col_users.find_one(
             {"_id": "referral_data"}, {f"data.users.{user_key}": 1})
@@ -5907,27 +5139,323 @@ async def refresh_referral_user_from_mongo(user_id: int) -> Dict[str, Any]:
     return cached if isinstance(cached, dict) else {}
 
 
+def is_verification_failed(user_id: int) -> bool:
+    "Return whether this user may use the basic menu but has failed verification."
+    if is_admin(user_id):
+        return False
+    return _verification_record(user_id).get("verification_status") == "failed"
 
 
+def build_verification_prompt() -> tuple[str, InlineKeyboardMarkup]:
+    text = (
+        '<tg-emoji emoji-id="5296369303661067030">🔒</tg-emoji> '
+        '<b>𝐅ɪʀꜱᴛ 𝐕ᴇʀɪꜰʏ 𝐘ᴏᴜʀ 𝐃ᴇᴠɪᴄᴇ 𝐓ᴏ 𝐂ᴏɴᴛɪɴᴜᴇ</b> '
+        '<tg-emoji emoji-id="5798653857638654693">🪪</tg-emoji>\n\n'
+        '<tg-emoji emoji-id="5116113383128564448">🔥</tg-emoji> '
+        '<b>𝐓ᴀᴘ 𝐎ɴ 𝐕ᴇʀɪꜰɪᴄᴀᴛɪᴏɴ 𝐓ᴏ 𝐕ᴇʀɪꜰʏ</b> '
+        '<tg-emoji emoji-id="5116512467194741904">👾</tg-emoji>'
+    )
+    rows = []
+    if VERIFICATION_WEBAPP_URL.startswith("https://"):
+        rows.append([InlineKeyboardButton(
+            "𝐕ᴇʀɪꜰɪᴄᴀᴛɪᴏɴ",
+            api_kwargs={"icon_custom_emoji_id": "5118590136149345664"},
+            web_app={"url": VERIFICATION_WEBAPP_URL})])
+    else:
+        text += "\n\n⚠️ Verification URL is not configured yet."
+    return text, InlineKeyboardMarkup(rows)
 
 
+def verification_failed_text() -> str:
+    return (
+        '<tg-emoji emoji-id="6224185666704511761">❌</tg-emoji> '
+        "<b>𝐒ᴀᴍᴇ 𝐃ᴇᴠɪᴄᴇ 𝐃ᴇᴛᴇᴄᴛᴇᴅ!</b>\n\n"
+        '<tg-emoji emoji-id="5116151848855667552">🚫</tg-emoji> '
+        "<b>𝐕ᴇʀɪꜰɪᴄᴀᴛɪᴏɴ 𝐅ᴀɪʟᴇᴅ</b>\n\n"
+        '<tg-emoji emoji-id="6222095018358740369">⚠️</tg-emoji> '
+        "<b>𝐘ᴏᴜ 𝐂ᴀɴɴᴏᴛ 𝐂ʟᴀɪᴍ 𝐑ᴇꜰᴇʀʀᴀʟ 𝐁ᴏɴᴜѕ 𝐎ʀ 𝐆ɪꜰᴛ 𝐂ᴏᴅᴇѕ</b> "
+        '<tg-emoji emoji-id="6222095018358740369">⚠️</tg-emoji>'
+    )
+
+def verification_success_text() -> str:
+    return (
+        '<tg-emoji emoji-id="6224430136243000396">✅</tg-emoji> '
+        "<b>𝐕ᴇʀɪꜰɪᴄᴀᴛɪᴏɴ 𝐒ᴜᴄᴄᴇssꜰᴜʟ!</b>\n\n"
+        '<tg-emoji emoji-id="5798772759513276696">🏦</tg-emoji> '
+        "<b>𝐓ᴀᴘ 𝐓ʜᴇ 𝐒ᴛᴀʀᴛ 𝐁ᴜᴛᴛᴏɴ 𝐓ᴏ 𝐂ᴏɴᴛɪɴᴜᴇ.</b>"
+    )
 
 
+def verification_page() -> str:
+    return r'''<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#070b12"><title>Krishna Security | Device Verification</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+:root{color-scheme:dark;--bg:#070b12;--panel:#0d1522;--line:#1d3444;--green:#49f5a2;--cyan:#43d9f5;--muted:#91a6b7;--red:#ff647c}
+*{box-sizing:border-box}body{margin:0;min-height:100vh;padding:10px 12px;display:grid;place-items:center;background:radial-gradient(ellipse at 50% 0%,#12302b 0%,#0a1420 38%,var(--bg) 76%);font:15px/1.5 Inter,ui-sans-serif,system-ui,-apple-system,Segoe UI,sans-serif;color:#e8f5f4}
+body:before{content:"";position:fixed;inset:0;pointer-events:none;opacity:.16;background-image:linear-gradient(#244052 1px,transparent 1px),linear-gradient(90deg,#244052 1px,transparent 1px);background-size:32px 32px;mask-image:linear-gradient(to bottom,black,transparent 85%)}
+.wrap{width:min(100%,460px);position:relative}.wrap:after{content:"";position:absolute;inset:-18px;border:1px solid #43d9f51c;border-radius:28px;pointer-events:none;box-shadow:inset 0 0 40px #43d9f50d,0 0 35px #49f5a20b}.brand{display:flex;align-items:center;justify-content:center;gap:10px;margin:0 0 16px;color:#b6d2d5;font-size:11px;font-weight:800;letter-spacing:3px;text-shadow:0 0 12px #43d9f577}.brand-mark{position:relative;width:42px;height:36px;border:1px solid #37c99a;border-radius:11px 11px 15px 15px;display:grid;place-items:center;color:var(--green);background:linear-gradient(145deg,#102e32,#07161f);box-shadow:0 0 12px #49f5a288,inset 0 0 15px #43d9f522;animation:robotPulse 1.8s ease-in-out infinite}.brand-mark:before{content:"";position:absolute;top:-9px;left:19px;width:2px;height:8px;background:var(--cyan);box-shadow:0 0 8px var(--cyan)}.antenna{position:absolute;top:-18px;left:14px;color:var(--cyan);font-size:19px;transform:rotate(-18deg);text-shadow:0 0 8px var(--cyan)}.robot-face{display:flex;align-items:center;gap:7px;margin-top:6px}.robot-face i{width:6px;height:6px;border-radius:50%;background:var(--red);box-shadow:0 0 8px var(--red);animation:eyeBlink 2.8s infinite}.robot-face i:nth-child(2){animation-delay:.12s}.robot-face b{position:absolute;bottom:6px;left:13px;width:16px;height:3px;border-bottom:2px solid var(--green);border-radius:50%}@keyframes robotPulse{50%{box-shadow:0 0 24px #49f5a2bb,inset 0 0 20px #43d9f544;transform:translateY(-1px)}}@keyframes eyeBlink{0%,92%,100%{opacity:1}94%{opacity:.1}}
+.card{background:linear-gradient(145deg,#101c2aee,#0a121dee);border:1px solid #244454;border-radius:22px;padding:17px 15px 14px;box-shadow:0 22px 70px #0009,0 0 35px #39e7a00d;backdrop-filter:blur(12px)}
+.eyebrow{text-align:center;color:var(--green);font-size:10px;font-weight:800;letter-spacing:2.4px}.shield{width:68px;height:68px;margin:14px auto 13px;border:1px solid #286d5a;border-radius:20px;display:grid;place-items:center;background:#0b2a25;color:var(--green);font-size:31px;box-shadow:0 0 30px #49f5a21a}
+h1{margin:0;text-align:center;font-size:22px;line-height:1.25;letter-spacing:.2px} .sub{margin:10px auto 16px;max-width:330px;text-align:center;color:var(--muted);font-size:13px}.identity{position:relative;display:flex;align-items:center;gap:10px;margin:0 0 12px;padding:11px 12px;border:1px solid #245264;border-radius:14px;background:linear-gradient(100deg,#081820,#0b1b2a);box-shadow:inset 0 0 18px #43d9f511,0 0 18px #43d9f50b;overflow:hidden}.identity:before{content:"TELEGRAM // SECURE IDENTITY";position:absolute;right:10px;top:4px;color:#43d9f566;font:7px ui-monospace,monospace;letter-spacing:1px}.avatar-wrap{position:relative;width:52px;height:52px;flex:0 0 52px}.avatar-wrap img{width:52px;height:52px;display:block;border-radius:50%;object-fit:cover;background:radial-gradient(circle,#1b5660,#07131d);border:1px solid #49f5a2aa}.avatar-ring{position:absolute;inset:-4px;border:1px dashed #43d9f577;border-radius:50%;animation:avatarSpin 5s linear infinite}.identity-copy{min-width:0;display:flex;flex-direction:column;gap:2px;padding-top:6px}.identity-copy strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#d9fff0;font-size:12px;letter-spacing:.3px}.identity-copy span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#61c8d0;font:10px ui-monospace,monospace}.identity-copy small{color:#7795a4;font:9px ui-monospace,monospace}.identity-copy small b{color:#49f5a2;font-weight:500}.identity-lock{margin-left:auto;color:#49f5a2;font-size:21px;text-shadow:0 0 13px #49f5a2;animation:lockPulse 1.6s infinite}@keyframes avatarSpin{to{transform:rotate(360deg)}}@keyframes lockPulse{50%{opacity:.45;transform:scale(.9)}}
+.terminal{border:1px solid #203c4b;border-radius:13px;background:#071019;padding:11px 12px}.terminal-head{display:flex;align-items:center;justify-content:space-between;padding-bottom:11px;margin-bottom:10px;border-bottom:1px solid #1a2e3b;color:#9bb3c0;font-size:10px;font-weight:800;letter-spacing:1.5px}.live{color:var(--green);display:flex;align-items:center;gap:6px}.dot{width:6px;height:6px;border-radius:50%;background:var(--green);box-shadow:0 0 10px var(--green)}
+.step{display:flex;align-items:center;gap:10px;padding:8px 0;color:#8299a8;font-size:12px}.step .mark{width:20px;height:20px;border:1px solid #294453;border-radius:6px;display:grid;place-items:center;font-size:10px;color:#7f9eaa}.step.active{color:#d9f9ee}.step.active .mark{border-color:#348d71;color:var(--green);box-shadow:0 0 12px #49f5a21b}.step.done{color:#a7e8cb}.step.done .mark{background:#12392d;border-color:#267c5c;color:var(--green)}
+.step b{margin-left:auto;color:#37d7a0;letter-spacing:2px;font-size:10px}.scanline{height:2px;background:linear-gradient(90deg,transparent,var(--green),transparent);opacity:.75;box-shadow:0 0 14px var(--green);animation:scan 2.4s ease-in-out infinite}@keyframes scan{0%,100%{transform:translateY(-2px);opacity:.2}50%{transform:translateY(62px);opacity:1}}.console{position:relative;margin-top:8px;min-height:67px;border-top:1px solid #173441;padding:9px 8px 3px;color:#6e9eaa;font:10px/1.75 ui-monospace,SFMono-Regular,monospace;background:linear-gradient(90deg,#06121a,#071019,#06121a);overflow:hidden}.console:before{content:">_";position:absolute;right:8px;top:7px;color:#49f5a255;font-size:13px;animation:cursorBlink .8s infinite}.console em{color:#43d9f5;font-style:normal}.console div:last-child{color:#49f5a2}.console div:after{content:" ▌";color:#49f5a277;animation:cursorBlink .8s infinite}@keyframes cursorBlink{50%{opacity:.15}}.shield{animation:glitch 3s infinite}@keyframes glitch{0%,88%,100%{transform:none;filter:none}90%{transform:skew(-5deg);filter:hue-rotate(55deg)}92%{transform:translate(2px,-1px);filter:drop-shadow(2px 0 var(--red))}}
+.status{min-height:46px;margin-top:13px;padding:12px;border:1px solid #254353;border-radius:10px;background:#0a1721;color:#a9c0ca;text-align:center;font-size:12px}.status.ok{border-color:#267c5c;color:var(--green)}.status.bad{border-color:#8d3447;color:#ff9aaa}
+.spinner{display:inline-block;width:12px;height:12px;border:2px solid #335568;border-top-color:var(--green);border-radius:50%;vertical-align:-2px;margin-right:8px;animation:spin .8s linear infinite}@keyframes spin{to{transform:rotate(360deg)}}
+button{width:100%;margin-top:14px;padding:13px 16px;border:1px solid #37b985;border-radius:11px;background:linear-gradient(100deg,#123b31,#102c39);color:#c9ffe8;font-size:13px;font-weight:800;letter-spacing:.6px;cursor:pointer}button:active{transform:scale(.99)}button[hidden]{display:none}
+.privacy{margin:15px 5px 0;text-align:center;color:#708896;font-size:10px;line-height:1.6}.foot{text-align:center;margin-top:13px;color:#5f7787;font-size:9px;letter-spacing:1.6px}
+</style></head>
+<body><main class="wrap"><div class="brand"><span class="brand-mark"><span class="antenna">⌁</span><span class="robot-face"><i></i><i></i><b></b></span></span><span>KRISHNA SECURITY</span></div>
+<section class="card"><div class="eyebrow">SECURE ACCESS GATEWAY</div><div class="shield">⌑</div>
+<h1>Device Verification</h1><p class="sub">Verify your Telegram session to continue securely. This check starts automatically.</p>
+<div class="identity" id="identity"><div class="avatar-wrap"><img id="avatar" alt="Telegram profile photo"><span class="avatar-ring"></span></div><div class="identity-copy"><strong id="displayName">IDENTITY LINK: WAITING</strong><span id="displayUsername">Telegram profile loading...</span><small>USER ID <b id="displayId">—</b></small></div><span class="identity-lock">◈</span></div>
+<div class="terminal"><div class="terminal-head"><span>ROOT://DEVICE_GATEWAY</span><span class="live"><i class="dot"></i> LIVE</span></div>
+<div class="scanline"></div>
+<div class="console" id="console"><div>[00:00:01] <em>SYS</em> secure tunnel initialized</div><div>[00:00:02] <em>NET</em> checking IP reputation...</div></div>
+</div><div class="status" id="status"><span class="spinner"></span>Waiting for Telegram Mini App…</div>
+<button id="retry" hidden type="button">RETRY VERIFICATION</button>
+<p class="privacy">A random ID stored in this browser is used to prevent duplicate account verification. No camera or location access is requested.</p>
+</section><div class="foot">KRISHNA OTP • DEVICE CHECK</div></main>
+<script>
+let tg=window.Telegram&&window.Telegram.WebApp;
+const el=document.getElementById('status'),retry=document.getElementById('retry');
+const identity=document.getElementById('identity'),avatar=document.getElementById('avatar'),displayName=document.getElementById('displayName'),displayUsername=document.getElementById('displayUsername'),displayId=document.getElementById('displayId');
+let audioContext=null,soundOn=true;
+function robotTone(freq=440,duration=.08){if(!soundOn)return;if(!audioContext){const AudioCtor=window.AudioContext||window.webkitAudioContext;if(!AudioCtor)return;audioContext=new AudioCtor()}if(audioContext.state==='suspended')audioContext.resume();const o=audioContext.createOscillator(),g=audioContext.createGain();o.type='square';o.frequency.setValueAtTime(freq,audioContext.currentTime);o.frequency.exponentialRampToValueAtTime(Math.max(80,freq*.58),audioContext.currentTime+duration);g.gain.setValueAtTime(.0001,audioContext.currentTime);g.gain.exponentialRampToValueAtTime(.045,audioContext.currentTime+.008);g.gain.exponentialRampToValueAtTime(.0001,audioContext.currentTime+duration);o.connect(g).connect(audioContext.destination);o.start();o.stop(audioContext.currentTime+duration+.02)}
+async function waitForTelegramWebApp(){for(let attempt=0;attempt<60;attempt++){tg=window.Telegram&&window.Telegram.WebApp;if(tg){try{tg.ready();tg.expand()}catch(_){ }if(tg.initData)return tg}await new Promise(r=>setTimeout(r,250))}return tg}
+function getTelegramInitData(){if(tg&&tg.initData)return tg.initData;for(const params of [new URLSearchParams(location.search),new URLSearchParams(location.hash.replace(/^#/,''))]){const value=params.get('tgWebAppData');if(value)return value}return ''}
+function renderTelegramIdentity(){const u=tg&&tg.initDataUnsafe&&tg.initDataUnsafe.user;if(!u){if(location.protocol==='file:'){displayName.textContent='PREVIEW OPERATOR';displayUsername.textContent='@robot_preview';displayId.textContent='PREVIEW-0001'}return}const full=[u.first_name,u.last_name].filter(Boolean).join(' ')||'Telegram User';displayName.textContent=full;displayUsername.textContent=u.username?'@'+u.username:'Telegram account';displayId.textContent=String(u.id||'—');if(u.photo_url){avatar.src=u.photo_url;avatar.onerror=()=>{avatar.removeAttribute('src')}}}
+function armRobotAudio(){try{if(!audioContext){const AudioCtor=window.AudioContext||window.webkitAudioContext;if(AudioCtor)audioContext=new AudioCtor()}if(audioContext&&audioContext.state==='suspended')audioContext.resume();robotTone(170,.07)}catch(_){/* mobile autoplay policy may defer audio */}}
+const consoleEl=document.getElementById('console');
+const logLines=['[00:00:03] AUTH telegram initData received','[00:00:04] FIREWALL session challenge passed','[00:00:05] CORE device lock prepared','[00:00:06] WPS verification channel ready']; let logIndex=0;
+setInterval(()=>{if(consoleEl&&logIndex<logLines.length){const line=document.createElement('div');line.innerHTML=logLines[logIndex++].replace('AUTH','<em>AUTH</em>').replace('FIREWALL','<em>FIREWALL</em>').replace('CORE','<em>CORE</em>').replace('WPS','<em>WPS</em>');consoleEl.appendChild(line);robotTone(300+logIndex*55,.055);while(consoleEl.children.length>3)consoleEl.removeChild(consoleEl.firstChild)}},900);
+function setStep(n){document.body.dataset.stage=String(n);robotTone(220+n*95,.09)}
+function deviceId(){let id=localStorage.getItem('krishna_device_session_v2');if(!id){id=(crypto.randomUUID?crypto.randomUUID():Date.now().toString(36)+'-'+Math.random().toString(36).slice(2))+'-'+Math.random().toString(36).slice(2);localStorage.setItem('krishna_device_session_v2',id)}return id}
+function show(ok,msg){el.className='status '+(ok?'ok':'bad');el.textContent=msg;retry.hidden=ok;if(ok){robotTone(740,.14);setTimeout(()=>robotTone(980,.18),150);if(tg&&tg.HapticFeedback)tg.HapticFeedback.notificationOccurred('success')}else{robotTone(120,.22);setTimeout(()=>robotTone(85,.28),170);if(tg&&tg.HapticFeedback)tg.HapticFeedback.notificationOccurred('error')}}
+async function verify(){retry.hidden=true;setStep(0);armRobotAudio();el.className='status';renderTelegramIdentity();el.innerHTML='<span class="spinner"></span>Validating Telegram session…';
+ if(new URLSearchParams(location.search).has('preview')||location.protocol==='file:'){for(let n=1;n<=4;n++){await new Promise(r=>setTimeout(r,650));setStep(n)}show(true,'PREVIEW: device verification successful.');return}
+ el.innerHTML='<span class="spinner"></span>Connecting secure Telegram session…';tg=await waitForTelegramWebApp();renderTelegramIdentity();const initData=getTelegramInitData();
+ if(!initData){show(false,'Telegram session data nahi mila. Is page ko bot ke 💜 Verification button se dobara open karein.');retry.hidden=false;return}
+ try{if(tg){tg.ready();tg.expand()}renderTelegramIdentity();setStep(1);el.innerHTML='<span class="spinner"></span>Checking browser session…';const id=deviceId();setStep(2);el.innerHTML='<span class="spinner"></span>Confirming verification status…';
+ const response=await Promise.race([fetch('/api/verify',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({init_data:initData,device_id:id})}),new Promise((_,reject)=>setTimeout(()=>reject(new Error('Verification request timed out')),15000))]);const data=await response.json();
+ if(!response.ok||!data.ok){show(false,data.message||'Verification unsuccessful. Please contact support if this continues.');return}
+ setStep(4);show(true,data.status==='ALREADY_VERIFIED'?'Already verified. Return to the bot and tap Start.':'Verification successful. Return to Telegram and tap Start.');
+ }catch(err){show(false,err&&err.message==='Verification request timed out'?'Verification server timed out. Please retry.':'Verification service unavailable. Check your connection and retry.')}
+}
+retry.addEventListener('click',verify);window.addEventListener('load',()=>{renderTelegramIdentity();armRobotAudio();setTimeout(verify,300)});
+</script></body></html>'''
 
 
+async def handle_verification_webapp_data(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Open the normal bot menu immediately after the WebApp reports success."""
+    message = update.effective_message
+    user = update.effective_user
+    if not message or not user or not getattr(message, "web_app_data", None):
+        return
+    try:
+        payload = json.loads(message.web_app_data.data or "{}")
+    except Exception:
+        payload = {}
+    signal = payload.get("type") if isinstance(payload, dict) else None
+    if signal == "verification_success":
+        await message.reply_text(
+            verification_success_text(),
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("𝐒ᴛᴀʀᴛ", api_kwargs={"icon_custom_emoji_id": "5798772759513276696"}, callback_data="start_after_verification")
+            ]]),
+        )
+    elif signal == "verification_failed":
+        await message.reply_text(
+            verification_failed_text(),
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("𝐒ᴛᴀʀᴛ", api_kwargs={"icon_custom_emoji_id": "5798772759513276696"}, callback_data="start_after_failed_verification")
+            ]]),
+        )
+    elif signal == "verification_already":
+        await message.reply_text("✅ Access Verified\n\n/start Again For Continue")
 
 
+async def verification_web_home(request):
+    return web.Response(text=verification_page(), content_type="text/html")
 
 
+async def verification_health(request):
+    return web.json_response({"ok": True, "service": "verification"})
 
 
+def verify_webapp_init_data(init_data: str):
+    if not BOT_TOKEN or not isinstance(init_data, str) or not init_data:
+        logger.warning("Verification auth rejected: missing bot token or init data")
+        return None
+    try:
+        values = dict(parse_qsl(init_data, keep_blank_values=True, strict_parsing=True))
+        received = values.pop("hash", "")
+        auth_date = int(values.get("auth_date", "0"))
+        now = int(time.time())
+        if len(received) != 64:
+            logger.warning("Verification auth rejected: invalid hash length")
+            return None
+        if auth_date > now + 60:
+            logger.warning("Verification auth rejected: auth date is in the future")
+            return None
+        if now - auth_date > 86400:
+            logger.warning("Verification auth rejected: auth data expired")
+            return None
+        check = "\n".join(f"{key}={value}" for key, value in sorted(values.items()))
+        secret = hmac.new(b"WebAppData", BOT_TOKEN.encode(), hashlib.sha256).digest()
+        expected = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expected, received):
+            logger.warning("Verification auth rejected: HMAC mismatch")
+            return None
+        user = json.loads(values.get("user", "{}"))
+        if not user.get("id"):
+            logger.warning("Verification auth rejected: Telegram user missing")
+            return None
+        return user
+    except (TypeError, ValueError, json.JSONDecodeError):
+        logger.warning("Verification auth rejected: malformed init data")
+        return None
 
 
+async def send_verification_result_message(user_id: int, success: bool) -> None:
+    """Send the result directly from the backend; Mini App sendData is not reliable for inline WebApps."""
+    if success:
+        text = verification_success_text()
+        fallback_text = "✅ VERIFICATION SUCCESSFUL!\n\n🚀 Tap the Start button to continue."
+        callback_data = "start_after_verification"
+        button_text = "𝐒ᴛᴀʀᴛ"
+    else:
+        text = verification_failed_text()
+        fallback_text = (
+            "❌ 𝐒ᴀᴍᴇ 𝐃ᴇᴠɪᴄᴇ 𝐃ᴇᴛᴇᴄᴛᴇᴅ!\n\n"
+            "🚫 𝐕ᴇʀɪꜰɪᴄᴀᴛɪᴏɴ 𝐅ᴀɪʟᴇᴅ\n\n"
+            "⚠️ 𝐘ᴏᴜ 𝐂ᴀɴɴᴏᴛ 𝐂ʟᴀɪᴍ 𝐑ᴇꜰᴇʀʀᴀʟ 𝐁ᴏɴᴜѕ 𝐎ʀ 𝐆ɪꜰᴛ 𝐂ᴏᴅᴇѕ ⚠️"
+        )
+        callback_data = "start_after_failed_verification"
+        button_text = "𝐒ᴛᴀʀᴛ"
+    base_payload = {
+        "chat_id": int(user_id),
+        "reply_markup": {"inline_keyboard": [[
+            {"text": button_text, "callback_data": callback_data,
+             "icon_custom_emoji_id": "5798772759513276696"}
+        ]]},
+    }
+    try:
+        timeout = aiohttp.ClientTimeout(total=12)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            payload = {**base_payload, "text": text, "parse_mode": "HTML"}
+            async with session.post(
+                f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+                json=payload,
+            ) as response:
+                response_body = await response.text()
+                if response.status < 400:
+                    return
+                logger.warning(
+                    "Direct verification HTML message failed for %s (HTTP %s): %s",
+                    user_id, response.status, response_body[:500])
+            fallback_payload = {**base_payload, "text": fallback_text}
+            async with session.post(
+                f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+                json=fallback_payload,
+            ) as fallback_response:
+                fallback_body = await fallback_response.text()
+                if fallback_response.status >= 400:
+                    logger.warning(
+                        "Direct verification plain-text message failed for %s (HTTP %s): %s",
+                        user_id, fallback_response.status, fallback_body[:500])
+    except Exception as exc:
+        logger.warning(
+            "Direct verification result message error for %s (%s)",
+            user_id, type(exc).__name__)
 
 
+async def persist_verification_record(uid: int, status: str, device_hash: str = "", verified_at: float = 0) -> None:
+    """Persist verification without blocking the Mini App response."""
+    fields = {f"data.users.{uid}.verification_status": status}
+    if device_hash:
+        fields[f"data.users.{uid}.verification_device_hash"] = device_hash
+    if verified_at:
+        fields[f"data.users.{uid}.verification_at"] = verified_at
+    try:
+        await asyncio.wait_for(
+            col_users.update_one(
+                {"_id": "referral_data"},
+                {"$setOnInsert": {"data": {"users": {}}}},
+                upsert=True,
+            ),
+            timeout=VERIFICATION_DB_TIMEOUT,
+        )
+        await asyncio.wait_for(
+            col_users.update_one(
+                {"_id": "referral_data"},
+                {"$set": fields},
+            ),
+            timeout=VERIFICATION_DB_TIMEOUT,
+        )
+    except asyncio.TimeoutError:
+        logger.error("Verification persistence timed out for user %s", uid)
+    except Exception:
+        logger.exception("Verification persistence failed for user %s", uid)
 
 
+async def schedule_referral_after_verification(
+    user_id: int, user: Dict[str, Any]) -> None:
+    """Complete a pending referral as part of the verification success event.
 
+    The pending referral may have been durably written by /start on another
+    worker while this process has a stale cache. Read only this user's record
+    with a short bounded retry, then await the idempotent atomic grant so the
+    API cannot report verification success while the reward is still pending.
+    """
+    if verification_application is None:
+        logger.warning("Referral completion skipped: bot application unavailable for %s", user_id)
+        return
+    user_key = str(user_id)
+    record = _verification_record(user_id)
+    pending_referrer = pending_referrals.get(user_id) or record.get("pending_referrer_id")
+    for attempt in range(4):
+        if pending_referrer:
+            break
+        try:
+            latest_doc = await col_users.find_one(
+                {"_id": "referral_data", f"data.users.{user_key}": {"$exists": True}},
+                {f"data.users.{user_key}": 1},
+            )
+            latest_data = latest_doc.get("data", {}) if isinstance(latest_doc, dict) else {}
+            latest_users = latest_data.get("users", {}) if isinstance(latest_data, dict) else {}
+            latest_record = latest_users.get(user_key, {}) if isinstance(latest_users, dict) else {}
+            if isinstance(latest_record, dict):
+                referral_data.setdefault("users", {})[user_key] = {
+                    **(record if isinstance(record, dict) else {}), **latest_record,
+                }
+                record = referral_data["users"][user_key]
+                pending_referrer = record.get("pending_referrer_id")
+        except Exception as exc:
+            logger.warning("Pending referral lookup failed for %s (%s)", user_id, type(exc).__name__)
+        if not pending_referrer and attempt < 3:
+            await asyncio.sleep(0.15 * (attempt + 1))
+    if not pending_referrer:
+        logger.info("No pending referral found at verification success for user %s", user_id)
+        return
+    for attempt in range(3):
+        await process_successful_referral(
+            verification_application.bot,
+            user_id,
+            str(user.get("first_name", "User") or "User"),
+            str(user.get("username", "") or "") or None,
+        )
+        current_record = _verification_record(user_id)
+        if current_record.get("referral_rewarded") or not current_record.get("pending_referrer_id"):
+            break
+        if attempt < 2:
+            await asyncio.sleep(0.25 * (attempt + 1))
 
 
 def enqueue_referral_completion(
@@ -5947,7 +5475,7 @@ def enqueue_referral_completion(
             for attempt in range(3):
                 await process_successful_referral(
                     bot, user_id, user_first_name, user_username)
-                record = _cached_referral_user(user_id)
+                record = _verification_record(user_id)
                 if (record.get("referral_rewarded")
                         or not record.get("pending_referrer_id")):
                     break
@@ -5969,10 +5497,82 @@ def enqueue_referral_completion(
     return task
 
 
+async def verification_api(request):
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    user = verify_webapp_init_data(data.get("init_data", ""))
+    if not user:
+        return web.json_response({"ok": False, "status": "AUTH_FAILED", "message": "Telegram authentication failed. Reopen the page from the bot."}, status=401)
+    device_id = data.get("device_id", "")
+    if not isinstance(device_id, str) or not 20 <= len(device_id) <= 120 or not re.fullmatch(r"[A-Za-z0-9-]+", device_id):
+        return web.json_response({"ok": False, "status": "INVALID_SESSION", "message": "Invalid browser session."}, status=400)
+    uid = int(user["id"])
+    device_hash = hashlib.sha256(device_id.encode()).hexdigest()
+    now = time.time()
+    try:
+        # Use the startup cache for the decision. Reading the entire shared
+        # referral_data Mongo document here made the Mini App time out.
+        already_verified = False
+        async with verification_lock:
+            users = referral_data.setdefault("users", {})
+            current = users.get(str(uid), {}) if isinstance(users.get(str(uid), {}), dict) else {}
+            if current.get("verification_status") == "verified":
+                already_verified = True
+            elif current.get("verification_status") == "failed":
+                return web.json_response({
+                    "ok": False,
+                    "status": "SESSION_IN_USE",
+                    "message": "This device verification has already been completed. Send /start to open the bot menu.",
+                }, status=409)
+            else:
+                for other_uid, record in users.items():
+                    if (str(other_uid) != str(uid) and isinstance(record, dict)
+                            and record.get("verification_device_hash") == device_hash):
+                        current["verification_status"] = "failed"
+                        users[str(uid)] = current
+                        asyncio.create_task(persist_verification_record(uid, "failed"))
+                        asyncio.create_task(send_verification_result_message(uid, False))
+                        return web.json_response({"ok": False, "status": "SESSION_IN_USE", "message": "Verification unsuccessful because this is the same device/browser already used by another account."})
+                current.update({"verification_status": "verified", "verification_device_hash": device_hash, "verification_at": now})
+                users[str(uid)] = current
+                asyncio.create_task(persist_verification_record(uid, "verified", device_hash, now))
+
+        # Reward completion is deliberately outside verification_lock: MongoDB
+        # can be slow, and one user's referral must not serialize other users'
+        # verification requests. It is idempotent and awaited before success.
+        await schedule_referral_after_verification(uid, user)
+        asyncio.create_task(send_verification_result_message(uid, True))
+        if already_verified:
+            return web.json_response({"ok": True, "status": "ALREADY_VERIFIED", "message": "Access verified. Send /start again to continue."})
+        return web.json_response({"ok": True, "status": "VERIFIED", "message": "Verification success."})
+    except Exception:
+        logger.exception("Verification API failed for user %s", uid)
+        return web.json_response({"ok": False, "status": "SERVER_ERROR", "message": "Verification service error. Please retry."}, status=500)
 
 
+async def start_verification_web_server() -> None:
+    global verification_web_runner, verification_web_site
+    if verification_web_runner is not None:
+        return
+    app = web.Application()
+    app.router.add_get("/", verification_web_home)
+    app.router.add_get("/health", verification_health)
+    app.router.add_post("/api/verify", verification_api)
+    verification_web_runner = web.AppRunner(app)
+    await verification_web_runner.setup()
+    verification_web_site = web.TCPSite(verification_web_runner, "0.0.0.0", VERIFICATION_PORT)
+    await verification_web_site.start()
+    logger.info("Verification web app listening on port %s", VERIFICATION_PORT)
 
 
+async def stop_verification_web_server() -> None:
+    global verification_web_runner, verification_web_site
+    if verification_web_runner is not None:
+        await verification_web_runner.cleanup()
+    verification_web_runner = None
+    verification_web_site = None
 
 def parse_referral_payload(payload: str) -> Optional[tuple[str, str]]:
     match = re.fullmatch(r"(ref|refp|reft)_(\d+)", str(payload or ""))
@@ -6035,12 +5635,6 @@ def _ensure_user_record(data: Dict[str, Any], user_id: int) -> Dict[str, Any]:
     record.setdefault("refs", 0)
     record.setdefault("referrer_id", None)
     record.setdefault("balance_ledger", [])
-    if not record.get("access_bot_authorized"):
-        try:
-            if float(record.get("access_time_paused_at", 0) or 0) <= 0:
-                record["access_time_paused_at"] = time.time()
-        except (TypeError, ValueError, OverflowError):
-            record["access_time_paused_at"] = time.time()
     return record
 
 
@@ -6736,6 +6330,8 @@ async def _refresh_one_user_balance_cache(
     user_key = str(int(user_id))
     try:
         projection = {f"data.users.{user_key}": 1}
+        if refresh_access_state:
+            projection["data.payment_ledger"] = 1
         latest_doc = await col_users.find_one({"_id": "referral_data"}, projection)
         latest_data = latest_doc.get("data", {}) if isinstance(latest_doc, dict) else {}
         latest_users = latest_data.get("users", {}) if isinstance(latest_data, dict) else {}
@@ -6748,17 +6344,12 @@ async def _refresh_one_user_balance_cache(
         if "referral_access_until" in latest_record:
             cached_record["referral_access_until"] = latest_record.get(
                 "referral_access_until")
-        if refresh_access_state:
-            previously_authorized = cached_record.get("access_bot_authorized") is True
-            for field in ("access_bot_authorized_at", "access_time_paused_at"):
-                if field in latest_record:
-                    cached_record[field] = latest_record[field]
-            if previously_authorized or latest_record.get("access_bot_authorized") is True:
-                cached_record["access_bot_authorized"] = True
-            elif "access_bot_authorized" in latest_record:
-                cached_record["access_bot_authorized"] = False
         if isinstance(latest_record.get("balance_ledger"), list):
             cached_record["balance_ledger"] = copy.deepcopy(latest_record["balance_ledger"])
+        if refresh_access_state:
+            latest_ledger = latest_data.get("payment_ledger", {})
+            if isinstance(latest_ledger, dict):
+                referral_data["payment_ledger"] = copy.deepcopy(latest_ledger)
         return balance
     except (TypeError, ValueError, OverflowError):
         return None
@@ -6767,44 +6358,15 @@ async def _refresh_one_user_balance_cache(
         return None
 
 
-start_wallet_refresh_pending_users: set = set()
-
-
-def schedule_start_wallet_refresh(context: Any, user_id: int) -> None:
-    """Refresh the wallet without blocking /start, coalescing duplicate requests."""
-    if user_id in start_wallet_refresh_pending_users:
-        return
-    start_wallet_refresh_pending_users.add(user_id)
-
-    async def refresh() -> None:
-        try:
-            await _refresh_one_user_balance_cache(
-                user_id, refresh_access_state=True)
-        finally:
-            start_wallet_refresh_pending_users.discard(user_id)
-
-    refresh_coro = refresh()
-    try:
-        create_background_task(
-            context, refresh_coro, name=f"start-wallet-refresh-{user_id}")
-    except Exception as exc:
-        refresh_coro.close()
-        start_wallet_refresh_pending_users.discard(user_id)
-        logger.warning("Could not schedule /start wallet refresh for %s (%s)",
-                       user_id, type(exc).__name__)
-
-
 async def deduct_user_balance_async(
     user_id: int, cost_override: Optional[int] = None,
     require_sufficient_balance: bool = False,
     charge_event_key: Optional[str] = None,
     allow_paused_active_session: bool = False,
-    force_charge: bool = False,
 ) -> bool:
     """Atomically charge a balance event, optionally requiring full funds."""
     if ((is_service_paused() and not allow_paused_active_session)
-            or (not force_charge
-                and (is_free_mode_active() or has_referral_time_access(user_id)))):
+            or is_free_mode_active() or has_referral_time_access(user_id)):
         return False
     cost = int(cost_override if cost_override is not None else get_otp_cost())
     if cost <= 0:
@@ -6872,8 +6434,9 @@ async def deduct_user_balance_async(
 
 async def deduct_otp_event_once_async(
     user_id: int, event_key: str,
-    cost_override: Optional[int] = None) -> tuple[bool, int, str]:
-    """Deduct the resolved OTP cost once for an idempotency key.
+    cost_override: Optional[int] = None,
+) -> tuple[bool, int, str]:
+    """Deduct the configured OTP cost once for an idempotency key.
 
     The event marker and balance mutation share one atomic MongoDB update, so
     retries or overlapping poll workers cannot charge the same session twice.
@@ -6898,8 +6461,8 @@ async def deduct_otp_event_once_async(
             "input": {"$ifNull": [balance_path, 0]},
             "to": "long", "onError": 0, "onNull": 0,
         }}
-        otp_cost = (get_user_otp_cost(user_id) if cost_override is None
-                    else min(MAX_OTP_COST, max(0, int(cost_override))))
+        otp_cost = min(MAX_OTP_COST, max(0, int(
+            cost_override if cost_override is not None else get_otp_cost())))
         new_balance_expr = {"$max": [0, {"$subtract": [current_expr, otp_cost]}]}
         ledger_path = f"$data.users.{user_key}.balance_ledger"
         ledger_expr = {"$cond": [{"$isArray": ledger_path}, ledger_path, []]}
@@ -6978,7 +6541,6 @@ async def deduct_otp_event_once_async(
             if latest_record:
                 if isinstance(latest_record.get("balance_ledger"), list):
                     cached_record["balance_ledger"] = copy.deepcopy(latest_record["balance_ledger"])
-            otp_cost = (get_user_otp_cost(user_id) if cost_override is None else min(MAX_OTP_COST, max(0, int(cost_override))))
             if latest_balance < otp_cost:
                 logger.warning("OTP charge skipped for user %s: authoritative balance=%s (<%s)",
                                user_id, latest_balance, otp_cost)
@@ -7023,43 +6585,6 @@ async def deduct_otp_event_once_async(
         return False, get_user_balance(user_id), "charge_exception"
 
 
-async def charge_first_session_otp_after_delivery(
-    context: Any, user_id: int, cache_key: str, event_key: str,
-    active_obj: Dict[str, Any], message_key: str,
-) -> bool:
-    """Charge once after any successful OTP/App SMS notification delivery."""
-    charge_lock = otp_balance_charge_locks.get(user_id)
-    if charge_lock is None:
-        charge_lock = otp_balance_charge_locks[user_id] = asyncio.Lock()
-    async with charge_lock:
-        charged, balance_after, status = await deduct_otp_event_once_async(
-            user_id, event_key, cost_override=get_user_otp_cost(user_id))
-
-    settled_statuses = {
-        "charged", "already_charged", "exempt_free_mode", "exempt_time_access",
-    }
-    if status not in settled_statuses:
-        logger.error(
-            "Delivered OTP notification has unsettled session charge: "
-            "user=%s message=%s status=%s balance=%s",
-            user_id, str(message_key)[:160], status, balance_after)
-        return False
-
-    session_otp_deducted_keys.add(cache_key)
-    logger.info(
-        "Delivered OTP session billing settled: user=%s message=%s "
-        "charged=%s status=%s balance_after=%s",
-        user_id, str(message_key)[:160], charged, status, balance_after)
-    if charged:
-        number = (exact_source_clean_number(active_obj.get("sim", ""))
-                  or active_obj.get("sim", ""))
-        create_background_task(
-            context, mark_automatic_otp_number_charge(user_id, str(number)),
-            name="mark-otp-charge",
-        )
-    return True
-
-
 async def deduct_session_otp_once_async(user_id: int, session_key: str) -> bool:
     """Charge the first OTP from one selected number/session exactly once."""
     if is_service_paused() or is_free_mode_active() or has_referral_time_access(user_id):
@@ -7079,6 +6604,23 @@ async def deduct_multiple_number_otp_once_async(user_id: int, number_key: str) -
         user_id, f"multiple_{user_id}_{number_key}")
 
 
+async def chat_join_request_handler(
+    update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    req = update.chat_join_request
+    if req:
+        user_id = req.from_user.id
+        chat_id = req.chat.id
+        chat_id_str = str(chat_id)
+        if chat_id_str not in join_requests_cache:
+            join_requests_cache[chat_id_str] = []
+        if user_id not in join_requests_cache[chat_id_str]:
+            join_requests_cache[chat_id_str].append(user_id)
+            async with json_lock:
+                await db_save_doc(col_join_requests, "join_requests", join_requests_cache)
+        keys_to_del = [k for k in membership_cache if k.startswith(f"{user_id}_")]
+        for k in keys_to_del:
+            membership_cache.pop(k, None)
+        full_membership_cache.pop(user_id, None)
 
 
 async def check_bot_is_admin_in_channel(
@@ -7223,13 +6765,420 @@ async def show_manage_channels_ui(query: Any, bot: Any) -> None:
     await safe_edit_message_html(query, text, markup, parse_mode="HTML")
 
 
+async def check_single_channel(
+    bot: Any, chat_identifier: Any, user_id: int,
+    force_recheck: bool = False) -> Optional[bool]:
+    cache_key = f"{user_id}_{chat_identifier}"
+    now = time.time()
+    global membership_cache_last_cleanup
+
+    if now - membership_cache_last_cleanup >= 60:
+        expired_before = now - max(
+            MEMBERSHIP_CACHE_TTL_SECONDS * 2,
+            MEMBERSHIP_STALE_GRACE_SECONDS,
+        )
+        for key, entry in list(membership_cache.items()):
+            if len(entry) < 2 or entry[1] < expired_before:
+                membership_cache.pop(key, None)
+        for key, task in list(membership_inflight.items()):
+            if task.done():
+                membership_inflight.pop(key, None)
+        membership_cache_last_cleanup = now
+
+    cached_entry = membership_cache.get(cache_key)
+    # A manual "check again" must bypass the normal TTL, but a transient
+    # Telegram timeout should not turn a recently verified member into an
+    # unverified user. Keep the prior verified answer only as a bounded fallback.
+    stale_verified_entry = (
+        cached_entry if cached_entry and len(cached_entry) >= 3
+        and cached_entry[2] else None
+    )
+    if force_recheck:
+        membership_cache.pop(cache_key, None)
+        cached_entry = None
+
+    if not force_recheck and cached_entry:
+        entry = cached_entry
+        status, timestamp = entry[0], entry[1]
+        verified = len(entry) < 3 or bool(entry[2])
+        cache_ttl = (MEMBERSHIP_CACHE_TTL_SECONDS
+                     if verified else MEMBERSHIP_ERROR_CACHE_TTL_SECONDS)
+        if now - timestamp < cache_ttl:
+            return status if verified else None
+
+    if force_recheck:
+        cached_entry = None
+
+    chat_id_str = str(chat_identifier)
+    if chat_id_str in join_requests_cache and user_id in join_requests_cache[chat_id_str]:
+        membership_cache[cache_key] = (True, now, True)
+        membership_inflight.pop(cache_key, None)
+        return True
+
+    task = membership_inflight.get(cache_key)
+    if task is None or task.done():
+        task = asyncio.create_task(_fetch_channel_membership(
+            bot, chat_identifier, user_id))
+        membership_inflight[cache_key] = task
+    try:
+        is_joined, verified = await asyncio.shield(task)
+        if membership_inflight.get(cache_key) is task:
+            membership_cache[cache_key] = (is_joined, time.time(), verified)
+        if verified:
+            return is_joined
+        # During a Telegram/API burst, use a recently verified answer rather
+        # than incorrectly blocking a user whose previous check was valid.
+        if stale_verified_entry and (
+                time.time() - stale_verified_entry[1]
+                < MEMBERSHIP_STALE_GRACE_SECONDS):
+            return stale_verified_entry[0]
+        return None
+    finally:
+        if task.done() and membership_inflight.get(cache_key) is task:
+            membership_inflight.pop(cache_key, None)
 
 
+async def _fetch_channel_membership(bot: Any, chat_identifier: Any,
+                                    user_id: int) -> tuple[bool, bool]:
+    member, verified = await _get_chat_member_with_deadline(
+        bot, chat_identifier, user_id, "user-membership")
+    if not verified:
+        return False, False
+    return (member.status in {'member', 'creator', 'administrator', 'restricted'},
+            True)
 
 
+async def track_channel_leave_handler(
+    update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Charge the inviter when a rewarded referred member leaves a penalized channel.
+
+    ChatMemberUpdated.from_user is the actor who caused the change, not always the
+    member whose status changed. The affected account is new_chat_member.user.
+    Reloading referral_data also avoids stale in-memory state after a multi-worker
+    update or a recent referral reward.
+    """
+    global referral_data
+    result = update.chat_member
+    if not result:
+        return
+
+    changed_member = getattr(result, "new_chat_member", None)
+    user = getattr(changed_member, "user", None) or result.from_user
+    if not user or user.is_bot:
+        return
+
+    def status_value(member: Any) -> str:
+        return str(getattr(member, "status", "")).strip().lower()
+
+    old_status = status_value(result.old_chat_member)
+    new_status = status_value(result.new_chat_member)
+    member_statuses = {"member", "creator", "administrator", "restricted"}
+    membership_key = f"{user.id}_{result.chat.id}"
+    membership_cache[membership_key] = (new_status in member_statuses, time.time(), True)
+    membership_inflight.pop(membership_key, None)
+    if new_status not in member_statuses:
+        full_membership_cache.pop(user.id, None)
+    was_member = old_status in member_statuses
+    is_now_member = new_status in member_statuses
+    if not (was_member and not is_now_member):
+        return
+
+    chat_id_str = str(result.chat.id)
+    # Required groups use the same referral penalty rule as channels. Older
+    # group records without the flag remain OFF until enabled in the panel.
+    target_list = required_channels + required_groups
+    channel = next((item for item in target_list
+                    if str(item.get("chat_id")) == chat_id_str), None)
+    if not channel or not bool(channel.get("leave_penalty_enabled", False)):
+        return
+
+    user_id = user.id
+    user_str = str(user_id)
+    # MongoDB is authoritative. This also handles a referral completed shortly
+    # before the leave event while this process still has an older cache.
+    fresh_user_info: Dict[str, Any] = {}
+    latest_data: Dict[str, Any] = referral_data if isinstance(referral_data, dict) else {}
+    try:
+        latest_doc = await col_users.find_one({"_id": "referral_data"})
+        latest_data = latest_doc.get("data", {}) if isinstance(latest_doc, dict) else {}
+        if isinstance(latest_data, dict):
+            referral_data = latest_data
+            candidate = latest_data.get("users", {}).get(user_str, {})
+            if isinstance(candidate, dict):
+                fresh_user_info = candidate
+    except Exception as exc:
+        logger.warning("Could not refresh referral state for leave event %s (%s)",
+                       user_id, type(exc).__name__)
+        candidate = referral_data.get("users", {}).get(user_str, {})
+        if isinstance(candidate, dict):
+            fresh_user_info = candidate
+
+    referrer_value = fresh_user_info.get("referrer_id")
+    if referrer_value in (None, "", 0, "0"):
+        logger.info("Leave penalty skipped: no referrer for user %s in %s",
+                    user_id, chat_id_str)
+        return
+    # A referred user can leave several mandatory chats and Telegram can send
+    # several updates. Apply one reward-mode-aware clawback per referred user,
+    # not one penalty per channel or per leave event. Respect older records too.
+    previous_penalties = latest_data.get("referral_penalty_ledger", {}) if isinstance(latest_data, dict) else {}
+    if isinstance(previous_penalties, dict) and any(
+        isinstance(item, dict) and str(item.get("referred_user_id")) == user_str
+        for item in previous_penalties.values()
+    ):
+        logger.info("Leave penalty already charged previously for referred user %s", user_id)
+        return
+    try:
+        referrer_id = int(referrer_value)
+    except (TypeError, ValueError):
+        logger.warning("Leave penalty skipped: invalid referrer %r for user %s",
+                       referrer_value, user_id)
+        return
+
+    penalty_details = get_referral_penalty_details(fresh_user_info)
+    reward_mode = penalty_details["reward_mode"]
+    penalty = max(0, int(penalty_details.get("points", 0) or 0))
+    time_penalty_minutes = int(penalty_details["time_minutes"])
+    if reward_mode == "points" and penalty <= 0:
+        logger.info("Referral point clawback amount is zero; skipped for user %s", user_id)
+        return
+    penalty_time = time.time()
+    # Keep the event key for audit history, while penalty_user_key enforces the
+    # product rule: one penalty for this referred user across all chats forever.
+    update_id = getattr(update, "update_id", None)
+    event_source = str(update_id) if update_id is not None else (
+        f"{chat_id_str}:{user_id}:{int(time.time() * 1000)}")
+    event_key = hashlib.sha256(
+        f"referral-channel-leave:{event_source}:{chat_id_str}:{user_id}".encode()
+    ).hexdigest()
+    penalty_user_key = user_str
+    referrer_str = str(referrer_id)
+    balance_path = f"$data.users.{referrer_str}.balance"
+    access_time_path = f"$data.users.{referrer_str}.referral_access_until"
+    if reward_mode == "time":
+        current_access_expr = {"$convert": {
+            "input": {"$ifNull": [access_time_path, 0]},
+            "to": "double", "onError": 0, "onNull": 0,
+        }}
+        access_after_expr = {"$cond": [
+            {"$gt": [current_access_expr, penalty_time]},
+            {"$max": [penalty_time, {
+                "$subtract": [current_access_expr, time_penalty_minutes * 60]
+            }]},
+            0,
+        ]}
+        penalty_update_fields = {
+            f"data.users.{referrer_str}.referral_access_until": access_after_expr,
+        }
+        penalty_result_field = "access_until_after"
+        penalty_result_path = access_time_path
+    else:
+        balance_after_expr = {"$max": [0, {"$subtract": [{"$convert": {
+            "input": {"$ifNull": [balance_path, 0]},
+            "to": "long", "onError": 0, "onNull": 0,
+        }}, penalty]}]}
+        penalty_update_fields = {
+            f"data.users.{referrer_str}.balance": balance_after_expr,
+        }
+        penalty_result_field = "balance_after"
+        penalty_result_path = balance_path
+    penalty_record = {
+        "event_key": event_key,
+        "telegram_update_id": update_id,
+        "chat_id": result.chat.id,
+        "channel_name": str(channel.get("name", chat_id_str)),
+        "referred_user_id": user_id,
+        "referrer_id": referrer_id,
+        "reward_mode": reward_mode,
+        "amount": -penalty if reward_mode == "points" else 0,
+        "time_minutes": -time_penalty_minutes if reward_mode == "time" else 0,
+        "occurred_at": penalty_time,
+    }
+    penalty_ledger_entry = {"$mergeObjects": [
+        {"$literal": penalty_record},
+        {penalty_result_field: penalty_result_path},
+    ]}
+
+    try:
+        async with referral_lock:
+            debit_result = await col_users.update_one(
+                {"_id": "referral_data",
+                 f"data.users.{user_str}.referrer_id": {"$in": [referrer_str, referrer_id]},
+                 f"data.referral_penalty_users.{penalty_user_key}": {"$exists": False}},
+                [
+                    {"$set": penalty_update_fields},
+                    {"$set": {
+                        f"data.referral_penalty_ledger.{event_key}": penalty_ledger_entry,
+                        f"data.referral_penalty_users.{penalty_user_key}": penalty_ledger_entry,
+                    }},
+                ],
+            )
+            if (getattr(debit_result, "acknowledged", True) is False
+                    or getattr(debit_result, "matched_count", 0) == 0):
+                logger.info("Leave penalty already processed or state changed: %s", event_key)
+                return
+
+            penalty_result = None
+            latest_doc = await col_users.find_one({"_id": "referral_data"})
+            latest_data = latest_doc.get("data", {}) if isinstance(latest_doc, dict) else {}
+            if isinstance(latest_data, dict):
+                referral_data = latest_data
+                stored_penalties = latest_data.get("referral_penalty_users", {})
+                stored_penalty = (stored_penalties.get(penalty_user_key, {})
+                                  if isinstance(stored_penalties, dict) else {})
+                penalty_result = stored_penalty.get(penalty_result_field)
+    except Exception as exc:
+        logger.exception("Referral leave penalty failed for user %s in %s",
+                         user_id, chat_id_str)
+        return
+
+    user_name = html.escape(str(user.first_name or "Telegram user"))
+    user_mention = f"<a href=\"tg://user?id={user_id}\">{fancy(user_name)}</a>"
+    if reward_mode == "time":
+        if penalty_result is None:
+            expiry_text = "Readback unavailable; refresh Main Menu"
+            remaining_text = "Verify in Main Menu"
+        else:
+            try:
+                new_access_until = max(0.0, float(penalty_result or 0))
+            except (TypeError, ValueError, OverflowError):
+                new_access_until = 0.0
+            if new_access_until > time.time():
+                expiry_text = datetime.fromtimestamp(
+                    new_access_until, tz=LEADERBOARD_IST
+                ).strftime("%d-%m-%Y %H:%M IST")
+                remaining_text = format_referral_access_remaining(referrer_id) or "less than 1m"
+            else:
+                expiry_text = "Expired / no active Access Time"
+                remaining_text = "0m"
+        penalty_detail_text = (
+            '<tg-emoji emoji-id="6170260720215662224">➡️</tg-emoji> '
+            f"<b>{fancy('Access Time Deducted:')}</b> "
+            f"<b>-{format_time_duration_minutes(time_penalty_minutes)}</b> "
+            f"<i>({fancy('full referral time reward')})</i>\n"
+            '<tg-emoji emoji-id="6170260720215662224">➡️</tg-emoji> '
+            f"<b>{fancy('Remaining Access Time:')}</b> <b>{remaining_text}</b>\n"
+            '<tg-emoji emoji-id="6170260720215662224">➡️</tg-emoji> '
+            f"<b>{fancy('Access Valid Until:')}</b> <b>{expiry_text}</b>\n"
+        )
+    else:
+        shown_balance = int(penalty_result) if penalty_result is not None else "N/A"
+        penalty_detail_text = (
+            '<tg-emoji emoji-id="6170260720215662224">➡️</tg-emoji> '
+            f"<b>{fancy('Points Deducted:')}</b> <b>-{penalty} {fancy('Points')}</b>\n"
+            '<tg-emoji emoji-id="6170260720215662224">➡️</tg-emoji> '
+            f"<b>{fancy('New Balance:')}</b> <b>{shown_balance} {fancy('Points')}</b>\n"
+        )
+    notification = (
+        '<tg-emoji emoji-id="6167760778666452445">⚠️</tg-emoji> '
+        f"<b>{fancy('Referral Penalty Notification')}......</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        '<tg-emoji emoji-id="6165492812595863388">➡️</tg-emoji> '
+        f"<b>{fancy('Referrer:')}</b> <code>{referrer_id}</code>\n"
+        '<tg-emoji emoji-id="6165492812595863388">➡️</tg-emoji> '
+        f"<b>{fancy('Referred User:')}</b> {user_mention} (<code>{user_id}</code>)\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        '<tg-emoji emoji-id="6170260720215662224">➡️</tg-emoji> '
+        f"<b>{fancy('Penalty Details')}</b>\n"
+        f"{penalty_detail_text}"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        '<tg-emoji emoji-id="6168067632604913994">🛜</tg-emoji> '
+        f"<b>{fancy('Reason:')}</b> {fancy('Referred user left the mandatory referral channel.')}"
+    )
+    referrer_message = notification
+    alert_message = notification
+    notifications = await asyncio.gather(
+        context.bot.send_message(chat_id=referrer_id, text=referrer_message, parse_mode="HTML"),
+        context.bot.send_message(chat_id=ALERT_GROUP_USERNAME, text=alert_message, parse_mode="HTML"),
+        return_exceptions=True,
+    )
+    for label, result_value in zip(("referrer DM", "alert channel"), notifications):
+        if isinstance(result_value, BaseException):
+            logger.warning("Referral leave penalty %s notification failed for event %s (%s)",
+                           label, event_key, type(result_value).__name__)
+
+async def get_valid_force_join_channels(
+    bot: Any, user_id: int, force_recheck: bool = False) -> List[Dict[str, Any]]:
+    combined_items = required_channels + required_groups
+    if not combined_items:
+        return []
+
+    async def verify_item(item):
+        chat_id = item["chat_id"]
+        is_admin_status, is_joined = await asyncio.gather(
+            check_bot_is_admin_in_channel(bot, item),
+            check_single_channel(
+                bot, chat_id, user_id, force_recheck=force_recheck),
+        )
+        if is_admin_status is not True:
+            return {**item, "_membership_unverified": True}
+        if is_joined is None:
+            return {**item, "_membership_unverified": True}
+        if not is_joined:
+            return item
+        return None
+
+    tasks = [asyncio.create_task(verify_item(item)) for item in combined_items]
+    done, pending = await asyncio.wait(
+        tasks, timeout=FORCE_JOIN_BATCH_TIMEOUT_SECONDS)
+    if pending:
+        metrics_telemetry["force_join_deadline_hits"] += 1
+        pending_set = set(pending)
+
+        def consume_cancelled_task_exception(task: asyncio.Task) -> None:
+            try:
+                task.exception()
+            except BaseException:
+                pass
+
+        for task in pending:
+            task.cancel()
+            task.add_done_callback(consume_cancelled_task_exception)
+    else:
+        pending_set = set()
+
+    results = []
+    for item, task in zip(combined_items, tasks):
+        if task in pending_set:
+            results.append({**item, "_membership_unverified": True})
+            continue
+        try:
+            result = task.result()
+        except asyncio.CancelledError:
+            results.append({**item, "_membership_unverified": True})
+        except Exception:
+            results.append({**item, "_membership_unverified": True})
+        else:
+            if isinstance(result, dict):
+                results.append(result)
+    return results
 
 
-
+async def get_dynamic_force_join_markup(
+    bot: Any, user_id: int, force_recheck: bool = False
+) -> tuple[InlineKeyboardMarkup, Optional[bool]]:
+    unjoined = await get_valid_force_join_channels(bot, user_id, force_recheck=force_recheck)
+    buttons = []
+    row = []
+    has_unverified = any(item.get("_membership_unverified") for item in unjoined)
+    joinable_items = [
+        item for item in unjoined
+        if isinstance(item.get("url"), str)
+        and item["url"].startswith("https://")
+    ]
+    for idx, item in enumerate(joinable_items, 1):
+        btn_text = btn_fancy(title_case(f"Join {idx}"))
+        row.append(InlineKeyboardButton(btn_text, url=item["url"]))
+        if len(row) == 2:
+            buttons.append(row)
+            row = []
+    if row:
+        buttons.append(row)
+    check_btn_text = btn_fancy(title_case("Check Join Status"))
+    buttons.append([InlineKeyboardButton(
+        check_btn_text, callback_data="check_join_status")])
+    fully_joined = None if has_unverified else len(unjoined) == 0
+    return InlineKeyboardMarkup(buttons), fully_joined
 
 
 def get_remaining_session_time(user_id: int) -> str:
@@ -7311,7 +7260,12 @@ async def send_start_recovery_message(
 async def process_successful_referral(
     bot: Any, user_id: int, user_first_name: str, user_username: Optional[str] = None) -> None:
     global referral_data
-    user_record = _cached_referral_user(user_id)
+    user_record = _verification_record(user_id)
+    if not is_user_verified(user_id):
+        user_record = await refresh_referral_user_from_mongo(user_id)
+    if not (is_admin(user_id) or is_verification_exempt(user_id)) and user_record.get("verification_status") != "verified":
+        logger.info("Referral reward held: user %s has not passed device verification", user_id)
+        return
     user_str = str(user_id)
     referrer_id_str = pending_referrals.get(user_id)
     if not referrer_id_str:
@@ -7392,22 +7346,6 @@ async def process_successful_referral(
             referrer_balance = f"$data.users.{referrer_id_str}.balance"
             referrer_refs = f"$data.users.{referrer_id_str}.refs"
             referrer_access_until = f"$data.users.{referrer_id_str}.referral_access_until"
-            referrer_access_paused_at = f"$data.users.{referrer_id_str}.access_time_paused_at"
-            referrer_authorized = {"$eq": [
-                {"$ifNull": [f"$data.users.{referrer_id_str}.access_bot_authorized", False]},
-                True,
-            ]}
-            referrer_pause_at = {"$convert": {
-                "input": {"$ifNull": [referrer_access_paused_at, 0]},
-                "to": "double", "onError": 0, "onNull": 0,
-            }}
-            referrer_pause_anchor = {"$cond": [
-                {"$gt": [referrer_pause_at, 0]},
-                referrer_pause_at, grant_time,
-            ]}
-            referrer_access_clock = {"$cond": [
-                referrer_authorized, grant_time, referrer_pause_anchor,
-            ]}
             referrer_daily_date = f"$data.users.{referrer_id_str}.referral_daily_date"
             referrer_daily_count = f"$data.users.{referrer_id_str}.referral_daily_count"
             referrer_balance_ledger = f"$data.users.{referrer_id_str}.balance_ledger"
@@ -7435,7 +7373,7 @@ async def process_successful_referral(
             }}
             access_until_expr = {"$cond": [
                 {"$eq": [reward_mode, "time"]},
-                {"$add": [{"$max": [current_access_expr, referrer_access_clock]},
+                {"$add": [{"$max": [current_access_expr, grant_time]},
                           bonus_time_seconds]},
                 {"$ifNull": [referrer_access_until, 0]},
             ]}
@@ -7492,8 +7430,6 @@ async def process_successful_referral(
                     f"data.users.{referrer_id_str}.balance": balance_after_expr,
                     f"data.users.{referrer_id_str}.referral_reward_balance": referral_reward_balance_expr,
                     f"data.users.{referrer_id_str}.referral_access_until": access_until_expr,
-                    f"data.users.{referrer_id_str}.access_time_paused_at": {
-                        "$cond": [referrer_authorized, 0, referrer_pause_anchor]},
                     f"data.users.{referrer_id_str}.refs": refs_expr,
                     f"data.users.{referrer_id_str}.balance_ledger": {"$slice": [
                         {"$concatArrays": [balance_ledger_expr, [reward_event]]}, -100]},
@@ -7571,6 +7507,13 @@ async def process_successful_referral(
     else:
         reward_log_text = f"Balance added: +{bonus_bal} points"
         private_reward_text = f"You Received {bonus_bal} Balance Points!"
+    ref_msg_log = (
+        f"<tg-emoji emoji-id=\"6332102329243802775\">💎</tg-emoji> <b>{fancy('New Referral Notification')}</b> <tg-emoji emoji-id=\"6332520933936339792\">💎</tg-emoji> ━━━━━━━━━━━━━━━━━\n"
+        f"<tg-emoji emoji-id=\"6260027284753750258\">⬇️</tg-emoji> <b>{fancy('Referrer ID:')}</b> {referrer_id}\n"
+        f"<tg-emoji emoji-id=\"6260027284753750258\">⬇️</tg-emoji> <b>{fancy('New User:')}</b> {user_mention} (<code>{user_id}</code>)\n"
+        f"<tg-emoji emoji-id=\"6260027284753750258\">⬇️</tg-emoji> <b>{fancy(reward_log_text)}</b>\n"
+        f"━━━━━━━━━━━━━━━━━  <tg-emoji emoji-id=\"5042101437237036298\">😀</tg-emoji> <b>{fancy('Referral Successfully Completed!')}</b> <tg-emoji emoji-id=\"5042101437237036298\">😀</tg-emoji> <b>{fancy('Krishna X Otps')}</b>  ━━━━━━━━━━━━━━━━━"
+    )
     ref_msg_priv = (
         '<tg-emoji emoji-id="5461151367559141950">🎉</tg-emoji> '
         f'<b>{fancy("Successful Refer By")} {html.escape(user_first_name)}!</b>\n\n'
@@ -7608,10 +7551,14 @@ async def process_successful_referral(
         return False
 
     async def send_referral_notifications() -> None:
-        await asyncio.gather(
+        referrer_ok, group_ok, referred_user_ok = await asyncio.gather(
             send_with_retry(referrer_id, ref_msg_priv, "HTML"),
+            send_with_retry(ALERT_GROUP_USERNAME, ref_msg_log, "HTML"),
             send_with_retry(user_id, referred_user_message, "HTML"),
         )
+        logger.info(
+            "Referral notifications delivered for user %s: referrer=%s group=%s referred_user=%s",
+            user_id, referrer_ok, group_ok, referred_user_ok)
     # Keep delivery attached to the completion task. Fire-and-forget here used
     # to let the task disappear during shutdown/restarts and made the channel
     # notification appear much later than the atomic credit.
@@ -7707,9 +7654,81 @@ async def show_main_menu(update_or_query: Any, context: ContextTypes.DEFAULT_TYP
                 update_or_query.message, f"🛠 <b>{m_text}</b>", parse_mode="HTML")
             return sent is not None
 
+    # Verify required channels/groups before showing paid bot features. The
+    # check is bounded so a Telegram/API timeout shows a retry screen instead
+    # of leaving the user stuck without any response.
+    force_join_started = time.monotonic()
+    if is_admin(user_id):
+        markup, is_fully_joined = InlineKeyboardMarkup([]), True
+    else:
+        try:
+            markup, is_fully_joined = await asyncio.wait_for(
+                get_dynamic_force_join_markup(
+                    context.bot, user_id, force_recheck=force_recheck),
+                timeout=FORCE_JOIN_BATCH_TIMEOUT_SECONDS + 1.0,
+            )
+        except Exception as exc:
+            logger.warning("Membership check failed for /start user %s (%s)",
+                           user_id, type(exc).__name__)
+            markup = InlineKeyboardMarkup([[
+                InlineKeyboardButton(
+                    btn_fancy(title_case("Check Join Status")),
+                    callback_data="check_join_status")]])
+            is_fully_joined = None
+    force_join_samples = metrics_telemetry["force_join_latency_ms"]
+    force_join_samples.append(round((time.monotonic() - force_join_started) * 1000, 1))
+    if len(force_join_samples) > 200:
+        del force_join_samples[:-200]
+    if is_fully_joined is not True:
+        if is_fully_joined is None:
+            text_err = (
+                f"⚠️ <b>{fancy('Membership status abhi verify nahi ho saka.')}</b>\n\n"
+                f"{fancy('Agar Join buttons dikh rahe hain to un channels ko join karein; phir Check Join Status dabayein. Agar sab join hain, kuch seconds baad dobara check karein.')}"
+            )
+        else:
+            text_err = (
+                f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> <b>{fancy('Must Join All Channels & Groups !')}</b>\n\n"
+                f"<tg-emoji emoji-id=\"6242226535097438968\">➡️</tg-emoji> <b>{fancy('Pehle Sabhi Channels Aur Groups Join Karein')} <tg-emoji emoji-id=\"6242358532327347450\">👇</tg-emoji></b>"
+            )
+        if is_callback:
+            await safe_edit_message_html(update_or_query, text_err, reply_markup=markup)
+            return True
+        else:
+            sent = await reply_start_message_with_retry(
+                update_or_query.message, text_err,
+                reply_markup=markup, parse_mode="HTML")
+            return sent is not None
+
+    if not is_user_verified(user_id) and not is_verification_failed(user_id):
+        verification_text, verification_markup = build_verification_prompt()
+        if is_callback:
+            await safe_edit_message_html(update_or_query, verification_text, reply_markup=verification_markup)
+            return True
+        sent = await reply_start_message_with_retry(update_or_query.message, verification_text, reply_markup=verification_markup, parse_mode="HTML")
+        return sent is not None
+
+    # Failed same-device users may open the basic menu, but never receive referral credit.
+    referral_pending_for_user = user_id in pending_referrals if is_user_verified(user_id) else False
+    if is_user_verified(user_id) and not referral_pending_for_user:
+        saved_user = referral_data.get("users", {}).get(str(user_id), {})
+        if isinstance(saved_user, dict) and saved_user.get("pending_referrer_id"):
+            pending_referrals[user_id] = str(saved_user["pending_referrer_id"])
+            referral_pending_for_user = True
+    if referral_pending_for_user:
+        # Verification and /start can arrive together. Reuse one task so only
+        # one atomic grant and one notification batch is produced per user.
+        source_user = (
+            getattr(update_or_query, "effective_user", None)
+            or getattr(update_or_query, "from_user", None)
+        )
+        enqueue_referral_completion(
+            context.bot, user_id, user_first_name,
+            getattr(source_user, "username", None),
+        )
+
     user_current_screen[user_id] = "menu"
-    await _refresh_one_user_balance_cache(user_id, refresh_access_state=True)
     current_bal = get_user_balance(user_id)
+    refs_count = referral_data["users"].get(str(user_id), {}).get("refs", 0)
     access_time_display = format_referral_access_remaining(user_id) or "0m"
 
     def main_menu_button(text: str, emoji_id: str, **kwargs: Any):
@@ -7718,21 +7737,27 @@ async def show_main_menu(update_or_query: Any, context: ContextTypes.DEFAULT_TYP
 
     owner_tools = []
     keyboard = [
-        [main_menu_button(btn_fancy(title_case("Get Number")), "6066743259533681175", callback_data="server_menu"),
-         main_menu_button(btn_fancy(title_case("App Otp")), "5798875804368637832", callback_data="apps_otp_menu")],
+        [main_menu_button(btn_fancy(YONO_SERVICE_NAME), "6066743259533681175", callback_data="yono_service_menu")],
         [main_menu_button("ɴᴏᴛɪꜰɪᴇʀ", "5039649904264217620", callback_data="notifier_menu"),
          main_menu_button(btn_fancy(title_case("Search")), "5039649904264217620", callback_data="search_prompt")],
-        [main_menu_button(btn_fancy(title_case("Deposit Money")), "6129870117619634982", callback_data="deposit_menu")],
+        [main_menu_button(btn_fancy(title_case("App Otp")), "5798875804368637832", callback_data="apps_otp_menu"),
+         main_menu_button(btn_fancy(title_case("Deposit Money")), "6129870117619634982", callback_data="deposit_menu")],
         [
             main_menu_button(btn_fancy(title_case("Gift Code")), "6310073892954183468", callback_data="claim_gift_prompt"),
             main_menu_button(btn_fancy(title_case("Stats")), "6239868765555659354", callback_data="show_stats")
         ],
+        [main_menu_button("𝐋ᴇᴀᴅᴇʀʙᴏᴀʀᴅ", "6194737030165959506", callback_data="leaderboard"),
+         main_menu_button("𝐁ᴏᴛ 𝐔sᴀɢᴇ", "5222444124698853913", callback_data="how_to_use")],
         [main_menu_button(btn_fancy(title_case("History")), "6219873940446119552", callback_data="number_history"),
          main_menu_button(btn_fancy(title_case("Transfer")), "6219665325294618835", callback_data="transfer_balance_prompt")],
+        ([main_menu_button(btn_fancy(title_case("Refer & Earn")), "6309985438102721504", callback_data="refer_menu"),
+          main_menu_button(btn_fancy(title_case("Cs Support")), "6219919093437302818", callback_data="cs_support_prompt")]
+         if user_id == OWNER_ID else
+         [main_menu_button(btn_fancy(title_case("Refer & Earn")), "6309985438102721504", callback_data="refer_menu")]),
     ]
-    keyboard.append([main_menu_button(btn_fancy(title_case("Active Session")), "6260359487589192449", callback_data="active_session")])
     if is_admin(user_id):
         keyboard.append([main_menu_button(btn_fancy(title_case("Admin Panel")), "6262497466474566405", callback_data="admin_panel")])
+    keyboard.append([main_menu_button(btn_fancy(title_case("Updates")), "5267442591548320083", url="https://t.me/krishnaXotp")])
 
     reply_markup = InlineKeyboardMarkup(keyboard)
     welcome_msg = fancy(title_case(f"welcome, {user_first_name}"))
@@ -7748,6 +7773,7 @@ async def show_main_menu(update_or_query: Any, context: ContextTypes.DEFAULT_TYP
         f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> {welcome_msg}\n"
         f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> <b>{fancy('Balance:')}</b> {current_bal}\n"
         f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> <b>{fancy('Access Time -')}</b> {access_time_display}\n"
+        f"<tg-emoji emoji-id=\"6219654746790173513\">👑</tg-emoji> <b>{fancy('Referrals:')}</b> {refs_count}\n\n"
         f"<tg-emoji emoji-id=\"6310023397023684241\">👉</tg-emoji> <b>{fancy('Tap Get Number Below')}</b>"
     )
 
@@ -7755,22 +7781,11 @@ async def show_main_menu(update_or_query: Any, context: ContextTypes.DEFAULT_TYP
         menu_send_started = time.monotonic()
         await safe_edit_message_html(update_or_query, text_content, reply_markup=reply_markup)
         sent = True
-        callback_message = getattr(update_or_query, "message", None)
-        if callback_message is not None:
-            message_id = getattr(callback_message, "message_id", None)
-            if message_id is not None:
-                user_sent_msg_ids.setdefault(user_id, [])
-                if message_id not in user_sent_msg_ids[user_id]:
-                    user_sent_msg_ids[user_id].append(message_id)
     else:
         menu_send_started = time.monotonic()
         sent = await reply_start_message_with_retry(
             update_or_query.message, text_content,
             reply_markup=reply_markup, parse_mode="HTML")
-        if sent is not None:
-            message_id = getattr(sent, "message_id", None)
-            if message_id is not None:
-                user_sent_msg_ids.setdefault(user_id, []).append(message_id)
     send_samples = metrics_telemetry["main_menu_send_latency_ms"]
     send_samples.append(round((time.monotonic() - menu_send_started) * 1000, 1))
     if len(send_samples) > 200:
@@ -7797,7 +7812,6 @@ async def render_apps_otp_menu(query: Any, context: ContextTypes.DEFAULT_TYPE,
     apps = sorted(
         custom_apps_data.items(),
         key=lambda item: (
-            str(item[0]).casefold() != "yono_service_menu",
             (0, official_order[item[0]]) if item[0] in official_set else
             (1, personal_order[item[0]]) if item[0] in pinned_set else
             (2, str(item[0]).casefold())
@@ -7811,17 +7825,13 @@ async def render_apps_otp_menu(query: Any, context: ContextTypes.DEFAULT_TYPE,
     page_apps = apps[start_idx:start_idx + items_per_page]
     keyboard = []
     for app_key, info in page_apps:
-        app_title = (
-            "Yono / Casino Service"
-            if str(app_key).casefold() == "yono_service_menu"
-            else str(info.get("name", app_key) if isinstance(info, dict) else app_key)
-        )
+        app_title = str(info.get("name", app_key) if isinstance(info, dict) else app_key)
         pin_label = "📌" if app_key in pinned_set else "📍"
         title_pin_label = "⭐" if app_key in official_set else pin_label
-        app_cost = get_custom_app_otp_cost(app_key)
+        app_price = get_custom_app_otp_cost(app_key)
         keyboard.append([
             InlineKeyboardButton(
-                btn_fancy(f"{title_pin_label} {app_title} · ₹{app_cost}"),
+                btn_fancy(f"{title_pin_label} {app_title} · ₹{app_price}"),
                 callback_data=f"select_app_{app_key}"),
             InlineKeyboardButton(
                 pin_label,
@@ -7875,20 +7885,15 @@ async def render_admin_custom_apps_menu(query: Any, user_id: int, page_idx: int 
         app_text += f"<i>Page {page_idx + 1}/{total_pages}</i>\n\n"
     page_items = app_items[page_idx * items_per_page:(page_idx + 1) * items_per_page]
     for app_key, app_value in page_items:
+        app_price = get_custom_app_otp_cost(app_key)
         if isinstance(app_value, dict):
             app_title = html.escape(str(app_value.get("name", app_key)))
             raw_rules = app_value.get("rules", [])
             rules_list = raw_rules if isinstance(raw_rules, list) else []
             desc_val = html.escape(str(app_value.get("description", "None")))
-            otp_length = app_value.get("otp_length")
-            otp_length_label = (
-                f"{otp_length} digits" if str(otp_length).isdigit()
-                else "default"
-            )
             app_text += (
-                f"🔹 <b>{app_title}</b> · Price: <code>₹{get_custom_app_otp_cost(app_key)}</code> (Rules: {len(rules_list)})\n"
+                f"🔹 <b>{app_title}</b> · Price: <code>₹{app_price}</code> (Rules: {len(rules_list)})\n"
                 f"   📌 <i>Desc:</i> <code>{desc_val}</code>\n"
-                f"   🔢 <i>OTP length:</i> <code>{html.escape(otp_length_label)}</code>\n"
             )
             if rules_list:
                 for rule_index, rule_item in enumerate(rules_list, 1):
@@ -7903,27 +7908,21 @@ async def render_admin_custom_apps_menu(query: Any, user_id: int, page_idx: int 
                 app_text += "   ⚠️ <i>Koi keyword/rule add nahi hai!</i>\n"
             app_text += "\n"
         elif isinstance(app_value, list):
-            app_text += (f"🔹 <b>{html.escape(app_key)}</b> · Price: <code>₹{get_custom_app_otp_cost(app_key)}</code> (Legacy List · Rules: {len(app_value)})\n\n")
+            app_text += f"🔹 <b>{html.escape(app_key)}</b> · Price: <code>₹{app_price}</code> (Legacy List · Rules: {len(app_value)})\n\n"
         else:
-            app_text += (f"🔹 <b>{html.escape(app_key)}</b> · Price: <code>₹{get_custom_app_otp_cost(app_key)}</code> (No rules configured)\n\n")
+            app_text += f"🔹 <b>{html.escape(app_key)}</b> · Price: <code>₹{app_price}</code> (No rules configured)\n\n"
 
         keyboard.append([
             InlineKeyboardButton(
                 btn_fancy(f"➕ Rule/Desc {app_key}"),
                 callback_data=f"add_rule_to_{app_key}"),
             InlineKeyboardButton(
-                btn_fancy(f"🔢 OTP Digits {app_key}"),
-                callback_data=f"set_app_otp_digits_{app_key}"),
-            InlineKeyboardButton(
-                btn_fancy(f"✖ Remove Digits {app_key}"),
-                callback_data=f"remove_app_otp_digits_{app_key}"),
-            InlineKeyboardButton(
                 btn_fancy(f"🗑 Delete {app_key}"),
                 callback_data=f"del_app_{app_key}")
         ])
         keyboard.append([InlineKeyboardButton(
-            f"💰 Set OTP Price · ₹{get_custom_app_otp_cost(app_key)}: {app_key}",
-            callback_data=f"set_app_otp_cost_{app_key}")])
+            btn_fancy(f"💰 Set OTP Price · ₹{app_price}: {app_key}"),
+            callback_data=f"admin_set_app_price_{app_key}")])
         if user_id == OWNER_ID:
             official_label = (
                 "⭐ Unpin Official" if app_key in official_set
@@ -8044,6 +8043,10 @@ async def render_admin_panel_ui(query: Any, user_id: int) -> None:
     total_servers = len(servers_data)
     total_live_numbers = sum(
         len(recent_otp_device_pool(server)) for server in servers_data)
+    bonus_bal = bot_settings.get("ref_bonus_balance", 10)
+    bonus_time_text = format_time_duration_minutes(get_referral_time_reward_minutes())
+    daily_referral_limit = get_daily_referral_limit()
+    daily_referral_limit_text = "Unlimited" if daily_referral_limit == 0 else str(daily_referral_limit)
     time_topup_assignments = get_time_topup_offer_assignments()
     time_topup_offer_text = " / ".join(
         f"₹{amount:,} = {format_time_duration_minutes(minutes) if minutes is not None else 'time not set'}"
@@ -8052,6 +8055,13 @@ async def render_admin_panel_ui(query: Any, user_id: int) -> None:
     deposit_presets = " / ".join(
         f"₹{amount:,}" for amount in get_deposit_preset_amounts())
     free_mode_status = "🟢 Enabled (Free for All)" if is_free_mode_active() else "🔴 Disabled (Paid/Points)"
+    old_users_skip_enabled = bool(bot_settings.get("old_users_skip_enabled", False))
+    old_users_skip_count = len(bot_settings.get("old_users_skip_user_ids", []))
+    old_users_skip_status = (
+        f"🟢 ON ({old_users_skip_count} old users)"
+        if old_users_skip_enabled else "🔴 OFF"
+    )
+    verification_exempt_count = len(bot_settings.get("verification_exempt_user_ids", []))
     m_status = "🟢 OFF (Normal)" if not is_maintenance_active() else "🔴 ON (Maintenance)"
     pending_count = len([t for t, info in support_tickets.items() if info.get("status") == "pending"])
 
@@ -8066,8 +8076,7 @@ async def render_admin_panel_ui(query: Any, user_id: int) -> None:
         f"(<code>{'key ready' if os.getenv('NOBELOTS_API_KEY_3', '').strip() else 'key missing'}</code>)\n"
         f"💳 <b>{fancy('AutoPay UPI 4:')}</b> <code>{html.escape(get_autopay_upi_id(4) or 'Not set')}</code> "
         f"(<code>{'key ready' if os.getenv('NOBELOTS_API_KEY_4', '').strip() else 'key missing'}</code>)\n"
-        f"🧾 <b>{fancy('Manual UPI 1:')}</b> <code>{html.escape(get_manual_upi_id(1) or 'Not set')}</code>\n"
-        f"🧾 <b>{fancy('Manual UPI 2:')}</b> <code>{html.escape(get_manual_upi_id(2) or 'Not set')}</code>\n"
+        f"🧾 <b>{fancy('Manual UPI ID:')}</b> <code>{html.escape(str(upi_settings.get('manual_upi_id', upi_settings.get('upi_id', ''))))}</code>\n"
         f"💰 <b>{fancy('Minimum Deposit:')}</b> <code>₹{minimum_deposit:,}</code>\n"
         f"🔘 <b>{fancy('Deposit Buttons:')}</b> <code>{deposit_presets}</code>\n"
         f"🌐 <b>{fancy('Active Servers:')}</b> <code>{total_servers}</code>\n"
@@ -8075,11 +8084,17 @@ async def render_admin_panel_ui(query: Any, user_id: int) -> None:
         f"🎁 <b>{fancy('Bot Free Mode:')}</b> <code>{free_mode_status}</code>\n"
         f"🔎 <b>{fancy('Search Cost:')}</b> <code>{get_search_cost()} points</code>\n"
         f"💰 <b>{fancy('Automatic Point Deductions:')}</b> <code>-{get_otp_cost()} points on first OTP/session</code>\n"
+        f"⏭️ <b>{fancy('Old Users Skip:')}</b> <code>{old_users_skip_status}</code>\n"
+        f"🛡️ <b>{fancy('Verification Exempt IDs:')}</b> <code>{verification_exempt_count}</code>\n"
         f"🎁 <b>{fancy('Active Gift Codes:')}</b> <code>{len(gift_codes_data)}</code>\n"
         f"🚫 <b>{fancy('Blocked SMS Patterns:')}</b> <code>{len(blocked_sms_patterns)}</code>\n"
         f"🚫 <b>{fancy('Blocked Senders:')}</b> <code>{len(blocked_senders)}</code>\n"
         f"🚫 <b>{fancy('Blocked Users:')}</b> <code>{len(blocked_user_ids)}</code>\n"
+        f"📢 <b>{fancy('Channels / Groups:')}</b> <code>{len(required_channels)} / {len(required_groups)}</code>\n"
         f"📩 <b>{fancy('Pending Issues:')}</b> <code>{pending_count}</code>\n"
+        f"🎯 <b>{fancy('Refer Bonus:')}</b> <code>{bonus_bal} Balance</code>\n"
+        f"⏳ <b>{fancy('Referral Time / Successful Referral:')}</b> <code>{bonus_time_text}</code>\n"
+        f"📅 <b>{fancy('Daily Referral Limit / Referrer:')}</b> <code>{daily_referral_limit_text}</code> <i>(IST day)</i>\n"
         f"🛒 <b>{fancy('Time Top-up Offers:')}</b> <code>{time_topup_offer_text}</code>\n"
         f"🛠 <b>{fancy('Maintenance:')}</b> <code>{m_status}</code>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━"
@@ -8090,8 +8105,7 @@ async def render_admin_panel_ui(query: Any, user_id: int) -> None:
         [InlineKeyboardButton(btn_fancy(title_case("Set AutoPay UPI 2")), callback_data="admin_set_autopay_upi_2")],
         [InlineKeyboardButton(btn_fancy(title_case("Set AutoPay UPI 3")), callback_data="admin_set_autopay_upi_3")],
         [InlineKeyboardButton(btn_fancy(title_case("Set AutoPay UPI 4")), callback_data="admin_set_autopay_upi_4")],
-        [InlineKeyboardButton(btn_fancy(title_case("Set Manual UPI 1")), callback_data="admin_set_manual_upi")],
-        [InlineKeyboardButton(btn_fancy(title_case("Set Manual UPI 2")), callback_data="admin_set_manual_upi_2")],
+        [InlineKeyboardButton(btn_fancy(title_case("Set Manual UPI")), callback_data="admin_set_manual_upi")],
         [InlineKeyboardButton(btn_fancy(title_case("Custom Apps")), callback_data="admin_manage_custom_apps")],
         [InlineKeyboardButton(btn_fancy(title_case("Set Minimum Deposit")), callback_data="admin_set_deposit_minimum")],
         [InlineKeyboardButton(btn_fancy(title_case("Set Deposit + Time Buttons (3)")), callback_data="admin_set_deposit_presets")],
@@ -8101,41 +8115,62 @@ async def render_admin_panel_ui(query: Any, user_id: int) -> None:
             btn_fancy(title_case("Set Search Cost")),
             callback_data="admin_set_search_cost")]]
           if user_id == OWNER_ID else []),
+        [InlineKeyboardButton(
+            btn_fancy(title_case(
+                f"Old Users Skip: {'ON' if old_users_skip_enabled else 'OFF'}")),
+            callback_data="admin_toggle_old_users_skip")],
+        [InlineKeyboardButton(btn_fancy(title_case("Verification Exempt IDs")), callback_data="admin_manage_verification_exempt")],
         [InlineKeyboardButton(btn_fancy(title_case("Payment Analytics")), callback_data="admin_payment_analytics")],
+        [InlineKeyboardButton(btn_fancy(title_case("Recover Payments")), callback_data="admin_recover_payments")],
         [InlineKeyboardButton(btn_fancy(title_case("Firebase Stats")), callback_data="admin_firebase_stats")],
         [InlineKeyboardButton(btn_fancy(title_case("Live VPS Status")), callback_data="admin_live_host_status")],
         [InlineKeyboardButton(btn_fancy(title_case("Export Bot Source")), callback_data="admin_export_bot_source")],
+        [InlineKeyboardButton(btn_fancy(title_case("Leaderboard Rewards")), callback_data="admin_leaderboard_rewards")],
+        [InlineKeyboardButton(btn_fancy(title_case("Correct Manual Payment Date")), callback_data="admin_fix_leaderboard_date")],
         [InlineKeyboardButton(btn_fancy(title_case(f"Pending Issues ({pending_count})")), callback_data="admin_pending_issues")],
         [InlineKeyboardButton(btn_fancy(title_case("Scan Devices Now")), callback_data="admin_scan_devices")],
         [InlineKeyboardButton(btn_fancy(title_case("⚡ Fast Scan (30 Workers)")), callback_data="admin_fast_scan_devices")],
-        [InlineKeyboardButton(btn_fancy(title_case("➕ Full Additive Scan (50 Workers)")), callback_data="admin_zero_pool_rescan")],
-        [InlineKeyboardButton(btn_fancy(title_case("♻️ Replace & Rescan (50 Workers)")), callback_data="admin_replace_pool_rescan")],
+        [InlineKeyboardButton(btn_fancy(title_case("♻️ Full Replacement Scan (50 Workers)")), callback_data="admin_zero_pool_rescan")],
         [InlineKeyboardButton(btn_fancy(title_case("Lookup Number / ID")), callback_data="admin_lookup_prompt")],
         [InlineKeyboardButton(btn_fancy(title_case("Upload Firebase .txt")), callback_data="admin_upload_firebase_txt")],
         [InlineKeyboardButton(btn_fancy(title_case("Remove Firebase URL")), callback_data="admin_remove_firebase")],
         [InlineKeyboardButton(btn_fancy(title_case("Block Firebase")), callback_data="admin_block_firebase")],
+        [InlineKeyboardButton(btn_fancy(title_case("Export Firebase URLs (.txt)")), callback_data="admin_export_firebase_urls")],
         [InlineKeyboardButton(btn_fancy(title_case("Track User Balance")), callback_data="admin_track_user")],
+        [InlineKeyboardButton(btn_fancy(title_case("Reconcile OTP Charges (.txt)")), callback_data="admin_otp_period_reconcile")],
         [InlineKeyboardButton(btn_fancy(title_case("Manage Servers")), callback_data="admin_manage_servers")],
+        [InlineKeyboardButton(btn_fancy(title_case("Channels")), callback_data="admin_channels")],
+        [InlineKeyboardButton(btn_fancy(title_case("Manage Groups")), callback_data="admin_manage_groups")],
         [InlineKeyboardButton(btn_fancy(title_case("24H Text Filter")), callback_data="admin_sms_blocklist")],
         [InlineKeyboardButton(btn_fancy(title_case("Blocklist / Ignore Keywords")), callback_data="admin_sender_blocklist")],
         [InlineKeyboardButton(btn_fancy(title_case("Number Extractor")), callback_data="admin_number_extractor")],
+        [InlineKeyboardButton(
+            btn_fancy(title_case(
+                f"Repeat Spam Filter: {'ON' if bot_settings.get('repeated_non_otp_spam_filter_enabled', True) else 'OFF'}")),
+            callback_data="admin_toggle_repeat_spam_filter")],
         [InlineKeyboardButton(btn_fancy(title_case("Create Gift Code")), callback_data="admin_create_gift")],
         [InlineKeyboardButton(btn_fancy(title_case("Gift Code Stats")), callback_data="admin_gift_stats")],
         [InlineKeyboardButton(btn_fancy(title_case("Gift Code History")), callback_data="admin_gift_history")],
         [InlineKeyboardButton(btn_fancy(title_case("Manage Admins")), callback_data="admin_manage_admins")],
         [InlineKeyboardButton(btn_fancy(title_case("Premium Users")), callback_data="admin_manage_premium")],
         [InlineKeyboardButton(btn_fancy(title_case("Block User")), callback_data="admin_block_users")],
+        [InlineKeyboardButton(btn_fancy(title_case("Set Refer Bonus")), callback_data="admin_set_bonus")],
+        [InlineKeyboardButton(btn_fancy(title_case("Set Refer Time")), callback_data="admin_set_bonus_time")],
+        [InlineKeyboardButton(btn_fancy(title_case("Set Daily Refer Limit")), callback_data="admin_set_referral_daily_limit")],
         [InlineKeyboardButton(btn_fancy(title_case("Add Balance")), callback_data="admin_add_time_menu")],
         [InlineKeyboardButton(btn_fancy(title_case("Deduct Balance")), callback_data="admin_take_points_menu")],
         [InlineKeyboardButton(btn_fancy(title_case("Add Access Time")), callback_data="admin_add_access_time")],
-        [InlineKeyboardButton(btn_fancy(title_case("Grant Access (No Payment)")), callback_data="admin_grant_access")],
         [InlineKeyboardButton(btn_fancy(title_case("Reduce Access Time")), callback_data="admin_reduce_access_time")],
         [InlineKeyboardButton(btn_fancy(title_case("Broadcast Message")), callback_data="admin_broadcast_menu")],
+        [InlineKeyboardButton(btn_fancy(title_case("Reset Gift + Refer Balance (Keep Deposits)")), callback_data="admin_reset_bonus_balances")],
         [InlineKeyboardButton(btn_fancy(title_case("Reset Balances")), callback_data="admin_reset_all_balances")],
         [InlineKeyboardButton(btn_fancy(title_case("Maintenance Mode")), callback_data="admin_toggle_maintenance")],
         [InlineKeyboardButton(btn_fancy(title_case("Back To Main Menu")), callback_data="main_menu")],
     ]
     if user_id == OWNER_ID:
+        keyboard.insert(6, [InlineKeyboardButton(
+            "🧹 Scan & Remove 0-Online Firebase",
+            callback_data="owner_zero_online_scan")])
         keyboard.insert(25, [InlineKeyboardButton(
             btn_fancy(title_case("Reset Server")),
             callback_data="admin_reset_servers")])
@@ -8143,6 +8178,26 @@ async def render_admin_panel_ui(query: Any, user_id: int) -> None:
     keyboard = [ordered_buttons[index:index + 2]
                 for index in range(0, len(ordered_buttons), 2)]
     await safe_edit_message_html(query, admin_text, InlineKeyboardMarkup(keyboard))
+
+
+async def render_admin_verification_exempt_ui(query: Any) -> None:
+    exempt_ids = sorted({str(uid) for uid in bot_settings.get("verification_exempt_user_ids", [])}, key=lambda value: int(value))
+    text = (
+        f"🛡️ <b>{fancy('Verification Exempt Users')}</b>\n\n"
+        "In IDs ko force-join ke baad device verification nahi dikhaya jayega; "
+        "ye directly main menu use kar sakte hain.\n"
+        f"Current exempt users: <b>{len(exempt_ids)}</b>\n"
+    )
+    if exempt_ids:
+        text += "\n".join(f"• <code>{html.escape(uid)}</code>" for uid in exempt_ids[-50:])
+    else:
+        text += "\nKoi exempt user configured nahi hai."
+    keyboard = [[InlineKeyboardButton(btn_fancy(title_case("Add User ID")), callback_data="admin_add_verification_exempt")]]
+    for exempt_id in exempt_ids[-40:]:
+        keyboard.append([InlineKeyboardButton(
+            btn_fancy(f"Remove {exempt_id}"), callback_data=f"admin_remove_verification_exempt_{exempt_id}")])
+    keyboard.append([InlineKeyboardButton(btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")])
+    await safe_edit_message_html(query, text, InlineKeyboardMarkup(keyboard), parse_mode="HTML")
 
 
 async def render_admin_block_users_ui(query: Any) -> None:
@@ -8203,11 +8258,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await handle_incoming_text_or_file(update, context)
         return
 
-    # /start rebuilds the menu without waiting for Telegram message deletions.
-    # Keep the active number and expiry so the user can recover the session.
-    user_sent_msg_ids[user_id] = []
+    user_active_number.pop(user_id, None)
+    user_multiple_numbers.pop(user_id, None)
     user_active_dashboard_msg.pop(user_id, None)
     user_current_screen[user_id] = "menu"
+    user_custom_app_session.pop(user_id, None)
 
     user_str = str(user_id)
     user_first_name = update.effective_user.first_name
@@ -8219,6 +8274,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not isinstance(users, dict):
         users = {}
         referral_data["users"] = users
+    # Payment credit is committed atomically in MongoDB, while this process
+    # keeps a lightweight in-memory user cache. Refresh the wallet before
+    # rendering /start so a successful payment is visible immediately even if
+    # another handler/process performed the credit.
+    await _refresh_one_user_balance_cache(user_id, refresh_access_state=True)
     users = referral_data.setdefault("users", {})
     is_new_user = user_str not in users
     if user_str not in users:
@@ -8240,9 +8300,49 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             user_record[field] = value
             profile_changed = True
 
-    if is_new_user or username_changed or profile_changed:
-        asyncio.create_task(
-            persist_referral_user_entry(user_str, copy.deepcopy(referral_data["users"][user_str])))
+    if context.args:
+        parsed_referral = parse_referral_payload(context.args[0])
+        if parsed_referral:
+            referrer_id_str, reward_mode = parsed_referral
+            try:
+                referrer_id = int(referrer_id_str)
+                if (referrer_id != user_id
+                        and not referral_data["users"][user_str].get("referred", False)
+                        and not referral_data["users"][user_str].get("referral_rewarded", False)
+                        and not referral_data["users"][user_str].get("referrer_id")
+                        and not referral_data["users"][user_str].get("pending_referrer_id")):
+                    pending_referrals[user_id] = referrer_id_str
+                    referral_data["users"][user_str]["pending_referrer_id"] = referrer_id_str
+                    referral_data["users"][user_str]["pending_referral_reward_mode"] = reward_mode
+                    referral_data["users"][user_str]["pending_referral_reward_points"] = (
+                        get_referral_point_reward())
+                    referral_data["users"][user_str]["pending_referral_reward_time_minutes"] = (
+                        get_referral_time_reward_minutes())
+            except (TypeError, ValueError):
+                pass
+
+    if is_new_user or username_changed or profile_changed or user_id in pending_referrals:
+        persist_user = persist_referral_user_entry(
+            user_str, copy.deepcopy(referral_data["users"][user_str]))
+        if user_id in pending_referrals:
+            # Do not hold the user's first /start on a slow MongoDB write.
+            try:
+                # Equivalent of the old ``await persist_user`` path, now bounded.
+                persisted = await asyncio.wait_for(persist_user, timeout=2.0)
+            except asyncio.TimeoutError:
+                persisted = False
+                logger.warning(
+                    "Pending referral save timed out for /start user %s; retrying in background",
+                    user_id)
+                asyncio.create_task(persist_referral_user_entry(
+                    user_str, copy.deepcopy(referral_data["users"][user_str])))
+            if not persisted:
+                logger.error(
+                    "Pending referral for /start user %s is not durable yet; keeping it in memory for retry",
+                    user_id)
+        else:
+            asyncio.create_task(persist_user)
+
     # Retain a referral deep link durably even during maintenance, but defer
     # reward completion until the user can pass the normal menu/join checks.
     if is_maintenance_active() and not is_admin(user_id):
@@ -8274,6 +8374,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     start_samples.append(round((time.monotonic() - start_started) * 1000, 1))
     if len(start_samples) > 200:
         del start_samples[:-200]
+    # Deliver the menu before starting potentially many Telegram delete requests.
+    asyncio.create_task(clear_user_previous_messages(context, user_id))
 
 
 async def firebasestatus_command(
@@ -8354,8 +8456,6 @@ async def firebasestatus_command(
         f"⚠️ <code>{database_outcomes.get('failed', 0) + database_outcomes.get('exception', 0)}</code> failed; "
         f"🗑 <code>{database_outcomes.get('deactivated', 0)}</code> deactivated"
     )
-    removed_database_count = len(
-        scan_telemetry_status.get("removed_unsuccessful_firebase_urls", []))
     completed_databases = min(total_configured_dbs, len(database_results))
     progress_ratio = (
         completed_databases / total_configured_dbs if total_configured_dbs else 0)
@@ -8393,8 +8493,7 @@ async def firebasestatus_command(
         f"🌐 <b>{fancy('Network telemetry')}</b>\n"
         f"   p95 clients/history <code>{scan_request_p95('scan.clients')} / {scan_request_p95('scan.history')}</code>\n"
         f"   Downloaded <code>{clients_mb:.1f} MB / {history_mb:.1f} MB</code>\n"
-        f"   Database reads {database_audit_text}\n"
-        f"   Unsuccessful URLs removed from bot: <code>{removed_database_count}</code>\n\n"
+        f"   Database reads {database_audit_text}\n\n"
         f"⚡ <b>{fancy(f'Scan phases · {len(FIREBASE_SCAN_TIMEOUTS)} checkpoints')}</b>\n"
         f"{phase_lines}\n\n"
         f"<i>{fancy('Use Firebase Stats & Filters for detailed eligibility counts.')}</i>\n"
@@ -8404,8 +8503,7 @@ async def firebasestatus_command(
         keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton(btn_fancy(title_case("🔄 Scan Devices Now")), callback_data="admin_scan_devices")],
             [InlineKeyboardButton(btn_fancy(title_case("⚡ Fast Scan (30 Workers)")), callback_data="admin_fast_scan_devices")],
-            [InlineKeyboardButton(btn_fancy(title_case("➕ Full Additive Scan (50 Workers)")), callback_data="admin_zero_pool_rescan")],
-            [InlineKeyboardButton(btn_fancy(title_case("♻️ Replace & Rescan (50 Workers)")), callback_data="admin_replace_pool_rescan")],
+            [InlineKeyboardButton(btn_fancy(title_case("♻️ Full Replacement Scan (50 Workers)")), callback_data="admin_zero_pool_rescan")],
             [InlineKeyboardButton(btn_fancy(title_case("📊 Firebase Stats & Filters")), callback_data="admin_firebase_stats")],
             [InlineKeyboardButton(btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")],
         ])
@@ -8537,7 +8635,6 @@ async def balance_command(
         except ValueError:
             pass
 
-    await _refresh_one_user_balance_cache(target_id, refresh_access_state=True)
     current_bal = get_user_balance(target_id)
     user_str = str(target_id)
     refs_count = referral_data.get("users", {}).get(user_str, {}).get("refs", 0)
@@ -9000,9 +9097,12 @@ async def check_number_command(
 async def perform_deep_firebase_scan() -> str:
     total_dbs = sum(len(urls) for urls in servers_data.values())
     stats = scan_telemetry_status.get("deep_stats", {})
+    funnel = stats.get("number_funnel", {})
+    funnel_values = dict(funnel) if isinstance(funnel, dict) else {}
     # Keep the report useful even before the first detailed scan completes.
     active_nodes = sum(
-        len(cached_servers_pool.get(server, [])) for server in servers_data)
+        len(pool) for pool in cached_servers_pool.values()
+        if isinstance(pool, list))
     available_by_server = {
         str(server): len(recent_otp_device_pool(server))
         for server in servers_data
@@ -9011,17 +9111,85 @@ async def perform_deep_firebase_scan() -> str:
     total_devices = int(stats.get("total_devices", 0))
     active_devices = int(stats.get("active_devices", 0))
     offline_devices = int(stats.get("offline_devices", 0))
+    database_scan_results = scan_telemetry_status.get("database_scan_results", [])
+    if not isinstance(database_scan_results, list):
+        database_scan_results = []
+    unknown_snapshot_devices = sum(
+        max(0, int(item.get("snapshot_unknown", item.get("unknown", 0)) or 0))
+        for item in database_scan_results if isinstance(item, dict)
+    )
+    failed_database_scans = sum(
+        1 for item in database_scan_results if isinstance(item, dict)
+        and str(item.get("outcome", "")).casefold() in {"failed", "exception"}
+    )
     under_30 = int(stats.get("under_30", 0))
     history_unavailable = int(stats.get("history_unavailable", 0))
     history_transient_failed = int(stats.get("history_transient_failed", 0))
     eligible_30_plus = int(stats.get("eligible_30_plus", 0))
     sim_replacement = int(stats.get("sim_replacement", 0))
     no_number = int(stats.get("no_number", 0))
-    available_pool = int(stats.get("available_user_pool", recent_numbers))
+    available_pool = recent_numbers
     status_accounted = active_devices + offline_devices
     status_gap = max(0, total_devices - status_accounted)
     discovered_not_cached = max(0, total_devices - active_nodes)
     cached_but_not_available = max(0, active_nodes - available_pool)
+    pool_cache_delta = available_pool - active_nodes
+    funnel_online = int(funnel.get("online", active_devices) or 0)
+    ping_recheck_inconclusive = int(
+        funnel_values.get("ping_recheck_inconclusive", 0) or 0)
+    funnel_scope = str(funnel.get("scope", "full_scan"))
+    funnel_rows = [
+        ("History transiently failed", "history_transient_failed"),
+        ("History missing/unavailable", "history_unavailable"),
+        ("SIM/eSIM replacement request", "sim_replacement"),
+        ("No number extracted", "no_number"),
+        ("Blocked number", "blocked_number"),
+        ("Last OTP older than 48h", "stale_48h"),
+        ("Forwarding safety rule", "forwarding_safety"),
+        ("Ping became stale during inspection", "stale_ping"),
+        ("Other/uncategorized exclusions", "other_online_excluded"),
+    ]
+    if ("ping_recheck_inconclusive" not in funnel
+            and int(funnel.get("ping_unavailable", 0) or 0) > 0):
+        # Preserve arithmetic for a saved report generated by the old policy,
+        # which treated an inconclusive second probe as an exclusion.
+        funnel_rows.insert(
+            0, ("Ping unavailable (previous scan policy)", "ping_unavailable"))
+    if ("admin_text_filter_enabled" not in funnel
+            and int(funnel.get("admin_text_filtered", 0) or 0) > 0):
+        # Keep the already-saved scan arithmetic truthful, but do not present
+        # this filter as active after the new policy is recorded.
+        funnel_rows.insert(
+            2, ("Admin text filter (previous scan policy)", "admin_text_filtered"))
+    if funnel:
+        categorized_removals = sum(
+            max(0, int(funnel.get(key, 0) or 0))
+            for label, key in funnel_rows if key != "other_online_excluded"
+        )
+        accepted_by_scan = max(0, int(funnel.get("accepted_scan", 0) or 0))
+        funnel_rows = [
+            (label, key) if key != "other_online_excluded"
+            else (label, "_computed_other")
+            for label, key in funnel_rows
+        ]
+        funnel_values["_computed_other"] = max(
+            0, funnel_online - categorized_removals - accepted_by_scan)
+    remaining = funnel_online
+    funnel_lines = []
+    for label, key in funnel_rows:
+        removed = max(0, int(funnel_values.get(key, 0) or 0))
+        remaining = max(0, remaining - removed)
+        funnel_lines.append(
+            f"− <b>{html.escape(label)}:</b> <code>{removed}</code> → "
+            f"<code>{remaining}</code> remain")
+    funnel_lines.append(
+        f"✅ <b>Accepted fresh in this scan:</b> <code>{int(funnel_values.get('accepted_scan', remaining) or 0)}</code>")
+    accepted_count = int(funnel_values.get("accepted_scan", remaining) or 0)
+    funnel_balance = remaining - accepted_count
+    if funnel_balance:
+        funnel_lines.append(
+            f"⚠️ <b>Funnel balance difference:</b> <code>{funnel_balance:+d}</code> (review uncategorized scan outcomes)")
+    funnel_report = "\n".join(funnel_lines)
     server_available_lines = "\n".join(
         f"• <b>{html.escape(server)}</b>: <code>{count}</code> available"
         for server, count in sorted(available_by_server.items())
@@ -9030,6 +9198,8 @@ async def perform_deep_firebase_scan() -> str:
         f"📊 <b>Firebase Stats &amp; Number Dashboard</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
         f"🌐 <b>Configured Firebase Databases:</b> <code>{total_dbs}</code>\n"
+        f"⚠️ <b>Firebase database reads failed in current scan:</b> <code>{failed_database_scans}</code>\n"
+        f"❔ <b>Unknown-status devices in current Firebase snapshots:</b> <code>{unknown_snapshot_devices}</code>\n"
         f"📱 <b>Devices Discovered:</b> <code>{total_devices}</code>\n"
         f"🟢 <b>Online:</b> <code>{active_devices}</code>\n"
         f"⚫ <b>Offline:</b> <code>{offline_devices}</code>\n"
@@ -9039,15 +9209,19 @@ async def perform_deep_firebase_scan() -> str:
         f"💎 <b>Available to Users:</b> <code>{available_pool}</code>\n"
         f"🟡 <b>Cached but currently filtered:</b> <code>{cached_but_not_available}</code>\n"
         f"📉 <b>Discovered but not in current cache:</b> <code>{discovered_not_cached}</code>\n"
-        f"<i>Online + offline = discovered snapshot; filter counters below can overlap.</i>\n\n"
+        f"{'⚠️ <b>Pool/cache count difference:</b> <code>+' + str(pool_cache_delta) + '</code> (available exceeds cached; live/cache snapshots differ)\n' if pool_cache_delta > 0 else ''}"
+        f"<i>Cache and available counts are live pool values; the funnel below is the latest scan snapshot and is not subtracted from cache totals.</i>\n\n"
+        f"🧮 <b>Sequential Online → Accepted Funnel</b>\n"
+        f"🟢 <b>{'Online in new-device scan batch' if funnel_scope == 'new_devices_only' else 'Online in scan snapshot'}:</b> <code>{funnel_online}</code>\n"
+        f"ℹ️ <b>Second ping inconclusive (kept, not removed):</b> <code>{ping_recheck_inconclusive}</code>\n"
+        f"{funnel_report}\n\n"
         f"🖥 <b>Available Numbers by Server</b>\n{server_available_lines}\n\n"
-        f"🧮 <b>Eligibility &amp; active filters</b>\n"
+        f"🧮 <b>Scan diagnostics (reference only)</b>\n"
         f"⚠️ <b>History Missing/Unavailable:</b> <code>{history_unavailable}</code>\n"
         f"⚠️ <b>History Transiently Failed (old cache kept if available):</b> <code>{history_transient_failed}</code>\n"
         f"✅ <b>Verified operator-number devices:</b> <code>{eligible_30_plus}</code>\n"
         f"🔁 <b>Separated: SIM/eSIM Replacement Request:</b> <code>{sim_replacement}</code>\n"
         f"🚫 <b>Repeated non-OTP spam filtered:</b> <code>{int(stats.get('repeated_spam_no_otp', 0) or 0)}</code>\n"
-        f"🔓 <b>Text-filter releases (5+ OTPs after match):</b> <code>{int(stats.get('text_filter_otp_override', 0) or 0)}</code>\n"
         f"🕒 <b>Filtered: Last OTP older than 48 hours:</b> <code>{int(stats.get('stale_last_seen_48h', 0) or 0)}</code>\n"
         f"📵 <b>Blocked numbers:</b> <code>{int(stats.get('blocked_number_filtered', 0) or 0)}</code>; "
         f"stale at inspection: <code>{int(stats.get('stale_at_inspection', 0) or 0)}</code>\n"
@@ -9123,9 +9297,7 @@ async def fetch_json_async(
 
     def log_poll_failure(reason: str) -> None:
         if source == "otp.poller":
-            # A slow feed can fail on every cycle. Keep this out of ERROR so
-            # logging I/O cannot amplify the outage or stall the event loop.
-            logger.debug("Firebase SMS feed read failed: %s", reason)
+            logger.error("Firebase SMS feed read failed: %s", reason)
 
     def record_request_latency() -> None:
         latency_by_source = metrics_telemetry.setdefault(
@@ -9228,11 +9400,8 @@ async def fetch_firebase_messages(
     # for a short cooldown so a slow Firebase root cannot generate a timeout on
     # every live poll while healthy feeds remain on the fast cache path.
     failure_stamp = firebase_message_failure_cache.get(url)
-    failure_cooldown = (
-        0.50 if source == "otp.poller"
-        else FIREBASE_MESSAGE_FAILURE_COOLDOWN_SECONDS)
     if (failure_stamp is not None
-            and now - failure_stamp < failure_cooldown):
+            and now - failure_stamp < FIREBASE_MESSAGE_FAILURE_COOLDOWN_SECONDS):
         metrics_telemetry["cache_hits"] += 1
         return None
     cached = firebase_message_cache.get(url)
@@ -9337,27 +9506,16 @@ async def check_device_ping(
     """Return latency for a healthy heartbeat, inf for confirmed offline, None if indeterminate."""
     start_time = time.monotonic()
     target_url = f"{url.rstrip('/')}/clients/{quote(str(dev_id), safe='')}.json"
-    device_data = None
-    for attempt in range(3):
-        try:
-            async with session.get(target_url, timeout=1.5, ssl=False) as resp:
-                if resp.status in (404, 410):
-                    return float("inf")
-                if resp.status != 200:
-                    if attempt < 2:
-                        await asyncio.sleep(0.08 * (attempt + 1))
-                        continue
-                    return None
-                device_data = await decode_firebase_json_response(
-                    resp, "discovery.node_ping")
-                break
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            if attempt < 2:
-                await asyncio.sleep(0.08 * (attempt + 1))
-                continue
-            return None
+    try:
+        async with session.get(target_url, timeout=1.5, ssl=False) as resp:
+            if resp.status in (404, 410):
+                return float("inf")
+            if resp.status != 200:
+                return None
+            device_data = await decode_firebase_json_response(
+                resp, "discovery.node_ping")
+    except Exception:
+        return None
 
     if not isinstance(device_data, dict):
         return float("inf")
@@ -9452,10 +9610,12 @@ async def inspect_firebase_for_node(
         return None
 
     clean_url = base_url.rstrip("/")
+    ping_probe_unavailable = False
     def scan_diagnostic(reason: str, online: bool) -> Dict[str, Any]:
         return {
             "url": clean_url, "key": dev_id.strip(),
             "_scan_online": online, "_scan_reason": reason,
+            "_scan_ping_probe_unavailable": ping_probe_unavailable,
         }
     status_val = dev_val.get("status")
     is_status_true = is_firebase_device_active(status_val)
@@ -9476,7 +9636,10 @@ async def inspect_firebase_for_node(
     if ping_latency == float("inf"):
         return scan_diagnostic("offline", False)
     if ping_latency is None:
-        return scan_diagnostic("ping_unavailable", True)
+        # The discovery snapshot already confirmed status=true. A timeout or
+        # missing optional ping fields on the second probe is inconclusive,
+        # not proof that the device is offline; continue eligibility checks.
+        ping_probe_unavailable = True
     extracted_num = None
     matched_operator = "Unknown"
     source_sender = "Firebase device field"
@@ -9508,38 +9671,27 @@ async def inspect_firebase_for_node(
         result["last_ping_ms"] = ping_time_ms
         return result
     msg_count = len(msgs_data) if isinstance(msgs_data, (dict, list)) else 0
-    if has_repeated_reward_code_without_later_otp(msgs_data):
-        logger.info(
-            "Filtered Firebase node %s: repeated reward-code notices without a later OTP",
-            str(dev_id)[:32])
-        result = scan_diagnostic("repeated_spam_no_otp", True)
-        result["message_count"] = msg_count
-        result["last_ping_ms"] = ping_time_ms
-        return result
-
-    # The RTDB query orders Firebase keys ascending; materialize the bounded
-    # response once and reverse it so all fetched messages are examined newest
-    # first. The previous iterator chaining replayed the newest filter window,
-    # causing duplicate work and making the 300-message pass inconsistent.
+    # The RTDB query orders Firebase keys ascending; reverse its values so the
+    # newest messages are examined first without sorting/reading all bodies.
     if isinstance(msgs_data, dict):
-        ordered_messages = list(reversed(tuple(msgs_data.values())))
+        message_values = reversed(tuple(msgs_data.values()))
     elif isinstance(msgs_data, list):
-        ordered_messages = list(reversed(msgs_data))
+        message_values = reversed(msgs_data)
     else:
-        ordered_messages = []
-    recent_filter_messages = ordered_messages[:FIREBASE_SCAN_24H_FILTER_MESSAGE_LIMIT]
+        message_values = ()
+    recent_filter_messages = list(itertools.islice(
+        message_values, FIREBASE_SCAN_24H_FILTER_MESSAGE_LIMIT))
     current_day_filter_rules = _configured_24h_text_rules()
     if has_24h_text_filter_hit_in_recent_messages(
             recent_filter_messages, current_day_filter_rules):
         result = scan_diagnostic("admin_filtered", True)
         result["message_count"] = msg_count
         return result
-
-    # Messages are newest-first. Apply the safety filters across the complete
-    # 300-message response so number extraction, replacement detection and
-    # text-filter/OTP recency all see the same bounded history.
+    message_values = itertools.chain(recent_filter_messages, message_values)
+    # Messages are newest-first. Apply the safety filters as we go and stop
+    # reading this device's history as soon as its newest valid number is found.
     scanned_messages = []
-    for message_index, m_val in enumerate(ordered_messages):
+    for message_index, m_val in enumerate(message_values):
         if message_index and message_index % FIREBASE_HISTORY_COOPERATIVE_YIELD_EVERY == 0:
             await asyncio.sleep(0)
         if not isinstance(m_val, dict):
@@ -9569,10 +9721,10 @@ async def inspect_firebase_for_node(
             "dateTime", m_val.get("date", m_val.get("timestamp", "N/A"))))
         if sender_is_operator:
             # Always prefer the newest valid number from a verified operator
-            # sender. Keep scanning the bounded history for all filters, while
-            # retaining the first (newest) verified operator candidate.
-            if extracted_num is None:
-                extracted_num, source_sender, source_message, source_timestamp = candidate
+            # sender. Body markers are only a fallback when no such sender
+            # yields a number anywhere in the scanned history.
+            extracted_num, source_sender, source_message, source_timestamp = candidate
+            break
         if fallback_candidate is None:
             fallback_candidate = candidate
 
@@ -9583,6 +9735,8 @@ async def inspect_firebase_for_node(
         result = scan_diagnostic("no_number", True)
         result["message_count"] = msg_count
         return result
+
+    ordered_messages = scanned_messages
 
     latest_msg_timestamp = "N/A"
     latest_msg_timestamp_ms, latest_msg_body, latest_msg_sender = (
@@ -9605,7 +9759,7 @@ async def inspect_firebase_for_node(
         "otp_timestamp_heap": [],
     }
     text_filter_scan_now_ms = time.time() * 1000
-    for message_index, msg_val in enumerate(scanned_messages):
+    for message_index, msg_val in enumerate(ordered_messages):
         if message_index and message_index % FIREBASE_HISTORY_COOPERATIVE_YIELD_EVERY == 0:
             await asyncio.sleep(0)
         if not isinstance(msg_val, dict):
@@ -9678,6 +9832,7 @@ async def inspect_firebase_for_node(
         "_scan_online": True,
         "_scan_reason": "eligible_30_plus",
         "_scan_eligible": True,
+        "_scan_ping_probe_unavailable": ping_probe_unavailable,
         "sim": extracted_num,
         "source_sender": source_sender,
         "source_network": panel_network_from_sms(source_message, source_sender),
@@ -9706,15 +9861,12 @@ async def _execute_full_cumulative_scan_unlocked(
     url_subset: Optional[set] = None,
     skip_existing_devices: bool = False,
     cap_workers_during_otp: bool = False,
-    replace_pool: bool = False,
 ) -> None:
     global cached_servers_pool, servers_data, scan_telemetry_status
     global cached_device_pool_initialized
     scan_telemetry_status["deactivated_firebase_detected"] = []
     scan_telemetry_status["deactivated_firebase_urls"] = []
     scan_telemetry_status["deactivated_firebase_cleanup_failed"] = False
-    scan_telemetry_status["removed_unsuccessful_firebase_urls"] = []
-    scan_telemetry_status["unsuccessful_firebase_cleanup_failed"] = False
     scan_telemetry_status["database_scan_results"] = []
     total_urls = sum(
         1 for server_name, urls in servers_data.items()
@@ -9785,16 +9937,32 @@ async def _execute_full_cumulative_scan_unlocked(
         "history_transient_failed": 0, "blocked_number_filtered": 0,
         "repeated_spam_no_otp": 0,
         "stale_at_inspection": 0, "stale_last_seen_48h": 0,
+        "number_funnel": {
+            "discovered": 0, "online": 0, "offline": 0,
+            "scope": "new_devices_only" if skip_existing_devices else "full_scan",
+            "admin_text_filter_enabled": FIREBASE_ADMIN_24H_TEXT_FILTER_ENABLED,
+            "ping_recheck_inconclusive": 0, "history_transient_failed": 0,
+            "history_unavailable": 0, "admin_text_filtered": 0,
+            "sim_replacement": 0, "no_number": 0,
+            "under_30": 0, "repeated_spam_no_otp": 0,
+            "blocked_number": 0, "stale_48h": 0,
+            "forwarding_safety": 0, "stale_ping": 0,
+            "other_online_excluded": 0, "accepted_scan": 0,
+        },
     }
     number_review_snapshot = empty_owner_scan_review(source="completed_scan")
     scan_telemetry_status["text_filter_rule_counts"] = {}
     scan_seen_devices = set()
-    reward_code_invalid_nodes: set[tuple] = set()
     transient_history_refresh: Dict[tuple, Dict[str, Any]] = {}
     # Discovery uses a separate bounded connector so slow history reads cannot
     # consume the live OTP poller's connection slots.
     global_concurrency_limit = asyncio.Semaphore(scan_worker_limit)
     device_inspect_limit = asyncio.Semaphore(scan_worker_limit)
+
+    async def wait_for_otp_poll_idle():
+        """Yield a scan window only while the current OTP poll is active."""
+        while sms_checker_lock.locked():
+            await asyncio.sleep(0.05)
 
     async def scan_single_firebase_url(url_clean):
         nonlocal empty_firebases_global
@@ -9821,6 +9989,7 @@ async def _execute_full_cumulative_scan_unlocked(
                 "http_requests_by_source", {})
             request_counts["scan.clients"] = request_counts.get("scan.clients", 0) + 1
             try:
+                await wait_for_otp_poll_idle()
                 async with session.get(
                     f"{url_clean}/clients.json",
                     timeout=FIREBASE_CLIENTS_REQUEST_TIMEOUT, ssl=False
@@ -9928,28 +10097,12 @@ async def _execute_full_cumulative_scan_unlocked(
                 async def inspect_one(d_id, d_val):
                     if (skip_existing_devices and
                             (url_clean, str(d_id)) in existing_device_identities):
-                        # Cached identities are maintained by the dedicated
-                        # ping-only health loop. Do not reread their SMS/message
-                        # history during discovery; inspect history only for new
-                        # identities or an explicit full/manual rescan.
                         return None
                     async with device_inspect_limit:
-                        last_error = None
-                        for attempt in range(FIREBASE_SCAN_RETRY_ATTEMPTS):
-                            try:
-                                return await inspect_firebase_for_node(
-                                    session, url_clean, d_id, d_val)
-                            except asyncio.CancelledError:
-                                raise
-                            except Exception as exc:
-                                last_error = exc
-                                if attempt + 1 < FIREBASE_SCAN_RETRY_ATTEMPTS:
-                                    await asyncio.sleep(
-                                        FIREBASE_SCAN_RETRY_BACKOFF_SECONDS
-                                        * (2 ** attempt))
-                        raise RuntimeError(
-                            f"device inspection exhausted retries for {url_clean}/{d_id}"
-                        ) from last_error
+                        await wait_for_otp_poll_idle()
+                        return await inspect_firebase_for_node(
+                            session, url_clean, d_id, d_val
+                        )
 
                 client_items = iter(valid_clients.items())
                 while True:
@@ -9970,16 +10123,17 @@ async def _execute_full_cumulative_scan_unlocked(
                         break
                     dev_results = await asyncio.gather(
                         *(inspect_one(d_id, d_val) for d_id, d_val in batch),
-                        return_exceptions=False,
+                        return_exceptions=True,
                     )
                     for node in dev_results:
                         if isinstance(node, dict):
                             found_nodes_with_phase.append((fastest_p_idx, node))
                     scan_telemetry_status["live_discovered_nodes"] += sum(
                         1 for node in dev_results if isinstance(node, dict))
-                    # Yield between bounded device batches so live Telegram
-                    # updates and OTP polling remain responsive.
-                    await asyncio.sleep(0)
+                    # Do not let a long device list monopolize the loop after
+                    # an OTP session starts while this Firebase URL is being
+                    # inspected.  The next batch will resume automatically.
+                    await wait_for_otp_poll_idle()
 
             if is_empty:
                 empty_firebases_global.add(url_clean)
@@ -10013,28 +10167,26 @@ async def _execute_full_cumulative_scan_unlocked(
     processed_scan_nodes = 0
 
     async def scan_named_firebase_url(srv_name: str, url_clean: str):
-        last_error = None
-        for attempt in range(FIREBASE_SCAN_RETRY_ATTEMPTS):
-            try:
-                # A single slow Firebase root must not hold a scan slot forever.
-                result = await asyncio.wait_for(
-                    scan_single_firebase_url(url_clean),
-                    timeout=FIREBASE_DATABASE_SCAN_TIMEOUT_SECONDS,
-                )
-                return srv_name, result
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                last_error = exc
-                logger.warning(
-                    "Firebase URL scan attempt %s/%s failed for %s (%s)",
-                    attempt + 1, FIREBASE_SCAN_RETRY_ATTEMPTS,
-                    url_clean, type(exc).__name__)
-                if attempt + 1 < FIREBASE_SCAN_RETRY_ATTEMPTS:
-                    await asyncio.sleep(
-                        FIREBASE_SCAN_RETRY_BACKOFF_SECONDS * (2 ** attempt))
-        raise RuntimeError(
-            f"Firebase URL scan exhausted retries for {url_clean}") from last_error
+        try:
+            # This deadline was previously configured but never enforced. A
+            # single slow Firebase root must not hold a scan slot forever.
+            result = await asyncio.wait_for(
+                scan_single_firebase_url(url_clean),
+                timeout=FIREBASE_DATABASE_SCAN_TIMEOUT_SECONDS,
+            )
+        except asyncio.CancelledError:
+            raise
+        except asyncio.TimeoutError:
+            return srv_name, (None, {
+                "url": url_clean, "outcome": "failed",
+                "reason": "database_scan_timeout",
+            })
+        except Exception as exc:
+            return srv_name, (None, {
+                "url": url_clean, "outcome": "exception",
+                "reason": type(exc).__name__,
+            })
+        return srv_name, result
 
     seen_in_scan_by_server: Dict[str, set] = {}
     scan_targets: List[tuple[str, str]] = []
@@ -10069,27 +10221,8 @@ async def _execute_full_cumulative_scan_unlocked(
             except asyncio.QueueEmpty:
                 return
             try:
-                try:
-                    result = await scan_named_firebase_url(srv_name, url_clean)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    # The coordinator consumes exactly one result per queued
-                    # URL. Never let an exhausted URL retry escape the worker,
-                    # otherwise the coordinator waits forever at N-1/N and
-                    # never reaches the final pool commit.
-                    logger.error(
-                        "Firebase URL worker exhausted retries for %s (%s)",
-                        url_clean, type(exc).__name__)
-                    result = (
-                        srv_name,
-                        (url_clean, [], False, False, {
-                            "outcome": "failed",
-                            "reason": "worker_exception",
-                            "error": type(exc).__name__,
-                        }),
-                    )
-                await result_queue.put(result)
+                await result_queue.put(
+                    await scan_named_firebase_url(srv_name, url_clean))
             finally:
                 scan_queue.task_done()
 
@@ -10124,16 +10257,15 @@ async def _execute_full_cumulative_scan_unlocked(
                     "url", res[0] if isinstance(res, tuple) else "")
                 or ""
             ).strip().rstrip("/")
-            scan_outcome = str(scan_result_meta.get("outcome", "")).casefold()
-            # Owner-approved aggressive cleanup: only URLs that returned a
-            # complete non-empty successful snapshot remain configured. Empty,
-            # failed, exception, and deactivated outcomes are removed after the
-            # full scan commits; unscanned URLs are never touched.
-            if scan_outcome != "success" and result_url:
-                normalized_result_url = (
+            if (str(scan_result_meta.get("outcome", "")).casefold() == "empty"
+                    and result_url):
+                invalid_scan_urls_by_server.setdefault(str(srv_name), set()).add(
                     normalize_firebase_database_url(result_url) or result_url)
-                invalid_scan_urls_by_server.setdefault(
-                    str(srv_name), set()).add(normalized_result_url)
+            scan_outcome = str(scan_result_meta.get("outcome", "")).casefold()
+            # Empty, timed-out, or otherwise failed reads are transient scan
+            # results, not proof that an admin-configured Firebase URL should
+            # be deleted. Keep the URL in MongoDB and retain its old cache;
+            # only the explicit deactivation audit below may trigger cleanup.
             scan_telemetry_status["database_scan_results"].append({
                 "server": str(srv_name),
                 "url": result_url or "unknown",
@@ -10160,11 +10292,20 @@ async def _execute_full_cumulative_scan_unlocked(
                         continue
                     scan_seen_devices.add(node_identity)
                     scan_stats["total_devices"] += 1
+                    funnel = scan_stats["number_funnel"]
+                    funnel["discovered"] += 1
                     if node.get("_scan_online"):
                         scan_stats["active_devices"] += 1
+                        funnel["online"] += 1
                     else:
                         scan_stats["offline_devices"] += 1
+                        funnel["offline"] += 1
                     reason = node.get("_scan_reason")
+                    if node.get("_scan_ping_probe_unavailable"):
+                        funnel["ping_recheck_inconclusive"] += 1
+                        add_owner_scan_review_record(
+                            number_review_snapshot, "ping_inconclusive",
+                            str(srv_name), node)
                     if reason in OWNER_SCAN_REASON_CATEGORIES:
                         add_owner_scan_review_record(
                             number_review_snapshot, OWNER_SCAN_REASON_CATEGORIES[reason],
@@ -10186,23 +10327,29 @@ async def _execute_full_cumulative_scan_unlocked(
                             add_owner_scan_review_record(
                                 number_review_snapshot, "stale_at_inspection",
                                 str(srv_name), node)
-                    if reason == "history_transient_failure":
+                    if not node.get("_scan_online"):
+                        continue
+                    if reason == "admin_filtered":
+                        funnel["admin_text_filtered"] += 1
+                    elif reason == "history_transient_failure":
+                        funnel["history_transient_failed"] += 1
                         scan_stats["history_transient_failed"] += 1
                         transient_history_refresh[node_identity] = node
                     elif reason == "history_unavailable":
+                        funnel["history_unavailable"] += 1
                         scan_stats["history_unavailable"] += 1
                     elif reason == "under_30":
+                        funnel["under_30"] += 1
                         scan_stats["under_30"] += 1
                     elif reason == "sim_replacement":
+                        funnel["sim_replacement"] += 1
                         scan_stats["sim_replacement"] += 1
                     elif reason == "no_number":
+                        funnel["no_number"] += 1
                         scan_stats["no_number"] += 1
                     elif reason == "repeated_spam_no_otp":
+                        funnel["repeated_spam_no_otp"] += 1
                         scan_stats["repeated_spam_no_otp"] += 1
-                        reward_code_invalid_nodes.add((
-                            str(node.get("url", "")).rstrip("/"),
-                            str(node.get("key", "")),
-                        ))
                     elif node.get("_scan_eligible"):
                         scan_stats["eligible_30_plus"] += 1
                         if has_recent_otp_activity(node):
@@ -10210,6 +10357,7 @@ async def _execute_full_cumulative_scan_unlocked(
                         else:
                             scan_stats["outside_24h"] += 1
                         if device_matches_24h_text_filter(node):
+                            funnel["admin_text_filtered"] += 1
                             scan_stats["admin_filtered"] += 1
                             rule_counts = scan_telemetry_status.setdefault(
                                 "text_filter_rule_counts", {})
@@ -10218,24 +10366,31 @@ async def _execute_full_cumulative_scan_unlocked(
                                 rule_counts[key] = rule_counts.get(key, 0) + 1
                             continue
                         if is_blocked_phone_number(node.get("sim")):
+                            funnel["blocked_number"] += 1
                             scan_stats["blocked_number_filtered"] += 1
                             continue
                         if last_otp_is_over_48_hours(node):
+                            funnel["stale_48h"] += 1
                             scan_stats["stale_last_seen_48h"] += 1
                             continue
                         if not forwarding_message_allows_number(node.get("source_message")):
+                            funnel["forwarding_safety"] += 1
                             continue
                         last_ping_ms = node.get("last_ping_ms")
                         if last_ping_ms is not None and last_ping_ms > 0 and time.time() * 1000 - last_ping_ms >= 300000:
+                            funnel["stale_ping"] += 1
                             scan_stats["stale_at_inspection"] += 1
                             continue
                         if node_identity not in seen_in_scan:
                             seen_in_scan.add(node_identity)
                             if has_24h_text_filter_otp_override(node):
                                 scan_stats["text_filter_otp_override"] += 1
+                            funnel["accepted_scan"] += 1
                             pool_node = {k: v for k, v in node.items() if not k.startswith("_scan_")}
                             new_fresh_pool[srv_name].append(pool_node)
                             pass_counts[p_idx] += 1
+                    else:
+                        funnel["other_online_excluded"] += 1
 
             partial_total = sum(len(pool) for pool in cached_servers_pool.values())
             scan_telemetry_status["pass_found_counts"] = pass_counts.copy()
@@ -10243,15 +10398,6 @@ async def _execute_full_cumulative_scan_unlocked(
                 f"{processed_urls}/{total_urls} databases scanned; "
                 f"current pool unchanged until scan completes ({partial_total} devices)"
             )
-        # All queued URLs should have been represented by a result above. Join
-        # workers explicitly so no task exception is left unobserved before
-        # the scan commits its merged pool.
-        worker_results = await asyncio.gather(*url_tasks, return_exceptions=True)
-        for worker_result in worker_results:
-            if isinstance(worker_result, BaseException):
-                logger.error(
-                    "Firebase scan worker exited unexpectedly (%s)",
-                    type(worker_result).__name__)
     except asyncio.CancelledError:
         for task in url_tasks:
             task.cancel()
@@ -10275,11 +10421,10 @@ async def _execute_full_cumulative_scan_unlocked(
     update_pool = any_snapshot_succeeded or any_deactivated or any_invalid_scan_url
     cleanup_failed = False
     committed_deactivated_urls: List[Dict[str, Any]] = []
-    committed_unsuccessful_urls: List[Dict[str, Any]] = []
 
-    # Commit all non-success URL removals and matching cache purges together,
-    # only after the complete scan has finished. A cancelled scan never reaches
-    # this commit block.
+    # Commit audit-based URL removals and cache purges together, only after the
+    # complete scan has finished. Failed/empty URLs are removed automatically;
+    # a cancelled scan never reaches this commit block.
     async with json_lock:
         async with pool_lock:
             # A server/Firebase import may have completed while this scan was
@@ -10323,7 +10468,7 @@ async def _execute_full_cumulative_scan_unlocked(
                         continue
                     successful_urls = successful_urls_by_server.get(server, set())
                     by_identity = {}
-                    for item in ([] if replace_pool else updated_pool.get(server, [])):
+                    for item in updated_pool.get(server, []):
                         if not isinstance(item, dict):
                             continue
                         item_url = str(item.get("url", "")).rstrip("/")
@@ -10333,8 +10478,6 @@ async def _execute_full_cumulative_scan_unlocked(
                                     str(server), set())):
                             continue
                         identity = (item_url, str(item.get("key", "")))
-                        if identity in reward_code_invalid_nodes:
-                            continue
                         if skip_existing_devices:
                             # Automatic discovery is add-only. Existing
                             # devices are maintained by the continuous ping
@@ -10347,11 +10490,6 @@ async def _execute_full_cumulative_scan_unlocked(
                             if current_ping is not None:
                                 refreshed_item["last_ping_ms"] = current_ping
                             item = refreshed_item
-                        # Full scans are additive too: keep every existing
-                        # identity unless an explicit deactivation/invalid URL
-                        # or the eligibility filters above remove it. A fresh
-                        # result below replaces matching metadata and adds new
-                        # identities without discarding the rest of the pool.
                         by_identity[identity] = item
                     for item in new_fresh_pool.get(server, []):
                         if device_matches_24h_text_filter(item):
@@ -10395,46 +10533,8 @@ async def _execute_full_cumulative_scan_unlocked(
                     node_failure_counts.clear()
                 if any_invalid_scan_url:
                     logger.info(
-                        "Removed %s unsuccessful Firebase URLs from config and cache",
+                        "Removed %s failed/empty Firebase URLs from config and cache",
                         len(invalid_scan_urls))
-                original_config_entries = {
-                    (str(server), normalize_firebase_database_url(url)): str(url).strip().rstrip("/")
-                    for server, urls in original_servers.items()
-                    if isinstance(urls, (list, tuple))
-                    for url in urls
-                    if isinstance(url, str) and url.strip()
-                    and normalize_firebase_database_url(url)
-                }
-                updated_config_entries = {
-                    (str(server), normalize_firebase_database_url(url))
-                    for server, urls in updated_servers.items()
-                    if isinstance(urls, (list, tuple))
-                    for url in urls
-                    if isinstance(url, str) and url.strip()
-                    and normalize_firebase_database_url(url)
-                }
-                removed_config_entries = (
-                    set(original_config_entries) - updated_config_entries)
-                result_by_identity = {}
-                result_by_url = {}
-                for result in scan_telemetry_status.get("database_scan_results", []):
-                    if not isinstance(result, dict) or result.get("outcome") == "success":
-                        continue
-                    result_url = normalize_firebase_database_url(result.get("url"))
-                    if not result_url:
-                        continue
-                    result_by_identity[(str(result.get("server", "")), result_url)] = result
-                    result_by_url.setdefault(result_url, result)
-                for identity in sorted(removed_config_entries):
-                    server, normalized_url = identity
-                    source_result = (result_by_identity.get(identity)
-                                     or result_by_url.get(normalized_url, {}))
-                    committed_unsuccessful_urls.append({
-                        "server": server,
-                        "url": original_config_entries[identity],
-                        "outcome": source_result.get("outcome", "unsuccessful"),
-                        "reason": source_result.get("reason", "unsuccessful scan result"),
-                    })
                 if any_deactivated:
                     original_urls = {
                         normalize_firebase_database_url(url)
@@ -10466,8 +10566,6 @@ async def _execute_full_cumulative_scan_unlocked(
     scan_telemetry_status["deactivated_firebase_detected"] = deactivated_firebase_report
     scan_telemetry_status["deactivated_firebase_urls"] = committed_deactivated_urls
     scan_telemetry_status["deactivated_firebase_cleanup_failed"] = cleanup_failed
-    scan_telemetry_status["removed_unsuccessful_firebase_urls"] = committed_unsuccessful_urls
-    scan_telemetry_status["unsuccessful_firebase_cleanup_failed"] = cleanup_failed
 
     if any_snapshot_succeeded:
         final_pool_identities = {
@@ -10489,7 +10587,8 @@ async def _execute_full_cumulative_scan_unlocked(
     total_found = sum(len(p) for p in cached_servers_pool.values())
     scan_stats["available_user_pool"] = sum(
         len(recent_otp_device_pool(server)) for server in cached_servers_pool)
-    scan_telemetry_status["deep_stats"] = scan_stats
+    if any_snapshot_succeeded:
+        scan_telemetry_status["deep_stats"] = scan_stats
     scan_telemetry_status["pass_found_counts"] = pass_counts
     scan_telemetry_status["total_cumulative_found"] = total_found
     scan_telemetry_status["is_scanning"] = False
@@ -10527,8 +10626,7 @@ def schedule_next_automatic_scan(delay_seconds: Optional[float] = None) -> None:
     """Ensure the single continuous discovery loop is scheduled."""
     global automatic_scan_next_run_at
     job_queue = automatic_scan_job_queue
-    if not FIREBASE_AUTO_SCAN_ENABLED or application_stopping or job_queue is None:
-        automatic_scan_next_run_at = None
+    if application_stopping or job_queue is None:
         return
     try:
         if asyncio.get_running_loop().is_closed():
@@ -10536,24 +10634,133 @@ def schedule_next_automatic_scan(delay_seconds: Optional[float] = None) -> None:
     except RuntimeError:
         return
     automatic_scan_next_run_at = None
-    existing_jobs = job_queue.get_jobs_by_name("continuous_firebase_discovery")
-    if existing_jobs:
-        next_run = getattr(existing_jobs[0], "next_t", None)
-        if isinstance(next_run, datetime):
-            automatic_scan_next_run_at = next_run.timestamp()
-        elif isinstance(next_run, (int, float)):
-            automatic_scan_next_run_at = float(next_run)
+    if job_queue.get_jobs_by_name("continuous_firebase_discovery"):
         return
-    delay = (FIREBASE_AUTO_SCAN_INTERVAL_SECONDS if delay_seconds is None
-             else max(0.0, float(delay_seconds)))
     job_queue.run_once(
         continuous_firebase_scan_job,
-        when=delay,
+        when=max(0.0, float(delay_seconds or 0.0)),
         name="continuous_firebase_discovery",
         job_kwargs={"max_instances": 1, "coalesce": True,
                     "misfire_grace_time": 120},
     )
-    automatic_scan_next_run_at = time.time() + delay
+
+
+def snapshot_cached_numbers_by_server() -> Dict[str, set[str]]:
+    """Return the currently cached phone numbers grouped by server."""
+    snapshot: Dict[str, set[str]] = {}
+    for server_name in servers_data:
+        snapshot.setdefault(canonical_number_alert_server_name(server_name), set())
+    for server_name, pool in cached_servers_pool.items():
+        numbers = set()
+        for item in pool if isinstance(pool, list) else []:
+            if not isinstance(item, dict):
+                continue
+            number = str(item.get("sim", "") or "").strip()
+            if number and number.casefold() not in {"n/a", "none", "unknown"}:
+                numbers.add(number)
+        canonical_name = canonical_number_alert_server_name(server_name)
+        snapshot.setdefault(canonical_name, set()).update(numbers)
+    return snapshot
+
+
+def canonical_number_alert_server_name(server_name: Any) -> str:
+    """Use one stable display key for case/fancy-Unicode server aliases."""
+    raw_name = str(server_name or "").strip()
+    normalized_name = unicodedata.normalize("NFKC", raw_name)
+    match = re.search(r"(\d+)\s*$", normalized_name)
+    if match:
+        return f"Server {int(match.group(1))}"
+    return raw_name or "Unknown Server"
+
+
+def normalize_number_alert_servers(
+    numbers_by_server: Dict[str, set[str]],
+) -> Dict[str, set[str]]:
+    """Merge aliases so each numbered server contributes only one count."""
+    normalized: Dict[str, set[str]] = {}
+    for server_name, numbers in (numbers_by_server or {}).items():
+        canonical_name = canonical_number_alert_server_name(server_name)
+        normalized.setdefault(canonical_name, set()).update(numbers or set())
+    return normalized
+
+
+def build_number_alert_sections(
+    numbers_by_server: Dict[str, set[str]], *, new_only: bool = False,
+) -> List[str]:
+    """Build the count-only server summary used by the notification channel."""
+    numbers_by_server = normalize_number_alert_servers(numbers_by_server)
+    total = sum(len(numbers) for numbers in numbers_by_server.values())
+    sections = [f"📊 <b>Total Server - {len(numbers_by_server)}</b>"]
+    def server_sort_key(server_name: str) -> tuple[int, str]:
+        match = re.search(r"(\d+)\s*$", server_name)
+        return (int(match.group(1)), server_name) if match else (10**9, server_name)
+
+    for server_name in sorted(numbers_by_server, key=server_sort_key):
+        numbers = sorted(numbers_by_server[server_name])
+        sections.append(
+            f"🖥 <b>{html.escape(str(server_name))}</b> - "
+            f"<code>{len(numbers)} Number {'Added' if new_only else 'Available'}</code>"
+        )
+    sections.insert(1, f"📱 <b>Total Number Added - {total}</b>" if new_only
+                    else f"📱 <b>Total Number Available - {total}</b>")
+    return sections
+
+
+async def send_number_alert_channel(
+    bot: Any, *, phase: str, before: Optional[Dict[str, set[str]]] = None,
+    after: Optional[Dict[str, set[str]]] = None, error: Optional[str] = None,
+) -> None:
+    """Post scan start/completion alerts to the dedicated number channel."""
+    if bot is None:
+        return
+    try:
+        if phase == "start":
+            sections = [
+                f"📊 <b>Total Server - {len(before or {})}</b>",
+                "🔄 <i>Scan started; server-wise new number count scan complete hone par aayega.</i>",
+            ]
+            title = "🔔 <b>New Number Notification</b>"
+            intro = "<i>Firebase number scan shuru ho gaya hai.</i>"
+        elif phase == "complete":
+            before = normalize_number_alert_servers(before or {})
+            after = normalize_number_alert_servers(after or {})
+            all_servers = set(before) | set(after)
+            new_by_server = {
+                server: set(after.get(server, set())) - set(before.get(server, set()))
+                for server in all_servers
+            }
+            sections = build_number_alert_sections(new_by_server, new_only=True)
+            title = "🔔 <b>New Number Notification</b>"
+            intro = "<i>Scan complete — server-wise newly added numbers:</i>"
+        else:
+            title = "⚠️ <b>Number Scan Failed</b>"
+            intro = f"<i>{html.escape(error or 'Unknown scan error')}</i>"
+            sections = []
+        text = (
+            f"{title}\n━━━━━━━━━━━━━━━━━━━━\n{intro}\n\n"
+            + "\n\n".join(sections)
+            + f"\n\n🕒 <code>{time.strftime('%d-%b-%Y %I:%M:%S %p')}</code>"
+        )
+        if len(text) <= 3900:
+            await bot.send_message(
+                chat_id=NUMBER_ALERT_CHANNEL_ID, text=text, parse_mode="HTML")
+            return
+        chunks = []
+        current = f"{title}\n━━━━━━━━━━━━━━━━━━━━\n{intro}\n\n"
+        for section in sections:
+            candidate = current + section + "\n\n"
+            if len(candidate) > 3900 and current.strip():
+                chunks.append(current.rstrip())
+                current = f"{title} <i>(continued)</i>\n\n{section}\n\n"
+            else:
+                current = candidate
+        if current.strip():
+            chunks.append(current.rstrip())
+        for chunk in chunks:
+            await bot.send_message(
+                chat_id=NUMBER_ALERT_CHANNEL_ID, text=chunk, parse_mode="HTML")
+    except Exception as exc:
+        logger.warning("Number alert channel notification failed (%s)", type(exc).__name__)
 
 
 async def execute_full_cumulative_scan(
@@ -10562,7 +10769,6 @@ async def execute_full_cumulative_scan(
     url_subset: Optional[set] = None,
     skip_existing_devices: bool = False,
     cap_workers_during_otp: bool = False,
-    replace_pool: bool = False,
 ) -> None:
     """Serialize full scans; duplicate requests wait for the active pass."""
     global scan_recovery_attempts, scan_recovery_exhausted
@@ -10586,8 +10792,7 @@ async def execute_full_cumulative_scan(
                 bot_inst, scan_concurrency=scan_concurrency,
                 url_subset=url_subset,
                 skip_existing_devices=skip_existing_devices,
-                cap_workers_during_otp=cap_workers_during_otp,
-                replace_pool=replace_pool)
+                cap_workers_during_otp=cap_workers_during_otp)
         except Exception as exc:
             scan_telemetry_status["is_scanning"] = False
             scan_telemetry_status["current_pass"] = f"Scan failed ({type(exc).__name__})"
@@ -10772,27 +10977,18 @@ async def cached_node_health_loop_job(
 
 async def cached_node_health_scheduler_job(
     context: ContextTypes.DEFAULT_TYPE) -> None:
-    cancelled = False
     try:
         await cached_node_health_loop_job(context)
     except GeneratorExit:
         # The interpreter can close an APScheduler coroutine during process
-        # teardown. Do not reschedule after the event loop has gone away.
-        cancelled = True
+        # teardown. The repeating JobQueue entry will not be restarted.
         return
     except asyncio.CancelledError:
-        cancelled = True
         return
-    finally:
-        if (not cancelled and not application_stopping
-                and getattr(context, "job_queue", None)):
-            context.job_queue.run_once(
-                cached_node_health_scheduler_job,
-                when=10.0,
-                name="cached_node_health_loop",
-                job_kwargs={"max_instances": 1, "coalesce": True,
-                            "misfire_grace_time": 30},
-            )
+    except Exception as exc:
+        # Keep a transient Firebase/session error from taking down the health
+        # callback. run_repeating will invoke the next cycle automatically.
+        logger.exception("Cached node health cycle failed (%s)", type(exc).__name__)
 
 
 async def send_source_backup_file(bot: Any, chat_id: int) -> bool:
@@ -10945,8 +11141,7 @@ async def run_manual_scan_and_report(
     scan_concurrency: Optional[int] = None,
     report_label: str = "Manual",
     skip_existing_devices: bool = True,
-    replace_pool: bool = False,
-) -> bool:
+) -> None:
     """Run one admin-requested discovery pass with a bounded worker count."""
     global manual_scan_pending
     before_count = sum(len(pool) for pool in cached_servers_pool.values())
@@ -10954,40 +11149,28 @@ async def run_manual_scan_and_report(
     try:
         await execute_full_cumulative_scan(
             bot, scan_concurrency=scan_concurrency,
-            skip_existing_devices=skip_existing_devices,
-            replace_pool=replace_pool)
+            skip_existing_devices=skip_existing_devices)
         scan_completed = True
         after_count = sum(len(pool) for pool in cached_servers_pool.values())
         detected = scan_telemetry_status.get("deactivated_firebase_detected", [])
         removed = scan_telemetry_status.get("deactivated_firebase_urls", [])
-        removed_unsuccessful = scan_telemetry_status.get(
-            "removed_unsuccessful_firebase_urls", [])
-        cleanup_failed = bool(scan_telemetry_status.get(
-            "unsuccessful_firebase_cleanup_failed"))
-        removed_outcomes = Counter(
-            item.get("outcome", "unsuccessful")
-            for item in removed_unsuccessful if isinstance(item, dict))
+        cleanup_failed = bool(scan_telemetry_status.get("deactivated_firebase_cleanup_failed"))
         if cleanup_failed:
-            unsuccessful_detected = sum(
-                1 for item in scan_telemetry_status.get("database_scan_results", [])
-                if isinstance(item, dict) and item.get("outcome") != "success")
             cleanup_summary = (
-                f"⚠️ Unsuccessful URLs detected: <code>{unsuccessful_detected}</code>; "
+                f"⚠️ Confirmed deactivated URLs detected: <code>{len(detected)}</code>; "
                 "database save failed, so cleanup was rolled back."
             )
         else:
             cleanup_summary = (
-                f"🗑 Unsuccessful Firebase URLs removed from bot: <code>{len(removed_unsuccessful)}</code> "
-                f"(empty <code>{removed_outcomes.get('empty', 0)}</code>, "
-                f"failed <code>{removed_outcomes.get('failed', 0) + removed_outcomes.get('exception', 0)}</code>, "
-                f"deactivated <code>{removed_outcomes.get('deactivated', 0)}</code>)"
+                f"🗑 Confirmed deactivated Firebase URLs removed: <code>{len(removed)}</code>"
             )
         report = (
             f"✅ <b>{html.escape(report_label)} Firebase scan complete</b>\n\n"
             f"📱 Active devices now: <code>{after_count}</code>\n"
             f"📌 Before scan: <code>{before_count}</code>\n"
             f"{cleanup_summary}\n"
-            "Only databases with a successful non-empty snapshot remain configured; unscanned URLs are untouched."
+            "Only complete verified empty/zero-online snapshots or confirmed HTTP 404/410 roots are removed; "
+            "timeouts, permission errors, unknown device states and server errors are preserved."
         )
     except Exception as exc:
         after_count = sum(len(pool) for pool in cached_servers_pool.values())
@@ -11001,8 +11184,7 @@ async def run_manual_scan_and_report(
     keyboard = InlineKeyboardMarkup([
         [InlineKeyboardButton(btn_fancy(title_case("🔄 Scan Devices Now")), callback_data="admin_scan_devices")],
         [InlineKeyboardButton(btn_fancy(title_case("⚡ Fast Scan (30 Workers)")), callback_data="admin_fast_scan_devices")],
-        [InlineKeyboardButton(btn_fancy(title_case("➕ Full Additive Scan (50 Workers)")), callback_data="admin_zero_pool_rescan")],
-        [InlineKeyboardButton(btn_fancy(title_case("♻️ Replace & Rescan (50 Workers)")), callback_data="admin_replace_pool_rescan")],
+        [InlineKeyboardButton(btn_fancy(title_case("♻️ Full Replacement Scan (50 Workers)")), callback_data="admin_zero_pool_rescan")],
         [InlineKeyboardButton(btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")],
     ])
     try:
@@ -11029,7 +11211,6 @@ async def run_manual_scan_and_report(
             )
         except Exception as exc:
             logger.warning("Could not send Firebase scan audit TXT report (%s)", type(exc).__name__)
-    return scan_completed
 
 
 async def stop_active_broadcast_for_fast_scan() -> bool:
@@ -11122,8 +11303,28 @@ async def reset_all_server_data() -> tuple[bool, str]:
     return True, "All server configuration, Firebase URLs, cached nodes, and scan state were reset."
 
 
+async def clear_cached_device_pool_for_rescan() -> bool:
+    """Persist an empty cache and reset pool indexes before a full replacement scan."""
+    global cached_device_pool_initialized, node_health_check_cursor
+    async with json_lock:
+        async with pool_lock:
+            empty_pool = {
+                str(server): [] for server in
+                (set(cached_servers_pool) | set(servers_data))
+            }
+            if not await db_save_doc(col_servers, "cached_device_pool", empty_pool):
+                return False
+            cached_servers_pool.clear()
+            cached_servers_pool.update(empty_pool)
+            cached_device_pool_initialized = False
+            node_health_check_cursor = 0
+            recent_pool_cache.clear()
+            node_failure_counts.clear()
+    return True
+
+
 async def cancel_active_scan_for_zero_rescan() -> bool:
-    """Cancel the active scan so the 50-worker additive scan can start."""
+    """Cancel the active Firebase scan so the 50-worker replacement can start."""
     return await cancel_active_scan_for_fast_scan()
 
 
@@ -11131,7 +11332,13 @@ async def run_zero_pool_rescan_and_report(
     bot: Any, chat_id: int, message_id: int,
     skip_existing_devices: bool = False,
 ) -> None:
-    """Run a 50-worker full scan while merging results into the existing pool."""
+    """Run a complete 50-worker scan with the same safe merge behavior as auto scan.
+
+    Keep the current pool during discovery so a transient Firebase timeout or
+    partial scan cannot turn a healthy existing pool into a much smaller one.
+    Successful databases are fully re-inspected and the health checker removes
+    confirmed-down devices independently.
+    """
     global manual_scan_pending, zero_pool_rescan_active
     zero_pool_rescan_active = True
     begin_access_time_pause("zero_scan")
@@ -11139,140 +11346,14 @@ async def run_zero_pool_rescan_and_report(
         await stop_active_broadcast_for_fast_scan()
         await run_manual_scan_and_report(
             bot, chat_id, message_id,
-            report_label="Full additive",
+            report_label="Full replacement",
             scan_concurrency=ZERO_POOL_RESCAN_WORKERS,
             skip_existing_devices=False,
         )
-    except Exception as exc:
-        logger.exception("Full additive Firebase scan failed (%s)",
-                         type(exc).__name__)
-        try:
-            await bot.edit_message_text(
-                chat_id=chat_id, message_id=message_id,
-                text=(
-                    "⚠️ <b>Full additive scan failed</b>\n\n"
-                    f"Error: <code>{html.escape(type(exc).__name__)}</code>\n"
-                    "Check the bot logs for details; any already-saved pool state remains persisted."
-                ),
-                parse_mode="HTML",
-                reply_markup=InlineKeyboardMarkup([[
-                    InlineKeyboardButton(
-                        btn_fancy(title_case("Admin Panel")),
-                        callback_data="admin_panel",
-                    )
-                ]]),
-            )
-        except Exception as report_exc:
-            logger.warning("Could not report full-additive scan failure (%s)",
-                           type(report_exc).__name__)
     finally:
         zero_pool_rescan_active = False
         manual_scan_pending = False
         await end_access_time_pause("zero_scan")
-
-
-async def _zero_cached_number_pool() -> Dict[str, Any]:
-    """Persist an empty number pool while retaining configured Firebase URLs."""
-    global cached_device_pool_initialized
-    async with json_lock:
-        async with pool_lock:
-            authoritative_pool = await db_load_authoritative_doc(
-                col_servers, "cached_device_pool", allow_missing=True)
-            if not isinstance(authoritative_pool, dict):
-                raise RuntimeError("MongoDB cached device pool has invalid shape")
-            snapshot = copy.deepcopy(authoritative_pool)
-            empty_pool = {
-                str(server): [] for server in servers_data
-                if isinstance(servers_data.get(server), (list, tuple))
-            }
-            if not await db_save_doc(col_servers, "cached_device_pool", empty_pool):
-                raise RuntimeError("could not persist zeroed number pool")
-            cached_servers_pool.clear()
-            cached_servers_pool.update(empty_pool)
-            recent_pool_cache.clear()
-            node_failure_counts.clear()
-            cached_device_pool_initialized = True
-            return snapshot
-
-
-async def _restore_cached_number_pool(snapshot: Dict[str, Any]) -> bool:
-    """Restore the pre-replace pool after cancellation or an exhausted retry."""
-    global cached_device_pool_initialized
-    try:
-        async with json_lock:
-            async with pool_lock:
-                restored = copy.deepcopy(snapshot)
-                if not await db_save_doc(
-                        col_servers, "cached_device_pool", restored):
-                    return False
-                cached_servers_pool.clear()
-                cached_servers_pool.update(restored)
-                recent_pool_cache.clear()
-                cached_device_pool_initialized = True
-        return True
-    except Exception:
-        logger.exception("Failed to restore cached number pool after replace scan")
-        return False
-
-
-async def run_replace_pool_rescan_and_report(
-    bot: Any, chat_id: int, message_id: int,
-) -> None:
-    """Zero the durable pool, then rebuild it with strict retries."""
-    global manual_scan_pending, zero_pool_rescan_active
-    zero_pool_rescan_active = True
-    begin_access_time_pause("replace_scan")
-    snapshot = None
-    restored = False
-    try:
-        await stop_active_broadcast_for_fast_scan()
-        snapshot = await _zero_cached_number_pool()
-        completed = await run_manual_scan_and_report(
-            bot, chat_id, message_id,
-            report_label="Replace & rescan",
-            scan_concurrency=ZERO_POOL_RESCAN_WORKERS,
-            skip_existing_devices=False,
-            replace_pool=True,
-        )
-        if not completed:
-            restored = await _restore_cached_number_pool(snapshot)
-            await bot.send_message(
-                chat_id=chat_id,
-                text=(
-                    "⚠️ <b>Replace & rescan did not complete</b>\n\n"
-                    f"Previous pool restored: <b>{'Yes' if restored else 'No'}</b>."
-                ),
-                parse_mode="HTML",
-            )
-    except asyncio.CancelledError:
-        if snapshot is not None:
-            await _restore_cached_number_pool(snapshot)
-        raise
-    except Exception as exc:
-        logger.exception("Replace Firebase scan failed (%s)", type(exc).__name__)
-        if snapshot is not None:
-            restored = await _restore_cached_number_pool(snapshot)
-        try:
-            await bot.edit_message_text(
-                chat_id=chat_id, message_id=message_id,
-                text=(
-                    "⚠️ <b>Replace & rescan failed after retries</b>\n\n"
-                    f"Error: <code>{html.escape(type(exc).__name__)}</code>\n"
-                    f"Previous pool restored: <b>{'Yes' if restored else 'No'}</b>."
-                ),
-                parse_mode="HTML",
-                reply_markup=InlineKeyboardMarkup([[
-                    InlineKeyboardButton(
-                        btn_fancy(title_case("Admin Panel")),
-                        callback_data="admin_panel")
-                ]]),
-            )
-        except Exception:
-            logger.warning("Could not report replace scan failure")
-    finally:
-        zero_pool_rescan_active = False
-        manual_scan_pending = False
-        await end_access_time_pause("replace_scan")
 
 
 async def run_fast_scan_and_report(
@@ -11373,23 +11454,18 @@ async def _live_ticker_background_job_impl(
 
             async def process_user_ticker(user_id, msg_id):
                 if not can_use_paid_service(user_id):
-                    # Unregister first: this dashboard ticker runs repeatedly,
-                    # so leaving the message ID registered would resend the
-                    # same access-lock prompt on every tick.
-                    user_active_dashboard_msg.pop(user_id, None)
                     user_active_number.pop(user_id, None)
                     user_session_expiry.pop(user_id, None)
                     user_active_server_name.pop(user_id, None)
                     user_custom_app_session.pop(user_id, None)
-                    if user_id not in zero_balance_notified_users:
-                        zero_balance_notified_users.add(user_id)
-                        try:
-                            lock_text, lock_markup = build_access_locked_prompt()
-                            await context.bot.send_message(
-                                chat_id=user_id, text=lock_text,
-                                reply_markup=lock_markup, parse_mode="HTML")
-                        except Exception:
-                            pass
+                    try:
+                        lock_text, lock_markup = build_access_locked_prompt()
+                        await context.bot.send_message(
+                            chat_id=user_id, text=lock_text, reply_markup=lock_markup,
+                            parse_mode="HTML")
+                    except Exception:
+                        pass
+                    await clear_user_previous_messages(context, user_id)
                     return
 
                 if user_current_screen.get(user_id) != "dashboard":
@@ -11407,6 +11483,10 @@ async def _live_ticker_background_job_impl(
                     rem_time = get_remaining_session_time(user_id)
                     current_bal = get_user_balance(user_id)
                     srv_display = html.escape(str(user_active_server_name.get(user_id, "Server 1")), quote=False)
+                    multi_service_name = user_custom_app_session.get(user_id)
+                    multi_service_line = (
+                        f'<b>sᴇʀᴠɪᴄᴇ:</b> <code>{html.escape(YONO_SERVICE_NAME if multi_service_name == YONO_SERVICE_SESSION else str(multi_service_name), quote=False)}</code>\n'
+                        if multi_service_name else "")
                     number_lines = []
                     for position, multiple_obj in enumerate(user_multiple_numbers[user_id], 1):
                         sim_value = exact_source_clean_number(multiple_obj.get("sim")) or multiple_obj.get("sim", "N/A")
@@ -11423,6 +11503,7 @@ async def _live_ticker_background_job_impl(
                         + "\n".join(number_lines) + "\n\n"
                         f'<tg-emoji emoji-id="6260359487589192449">➡️</tg-emoji> '
                         f'<b>sᴇʀᴠᴇʀ:</b> <code>{srv_display}</code>\n'
+                        f"{multi_service_line}"
                         "━━━━━━━━━━━━━━━━━━━━━━ \n"
                         f'<tg-emoji emoji-id="5386367538735104399">⌛</tg-emoji> '
                         f'<b>ᴛɪᴍᴇ ʀᴇᴍᴀɪɴɪɴɢ:</b> {rem_time}\n'
@@ -11431,13 +11512,9 @@ async def _live_ticker_background_job_impl(
                         "━━━━━━━━━━━━━━━━━━━━━━"
                     )
                     multiple_keyboard = InlineKeyboardMarkup([
-                        [InlineKeyboardButton(
-                            btn_fancy(title_case(multiple_number_button_label(
-                                user_id, "Next"))),
-                            callback_data="multiple_next")],
-                        [InlineKeyboardButton(btn_fancy(title_case("Back")), callback_data=("apps_otp_menu" if user_custom_app_session.get(user_id) else f"select_srv_{user_active_server_name.get(user_id, 'Server 1')}"))],
+                        [InlineKeyboardButton(btn_fancy(title_case("Next 10 Numbers")), callback_data="multiple_next")],
+                        [InlineKeyboardButton(btn_fancy(title_case("Back")), callback_data=("server_menu" if user_custom_app_session.get(user_id) == YONO_SERVICE_SESSION else "apps_otp_menu" if user_custom_app_session.get(user_id) else f"select_srv_{user_active_server_name.get(user_id, 'Server 1')}"))],
                         [InlineKeyboardButton(btn_fancy(title_case("Main Menu")), callback_data="main_menu")],
-                        [InlineKeyboardButton(btn_fancy(title_case("Cancel Session")), callback_data="cancel_active_session")],
                     ])
                     try:
                         metrics_telemetry["dashboard_ticker_edit_attempts"] += 1
@@ -11495,18 +11572,19 @@ async def _live_ticker_background_job_impl(
                     is_grid_mode = user_selection_mode.get(user_id) == "grid"
                     g_page = user_grid_page.get(user_id, 0)
 
-                    if custom_app_name:
+                    if custom_app_name == YONO_SERVICE_SESSION:
+                        back_cb = "server_menu"
+                    elif custom_app_name:
                         back_cb = "apps_otp_menu"
                     else:
                         back_cb = f"grid_page_{srv_display}_{g_page}" if is_grid_mode else f"select_srv_{srv_display}"
 
-                    if custom_app_name:
+                    if custom_app_name and custom_app_name != YONO_SERVICE_SESSION:
                         keyboard = [
                             [InlineKeyboardButton(btn_fancy(title_case("Report Number — OTP Not Working")), callback_data="report_number")],
                             [InlineKeyboardButton(btn_fancy(title_case("Back")), callback_data=back_cb)],
                             [InlineKeyboardButton(btn_fancy(title_case("Next Number")), callback_data="next_dev")],
                             [InlineKeyboardButton(btn_fancy(title_case("Main Menu")), callback_data="main_menu")],
-                            [InlineKeyboardButton(btn_fancy(title_case("Cancel Session")), callback_data="cancel_active_session")],
                         ]
                     else:
                         keyboard = [
@@ -11519,10 +11597,9 @@ async def _live_ticker_background_job_impl(
                                 InlineKeyboardButton(btn_fancy(title_case("Back")), callback_data=back_cb),
                                 InlineKeyboardButton(btn_fancy(title_case("Main Menu")), callback_data="main_menu")
                             ],
-                            [InlineKeyboardButton(btn_fancy(title_case("Cancel Session")), callback_data="cancel_active_session")],
                         ]
 
-                    service_line = f"<b>{fancy('Service:')}</b> <code>{custom_app_name}</code>\n" if custom_app_name else ""
+                    service_line = (f'<tg-emoji emoji-id="6260359487589192449">➡️</tg-emoji> <b>{fancy("Service:")}</b> <code>{custom_app_name}</code>\n' if custom_app_name else "")
                     limit_suffix = ""
 
                     text_content = (
@@ -11838,7 +11915,6 @@ async def handle_incoming_text_or_file(
             "waiting_leaderboard_payment_reference", "waiting_leaderboard_payment_date",
             "waiting_payment_analytics_date", "waiting_admin_payment_recovery_date",
             "waiting_admin_add_access_time_user", "waiting_admin_add_access_time_duration",
-            "waiting_admin_grant_access_user",
             "waiting_admin_reduce_access_time_user", "waiting_admin_reduce_access_time_duration",
             "waiting_admin_otp_period_start",
         }
@@ -11898,6 +11974,7 @@ async def handle_incoming_text_or_file(
 
                 add_next_markup = InlineKeyboardMarkup([
                     [InlineKeyboardButton("➕ Add Next Channel", callback_data="admin_add_channel")],
+                    [InlineKeyboardButton("📢 Manage Channels", callback_data="admin_channels")],
                     [InlineKeyboardButton("🔙 Admin Panel", callback_data="admin_panel")]
                 ])
 
@@ -11962,9 +12039,9 @@ async def handle_incoming_text_or_file(
     # or context.user_data was lost.
     if update.message and update.message.text:
         submitted_reference = re.sub(r"\s+", "", update.message.text).upper()
-        # Manual UPI references vary in length; AutoPay's provider-specific
-        # validator runs later, after a matching pending QR has been resolved.
-        looks_like_utr = bool(re.fullmatch(r"[A-Z0-9]{8,35}", submitted_reference))
+        looks_like_utr = bool(re.fullmatch(
+            r"(?:\d{12}|\d{10}|FMPIB[A-Z0-9]{5,})", submitted_reference
+        ))
         current_state = user_search_state.get(user_id)
         if looks_like_utr and current_state is None:
             now_ms = int(time.time() * 1000)
@@ -11975,44 +12052,13 @@ async def handle_incoming_text_or_file(
                 and int(info.get("expires_ms", 0)) > now_ms
             ]
             if len(pending_requests) == 1:
-                request_id = pending_requests[0]
-                pending_info = deposit_requests[request_id]
-                if pending_info.get("mode") == "manual":
-                    user_search_state[user_id] = "waiting_manual_utr"
-                    context.user_data["manual_deposit_request_id"] = request_id
-                else:
-                    user_search_state[user_id] = "waiting_deposit_utr"
-                    context.user_data["deposit_request_id"] = request_id
+                user_search_state[user_id] = "waiting_deposit_utr"
+                context.user_data["deposit_request_id"] = pending_requests[0]
             elif not pending_requests:
-                # Another bot worker may own the cache; refresh once from the
-                # durable store before telling the user that their QR is missing.
-                try:
-                    latest = await db_load_doc(col_deposits, "deposit_requests", {})
-                    if isinstance(latest, dict):
-                        deposit_requests.update(latest)
-                except Exception:
-                    pass
-                pending_requests = [
-                    request_id for request_id, info in deposit_requests.items()
-                    if isinstance(info, dict)
-                    and int(info.get("user_id", 0)) == int(user_id)
-                    and info.get("status") == "pending"
-                    and int(info.get("expires_ms", 0)) > now_ms
-                ]
-                if len(pending_requests) == 1:
-                    request_id = pending_requests[0]
-                    pending_info = deposit_requests[request_id]
-                    if pending_info.get("mode") == "manual":
-                        user_search_state[user_id] = "waiting_manual_utr"
-                        context.user_data["manual_deposit_request_id"] = request_id
-                    else:
-                        user_search_state[user_id] = "waiting_deposit_utr"
-                        context.user_data["deposit_request_id"] = request_id
-                else:
-                    await update.message.reply_text(
-                        fancy("❌ No active payment session. Aapka QR expire ho gaya ho sakta hai; Deposit menu se status refresh karke naya QR banayein.")
-                    )
-                    return
+                await update.message.reply_text(
+                    fancy("❌ No active payment session. Generate a QR and tap Check Payment first.")
+                )
+                return
             else:
                 await update.message.reply_text(
                     fancy("⚠️ Multiple payment QR sessions are active. Tap Check Payment on the QR you paid, then enter its UTR.")
@@ -12098,6 +12144,92 @@ async def handle_incoming_text_or_file(
     if user_id in user_search_state and update.message:
         state = user_search_state.get(user_id)
 
+        if state == "waiting_custom_app_price" and update.message.text:
+            if not is_admin(user_id):
+                user_search_state[user_id] = None
+                context.user_data.pop("temp_custom_app_name", None)
+                await update.message.reply_text("❌ Admin-only action.")
+                return
+            app_name = str(context.user_data.get("temp_custom_app_name", ""))
+            raw_price = update.message.text.strip()
+            if not re.fullmatch(r"\d{1,7}", raw_price):
+                await update.message.reply_text(
+                    f"❌ 0 se {MAX_OTP_COST} tak ka poora number bhejein."
+                )
+                return
+            if app_name not in custom_apps_data:
+                user_search_state[user_id] = None
+                context.user_data.pop("temp_custom_app_name", None)
+                await update.message.reply_text("❌ App ab maujood nahi hai; menu se dobara chunein.")
+                return
+            new_price = int(raw_price)
+            if new_price > MAX_OTP_COST:
+                await update.message.reply_text(
+                    f"❌ Maximum price {MAX_OTP_COST} points hai."
+                )
+                return
+            app_key = app_name
+            old_value = custom_apps_data[app_key]
+            if isinstance(old_value, dict):
+                updated_value = dict(old_value)
+            elif isinstance(old_value, list):
+                updated_value = {"name": app_key, "rules": old_value}
+            else:
+                updated_value = {"name": app_key, "rules": []}
+            updated_value["price"] = new_price
+            custom_apps_data[app_key] = updated_value
+            async with json_lock:
+                saved = await db_save_doc(col_custom_apps, "custom_apps", custom_apps_data)
+            user_search_state[user_id] = None
+            context.user_data.pop("temp_custom_app_name", None)
+            if not saved:
+                custom_apps_data[app_key] = old_value
+                await update.message.reply_text(
+                    "❌ Price save nahi hua; purana price hi rahega."
+                )
+                return
+            await update.message.reply_text(
+                f"✅ <b>{html.escape(app_key)}</b> ka first OTP/session price "
+                f"<code>₹{new_price}</code> set ho gaya.",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
+                    btn_fancy(title_case("Manage Custom Apps")),
+                    callback_data="admin_manage_custom_apps")]]))
+            return
+
+        if state == "waiting_verification_exempt_user_id" and update.message.text:
+            if not is_admin(user_id):
+                user_search_state[user_id] = None
+                await update.message.reply_text("❌ Admin-only action.")
+                return
+            raw_target = (update.message.text or "").strip()
+            if not re.fullmatch(r"\d{1,20}", raw_target) or int(raw_target) <= 0:
+                await update.message.reply_text("❌ Positive numeric Telegram User ID bhejein.")
+                return
+            target_id = int(raw_target)
+            current_ids = [str(uid) for uid in bot_settings.get("verification_exempt_user_ids", [])]
+            if str(target_id) in current_ids:
+                user_search_state[user_id] = None
+                await update.message.reply_text(
+                    f"ℹ️ User <code>{target_id}</code> pehle se verification-exempt hai.", parse_mode="HTML")
+                return
+            current_ids.append(str(target_id))
+            bot_settings["verification_exempt_user_ids"] = list(dict.fromkeys(current_ids))
+            async with json_lock:
+                saved = await db_save_doc(col_settings, "bot_settings", bot_settings)
+            if not saved:
+                bot_settings["verification_exempt_user_ids"] = current_ids[:-1]
+                user_search_state[user_id] = None
+                await update.message.reply_text("❌ Save fail hua; verification exemption add nahi hui.")
+                return
+            user_search_state[user_id] = None
+            await update.message.reply_text(
+                f"✅ User <code>{target_id}</code> verification-exempt kar diya. Ab force-join ke baad direct main menu milega.",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
+                    btn_fancy("Verification Exempt IDs"), callback_data="admin_manage_verification_exempt")]]))
+            return
+
         if state in {
             "processing_deposit_custom_amount", "processing_manual_custom_amount",
         } and update.message.text:
@@ -12125,7 +12257,6 @@ async def handle_incoming_text_or_file(
                     "<code>DD-MM-YYYY</code> bhejein.", parse_mode="HTML")
                 return
             user_search_state[user_id] = None
-            await refresh_payment_state_from_mongodb()
             report = _payment_analytics_message(
                 _payment_analytics_snapshot(), selected_day)
             markup = _payment_analytics_keyboard(selected_day)
@@ -12621,9 +12752,7 @@ async def handle_incoming_text_or_file(
                 [InlineKeyboardButton(btn_fancy(title_case("Format")), callback_data=f"set_type_format_{app_name}"),
                  InlineKeyboardButton(btn_fancy(title_case("Sender Name")), callback_data=f"set_type_sender_{app_name}")],
                 [InlineKeyboardButton(btn_fancy(title_case("Word Match")), callback_data=f"set_type_keyword_{app_name}"),
-                 InlineKeyboardButton(btn_fancy(title_case("OTP Digits")), callback_data=f"set_app_otp_digits_{app_name}")],
-                [InlineKeyboardButton(btn_fancy(title_case("Description")), callback_data=f"set_type_desc_{app_name}")],
-                [InlineKeyboardButton(f"💰 OTP Price · ₹{get_custom_app_otp_cost(app_name)}", callback_data=f"set_app_otp_cost_{app_name}")],
+                 InlineKeyboardButton(btn_fancy(title_case("Description")), callback_data=f"set_type_desc_{app_name}")],
                 [InlineKeyboardButton(btn_fancy(title_case("Cancel")), callback_data="admin_manage_custom_apps")]
             ])
             await update.message.reply_text(
@@ -12632,110 +12761,6 @@ async def handle_incoming_text_or_file(
                 reply_markup=keyboard,
                 parse_mode="HTML"
             )
-            return
-
-        elif state == "waiting_custom_app_otp_cost" and update.message.text:
-            if not is_admin(user_id):
-                user_search_state[user_id] = None
-                context.user_data.pop("temp_custom_app_name", None)
-                await update.message.reply_text("❌ Admin-only setting.")
-                return
-            raw_cost = update.message.text.strip()
-            if not re.fullmatch(r"\d{1,7}", raw_cost):
-                await update.message.reply_text(
-                    f"❌ Whole number 0 se {MAX_OTP_COST} tak bhejein (jaise 2).")
-                return
-            app_cost = int(raw_cost)
-            if app_cost > MAX_OTP_COST:
-                await update.message.reply_text(
-                    f"❌ Maximum per-app OTP price ₹{MAX_OTP_COST} hai.")
-                return
-            app_name = context.user_data.get("temp_custom_app_name", "App")
-            previous_apps = copy.deepcopy(custom_apps_data)
-            app_info = custom_apps_data.get(app_name)
-            if isinstance(app_info, list):
-                app_info = {"name": app_name, "rules": app_info}
-                custom_apps_data[app_name] = app_info
-            elif not isinstance(app_info, dict):
-                app_info = {"name": app_name, "rules": []}
-                custom_apps_data[app_name] = app_info
-            # `price` is the shared custom_apps field used by the attached bot;
-            # keep `otp_cost` in sync for deployments running the earlier build.
-            app_info["price"] = app_cost
-            app_info["otp_cost"] = app_cost
-            async with json_lock:
-                saved = await db_save_doc(
-                    col_custom_apps, "custom_apps", custom_apps_data)
-                if not saved:
-                    custom_apps_data.clear()
-                    custom_apps_data.update(previous_apps)
-            if not saved:
-                await update.message.reply_text(
-                    "❌ Price save nahi hui; purani setting unchanged hai. Dobara try karein.")
-                return
-            user_search_state[user_id] = None
-            context.user_data.pop("temp_custom_app_name", None)
-            await update.message.reply_text(
-                f"✅ <b>{html.escape(str(app_name))}</b> ka App OTP price "
-                f"<b>₹{app_cost} per first OTP/session</b> set ho gaya.",
-                parse_mode="HTML",
-                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
-                    btn_fancy(title_case("Manage Custom Apps")),
-                    callback_data="admin_manage_custom_apps")]]))
-            return
-
-        elif state == "waiting_custom_app_otp_length" and update.message.text:
-            raw_length = update.message.text.strip()
-            if not re.fullmatch(r"\d{1,2}", raw_length):
-                await update.message.reply_text(
-                    "❌ 4 se 10 ke beech exact digit count bhejein (jaise 6).")
-                return
-            otp_length = int(raw_length)
-            if not 4 <= otp_length <= 10:
-                await update.message.reply_text(
-                    "❌ OTP length 4 se 10 digits ke beech honi chahiye.")
-                return
-
-            app_name = context.user_data.get("temp_custom_app_name", "App")
-            previous_apps = copy.deepcopy(custom_apps_data)
-            app_info = custom_apps_data.get(app_name)
-            if isinstance(app_info, list):
-                app_info = {"name": app_name, "rules": app_info}
-                custom_apps_data[app_name] = app_info
-            elif not isinstance(app_info, dict):
-                app_info = {"name": app_name, "rules": []}
-                custom_apps_data[app_name] = app_info
-            app_info["otp_length"] = otp_length
-            async with json_lock:
-                saved = await db_save_doc(
-                    col_custom_apps, "custom_apps", custom_apps_data)
-                if not saved:
-                    custom_apps_data.clear()
-                    custom_apps_data.update(previous_apps)
-            if not saved:
-                await update.message.reply_text(
-                    "❌ Setting database mein save nahi hui; purani setting unchanged hai. Dobara try karein.")
-                return
-
-            user_search_state[user_id] = None
-            context.user_data.pop("temp_custom_app_name", None)
-
-            success_markup = InlineKeyboardMarkup([
-                [InlineKeyboardButton(
-                    btn_fancy(title_case("Set OTP Digits Again")),
-                    callback_data=f"set_app_otp_digits_{app_name}")],
-                [InlineKeyboardButton(
-                    btn_fancy(title_case("Manage Custom Apps")),
-                    callback_data="admin_manage_custom_apps")],
-                [InlineKeyboardButton(
-                    btn_fancy(title_case("Admin Panel")),
-                    callback_data="admin_panel")],
-            ])
-            await update.message.reply_text(
-                f"✅ <b>{html.escape(str(app_name))}</b> ke OTP ke liye "
-                f"<b>{otp_length}-digit</b> code matching set ho gayi.\n\n"
-                "Is length ka code ya app ka configured keyword match hone par SMS notify hoga.",
-                reply_markup=success_markup, parse_mode="HTML")
             return
 
         elif state == "waiting_custom_app_desc" and update.message.text:
@@ -12885,7 +12910,7 @@ async def handle_incoming_text_or_file(
             previous_info = copy.deepcopy(info)
             info["utr"] = utr
             info["utr_submitted_at"] = time.time()
-            if not await _persist_deposit_request_patch(request_id, info):
+            if not await db_save_doc(col_deposits, "deposit_requests", deposit_requests):
                 info.clear()
                 info.update(previous_info)
                 await update.message.reply_text(
@@ -12916,7 +12941,7 @@ async def handle_incoming_text_or_file(
             info["screenshot_file_id"] = update.message.photo[-1].file_id
             info["screenshot_submitted_at"] = time.time()
             info["status"] = "awaiting_approval"
-            if not await _persist_deposit_request_patch(request_id, info):
+            if not await db_save_doc(col_deposits, "deposit_requests", deposit_requests):
                 info.clear()
                 info.update(previous_info)
                 await update.message.reply_text(
@@ -12943,36 +12968,10 @@ async def handle_incoming_text_or_file(
             request_id = context.user_data.get("deposit_request_id")
             info = deposit_requests.get(request_id) if request_id else None
             if not info or int(info.get("user_id", 0)) != int(user_id):
-                # State/context can be lost on restart or when a QR was created
-                # by another worker. Resolve the user's one live automatic QR.
-                now_ms = int(time.time() * 1000)
-                matches = [(rid, item) for rid, item in deposit_requests.items()
-                           if isinstance(item, dict)
-                           and int(item.get("user_id", 0)) == int(user_id)
-                           and item.get("mode") != "manual"
-                           and item.get("status") == "pending"
-                           and int(item.get("expires_ms", 0)) > now_ms]
-                if not matches:
-                    try:
-                        latest = await db_load_doc(col_deposits, "deposit_requests", {})
-                        if isinstance(latest, dict):
-                            deposit_requests.update(latest)
-                    except Exception:
-                        pass
-                    matches = [(rid, item) for rid, item in deposit_requests.items()
-                               if isinstance(item, dict)
-                               and int(item.get("user_id", 0)) == int(user_id)
-                               and item.get("mode") != "manual"
-                               and item.get("status") == "pending"
-                               and int(item.get("expires_ms", 0)) > now_ms]
-                if len(matches) == 1:
-                    request_id, info = matches[0]
-                    context.user_data["deposit_request_id"] = request_id
-                else:
-                    user_search_state[user_id] = None
-                    context.user_data.pop("deposit_request_id", None)
-                    await update.message.reply_text(fancy("❌ Active payment session nahi mila. QR expire hua ho sakta hai; naya QR generate karein."))
-                    return
+                user_search_state[user_id] = None
+                context.user_data.pop("deposit_request_id", None)
+                await update.message.reply_text(fancy("❌ Active payment session nahi mila. Naya QR generate karein."))
+                return
             if info.get("status") == "paid":
                 user_search_state[user_id] = None
                 context.user_data.pop("deposit_request_id", None)
@@ -12997,9 +12996,6 @@ async def handle_incoming_text_or_file(
                 await update.message.reply_text(fancy("⏳ Verification chal rahi hai. Kuch seconds baad dobara try karein."))
                 return
             info["last_manual_check"] = time.time()
-            info["recovery_utr"] = utr
-            if not await _persist_deposit_request_patch(request_id, info):
-                logger.warning("Could not persist recovery UTR for request %s", request_id)
             status_message = await update.message.reply_text(fancy("🔎 Provider se UTR aur QR amount verify kar raha hoon..."))
             try:
                 payment = await _nobelots_verify_payment(info, utr)
@@ -13110,9 +13106,7 @@ async def handle_incoming_text_or_file(
                     await update.message.reply_text(
                         fancy(f"❌ Amount ₹{minimum:,} se ₹{MAX_DEPOSIT_AMOUNT:,} ke beech hona chahiye."))
                     return
-                await process_custom_deposit_amount(
-                    update, context, amt, manual=True,
-                    manual_upi_slot=int(context.user_data.get("manual_upi_slot", 1)))
+                await process_custom_deposit_amount(update, context, amt, manual=True)
             except ValueError:
                 await update.message.reply_text(fancy("❌ Valid amount bhejein:"))
             return
@@ -13176,36 +13170,17 @@ async def handle_incoming_text_or_file(
             )
             return
 
-        elif state in {"waiting_set_manual_upi", "waiting_set_manual_upi_2"} and update.message.text:
+        elif state == "waiting_set_manual_upi" and update.message.text:
             new_upi = update.message.text.strip()
             if not re.fullmatch(r"[A-Za-z0-9.\-_]{2,256}@[A-Za-z0-9.\-_]{2,64}", new_upi):
                 await update.message.reply_text(fancy("❌ Valid Manual UPI ID bhejein, jaise name@upi:"))
                 return
-            slot = 2 if state == "waiting_set_manual_upi_2" else 1
-            setting_key = f"manual_upi_id_{slot}"
-            old_value = upi_settings.get(setting_key)
-            old_legacy_value = upi_settings.get("manual_upi_id")
-            upi_settings[setting_key] = new_upi
-            if slot == 1:
-                upi_settings["manual_upi_id"] = new_upi
+            upi_settings["manual_upi_id"] = new_upi
             async with json_lock:
-                saved = await db_save_doc(col_upi, "upi_settings", upi_settings)
-            if not saved:
-                if old_value is None:
-                    upi_settings.pop(setting_key, None)
-                else:
-                    upi_settings[setting_key] = old_value
-                if slot == 1:
-                    if old_legacy_value is None:
-                        upi_settings.pop("manual_upi_id", None)
-                    else:
-                        upi_settings["manual_upi_id"] = old_legacy_value
-                user_search_state[user_id] = None
-                await update.message.reply_text("❌ Manual UPI save nahi hui; purani value unchanged hai.")
-                return
+                await db_save_doc(col_upi, "upi_settings", upi_settings)
             user_search_state[user_id] = None
             await update.message.reply_text(
-                f"✅ <b>Manual UPI {slot} updated</b>\n\n💳 <code>{html.escape(new_upi)}</code>",
+                f"✅ <b>Manual UPI updated</b>\n\n💳 <code>{html.escape(new_upi)}</code>",
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(btn_fancy("Admin Panel"), callback_data="admin_panel")]]),
                 parse_mode="HTML")
             return
@@ -13241,6 +13216,19 @@ async def handle_incoming_text_or_file(
             return
 
         elif state == "waiting_claim_gift_code" and update.message.text:
+            if not is_user_verified(user_id):
+                user_search_state[user_id] = None
+                if is_verification_failed(user_id):
+                    await update.message.reply_text(
+                        '<tg-emoji emoji-id="6224185666704511761">❌</tg-emoji> '
+                        '<b>You Are Unable To Claim Gift Code</b>\n\n'
+                        '<tg-emoji emoji-id="5116151848855667552">🚫</tg-emoji> '
+                        '<b>Same Device Detected</b>', parse_mode="HTML")
+                else:
+                    pending_text, pending_markup = build_verification_prompt()
+                    await update.message.reply_text(
+                        pending_text, parse_mode="HTML", reply_markup=pending_markup)
+                return
             code = update.message.text.strip().upper()
             user_search_state[user_id] = None
 
@@ -13386,6 +13374,7 @@ async def handle_incoming_text_or_file(
             context.user_data.pop("temp_grp_id", None)
 
             success_markup = InlineKeyboardMarkup([
+                [InlineKeyboardButton(btn_fancy(title_case("Manage Groups")), callback_data="admin_manage_groups")],
                 [InlineKeyboardButton(btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")]
             ])
             await update.message.reply_text(
@@ -13847,34 +13836,6 @@ async def handle_incoming_text_or_file(
                     report_text, parse_mode="HTML", reply_markup=scan_markup
                 )
                 return
-            elif state == "waiting_admin_grant_access_user" and update.message.text:
-                raw_target = update.message.text.strip()
-                try:
-                    target_uid = int(raw_target)
-                    if not 1 <= target_uid <= 10**18:
-                        raise ValueError
-                except ValueError:
-                    await update.message.reply_text(
-                        "❌ Valid positive Telegram User ID bhejein.")
-                    return
-
-                result = await admin_grant_access_bot_authorization(target_uid, user_id)
-                if not result.get("ok"):
-                    user_search_state[user_id] = None
-                    context.user_data.pop("admin_grant_access_target", None)
-                    await update.message.reply_text(
-                        "❌ Access authorization save nahi ho saki. MongoDB/logs check karein.")
-                    return
-
-                user_search_state[user_id] = None
-                context.user_data.pop("admin_grant_access_target", None)
-                await update.message.reply_text(
-                    f"✅ User <code>{target_uid}</code> ko Access Bot purchase ke bina use karne ki permission de di gayi hai.",
-                    parse_mode="HTML",
-                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
-                        btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")]]),
-                )
-                return
             elif state in {
                 "waiting_admin_add_access_time_user", "waiting_admin_reduce_access_time_user",
             } and update.message.text:
@@ -14319,6 +14280,41 @@ async def handle_incoming_text_or_file(
             pass
         return
 
+    # Protect text-driven paid flows with the same bounded membership checker.
+    if is_admin(user_id):
+        markup, is_fully_joined = InlineKeyboardMarkup([]), True
+    else:
+        try:
+            markup, is_fully_joined = await asyncio.wait_for(
+                get_dynamic_force_join_markup(context.bot, user_id),
+                timeout=FORCE_JOIN_BATCH_TIMEOUT_SECONDS + 1.0,
+            )
+        except Exception as exc:
+            logger.warning("Membership text check failed for user %s (%s)",
+                           user_id, type(exc).__name__)
+            markup = InlineKeyboardMarkup([[
+                InlineKeyboardButton(
+                    btn_fancy(title_case("Check Join Status")),
+                    callback_data="check_join_status")]])
+            is_fully_joined = None
+    if is_fully_joined is not True:
+        if is_fully_joined is None:
+            text_err = (
+                "⚠️ <b>" + fancy("Membership verify nahi ho saka; dobara Check Join Status dabayein.") + "</b>"
+            )
+        else:
+            text_err = (
+                "➡️ <b>" + fancy("Must Join All Channels & Groups !") + "</b>\n\n"
+                "➡️ <b>" + fancy("Pehle Sabhi Channels Aur Groups Join Karein") + " 👇</b>"
+            )
+        try:
+            await update.message.reply_text(text_err, reply_markup=markup, parse_mode="HTML")
+        except Forbidden:
+            pass
+        except Exception:
+            pass
+        return
+
     state = user_search_state.get(user_id)
     if state in {"waiting_support_deposit_evidence", "waiting_support_deposit_text",
                   "waiting_support_refer_screenshot", "waiting_support_refer_text",
@@ -14541,41 +14537,54 @@ async def search_and_connect_device(
         return
     user_full_names[user_id] = update.effective_user.first_name
 
+    # Search is public now; do not re-apply the legacy force-join gate here.
+    markup, is_fully_joined = InlineKeyboardMarkup([]), True
+    if is_fully_joined is not True:
+        if is_fully_joined is None:
+            text_err = "⚠️ <b>" + fancy(
+                "Membership verify nahi ho saka; kuch seconds baad dobara try karein.") + "</b>"
+        else:
+            text_err = (
+                "<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> <b>" +
+                fancy("Must Join All Channels & Groups !") + "</b>\n\n"
+                "<tg-emoji emoji-id=\"6242226535097438968\">➡️</tg-emoji> <b>" +
+                fancy("Pehle Sabhi Channels Aur Groups Join Karein") +
+                " <tg-emoji emoji-id=\"6242358532327347450\">👇</tg-emoji></b>"
+            )
+        try:
+            await reply_target.reply_text(text_err, reply_markup=markup, parse_mode="HTML")
+        except Exception:
+            pass
+        return
+
+    current_bal = get_user_balance(user_id)
+    if not can_use_paid_service(user_id):
+        lock_text, lock_markup = build_access_locked_prompt()
+        try:
+            await reply_target.reply_text(
+                lock_text, reply_markup=lock_markup, parse_mode="HTML")
+        except Exception:
+            pass
+        return
+
     query_str = query_str.strip()
     if not query_str:
         await reply_target.reply_text(
             "Kripya search karne ke liye number ya device ID bhejein.")
         return
-    query_digits = _search_number_digits(query_str)
-    exact_number_query = bool(
-        query_digits and len(query_digits) == 10
-        and not any(char.isalpha() for char in query_str)
-    )
-    try:
-        await reply_target.reply_text("🔎 Number search ho rahi hai, please wait...")
-    except Exception:
-        pass
     found_item = None
     real_sim_found = "Not Found"
     matched_srv_name = "Server 1"
-    if exact_number_query:
-        # Exact number searches can reconnect an already-synced number. Avoid
-        # loading the user's complete sync/OTP history before matching it.
-        seen_for_user = set()
-        used_otp_numbers = set()
-    else:
-        seen_for_user, used_otp_numbers = await asyncio.gather(
-            get_user_seen_devices(user_id),
-            get_user_used_otp_numbers(user_id),
-        )
-    unavailable_numbers = seen_for_user | used_otp_numbers
+    seen_for_user = user_seen_devices.setdefault(user_id, set())
     all_pools = {
-        # Match first, then report a per-user duplicate below. Filtering here
-        # made an existing number look like a global "not found" result.
         srv: [item for item in searchable_device_pool(srv)
               if exact_source_clean_number(item.get("sim"))]
         for srv in cached_servers_pool
     }
+    if all_pools and not any(
+            item.get("key") not in seen_for_user
+            for pool in all_pools.values() for item in pool):
+        seen_for_user.clear()
     best_match_rank: Optional[int] = None
     for srv_name, pool in all_pools.items():
         for idx, item in enumerate(pool):
@@ -14618,15 +14627,6 @@ async def search_and_connect_device(
             logger.warning("Watched-number search fallback failed (%s)", type(exc).__name__)
 
     if found_item:
-        number = exact_source_clean_number(found_item.get("sim"))
-        reconnect_existing_number = bool(
-            number and query_digits and query_digits == number
-            and not any(char.isalpha() for char in query_str)
-        )
-        if not number or (number in unavailable_numbers and not reconnect_existing_number):
-            await reply_target.reply_text(
-                "Yeh number aap pehle sync kar chuke hain; koi naya number select karein.")
-            return
         try:
             live_latency = await check_device_ping(
                 await get_firebase_scan_session(),
@@ -14637,11 +14637,7 @@ async def search_and_connect_device(
             await reply_target.reply_text(
                 "Yeh number abhi offline hai. Online number ke liye dobara try karein.")
             return
-        if (not reconnect_existing_number
-                and not await mark_user_device_seen(user_id, found_item)):
-            await reply_target.reply_text(
-                "Yeh number pehle hi sync ho chuka hai; koi naya number select karein.")
-            return
+        user_seen_devices.setdefault(user_id, set()).add(found_item["key"])
         session_started_ms = time.time() * 1000
         otp_cache_key = f"{user_id}_{found_item['key']}"
         user_active_number.pop(user_id, None)
@@ -14707,10 +14703,9 @@ async def search_and_connect_device(
             )
             return
         search_cost = get_search_cost()
-        if search_cost > 0:
+        if search_cost > 0 and not (is_free_mode_active() or has_referral_time_access(user_id)):
             if not await deduct_user_balance_async(
-                    user_id, search_cost, require_sufficient_balance=True,
-                    force_charge=True):
+                    user_id, search_cost, require_sufficient_balance=True):
                 authoritative_balance = await _refresh_one_user_balance_cache(user_id)
                 if authoritative_balance is not None and authoritative_balance < search_cost:
                     await reply_target.reply_text(
@@ -14721,13 +14716,12 @@ async def search_and_connect_device(
                 return
             await _refresh_one_user_balance_cache(user_id)
         active_copy = dict(found_item)
-        active_copy["_session_token"] = str(uuid.uuid4())
         active_copy["daily_sms_limit_exceeded_today"] = limit_exceeded_today
         active_copy["daily_sms_limit_date"] = today_ist if limit_exceeded_today else None
         active_copy["daily_sms_limit_message_ms"] = limit_message_ms
         user_active_number[user_id] = active_copy
         user_active_server_name[user_id] = matched_srv_name
-        user_session_expiry[user_id] = time.time() + SINGLE_SESSION_SECONDS
+        user_session_expiry[user_id] = time.time() + 600
         user_initial_msg_count.pop(user_id, None)
         user_current_screen[user_id] = "dashboard"
 
@@ -14735,12 +14729,14 @@ async def search_and_connect_device(
         is_grid_mode = user_selection_mode.get(user_id) == "grid"
         g_page = user_grid_page.get(user_id, 0)
 
-        if custom_app_name:
+        if custom_app_name == YONO_SERVICE_SESSION:
+            back_cb = "server_menu"
+        elif custom_app_name:
             back_cb = "apps_otp_menu"
         else:
             back_cb = f"grid_page_{matched_srv_name}_{g_page}" if is_grid_mode else f"select_srv_{matched_srv_name}"
 
-        if custom_app_name:
+        if custom_app_name and custom_app_name != YONO_SERVICE_SESSION:
             keyboard = [
                 [InlineKeyboardButton(btn_fancy(title_case("Report Number — OTP Not Working")), callback_data="report_number")],
                 [InlineKeyboardButton(btn_fancy(title_case("Back")), callback_data=back_cb)],
@@ -14767,7 +14763,9 @@ async def search_and_connect_device(
         srv_display = matched_srv_name
         limit_suffix = ""
 
-        service_line = f"<b>{fancy('Service:')}</b> <code>{custom_app_name}</code>\n" if custom_app_name else ""
+        service_display_name = YONO_SERVICE_NAME if custom_app_name == YONO_SERVICE_SESSION else custom_app_name
+        service_line = (f'<tg-emoji emoji-id="6260359487589192449">➡️</tg-emoji> <b>{fancy("Service:")}</b> <code>{service_display_name}</code>\n' if custom_app_name else "")
+        displayed_otp_cost = get_service_otp_cost(custom_app_name)
 
         text_content = (
             "┏━━━━━━━━━━━━━━━━━━━━┓\n"
@@ -14784,7 +14782,7 @@ async def search_and_connect_device(
             f"<tg-emoji emoji-id=\"6260359487589192449\">➡️</tg-emoji> <b>{fancy('Battery:')}</b> <code>{battery_lvl}</code>\n"
             "━━━━━━━━━━━━━━━━━━━━━━ \n"
             f"<tg-emoji emoji-id=\"5386367538735104399\">⌛</tg-emoji> <b>{fancy('Time Remaining:')}</b> {rem_time}\n"
-            f"<tg-emoji emoji-id=\"6262491371915973196\">🚨</tg-emoji> <b>{fancy('Your Balance:')}</b> {updated_bal} (First OTP/session: -{get_otp_cost()}) "
+            f"<tg-emoji emoji-id=\"6262491371915973196\">🚨</tg-emoji> <b>{fancy('Your Balance:')}</b> {updated_bal} (First OTP/session: -{displayed_otp_cost}) "
             "━━━━━━━━━━━━━━━━━━━━━━"
         )
         try:
@@ -14812,27 +14810,14 @@ async def background_sms_checker(
     context: ContextTypes.DEFAULT_TYPE,
     only_user_id: Optional[int] = None,
 ) -> None:
-    priority_overlap = only_user_id is not None and sms_checker_lock.locked()
-    if sms_checker_lock.locked() and not priority_overlap:
+    if sms_checker_lock.locked():
         metrics_telemetry["sms_poller_skipped_cycles"] += 1
-        logger.warning(
-            "OTP poll cycle skipped because another cycle holds sms_checker_lock: "
-            "only_user_id=%r skipped_cycles=%s",
-            only_user_id, metrics_telemetry["sms_poller_skipped_cycles"])
         return
-    # User-scoped polls are latency-sensitive. If the regular pool poll is
-    # already in progress, do not queue the user behind every other session;
-    # read just that user's feed immediately. Durable claim and DM delivery
-    # keys make an overlapping snapshot safe and idempotent.
-    poll_lock = _NoopAsyncLock() if priority_overlap else sms_checker_lock
-    async with poll_lock:
+    async with sms_checker_lock:
         current_time = time.time()
         metrics_telemetry["sms_poller_last_cycle_started_at"] = time.strftime(
             "%Y-%m-%d %H:%M:%S", time.localtime())
         session = await get_http_session()
-        # Recover interrupted DMs out of band. Never make the live Firebase
-        # poll wait for a backlog of old Telegram retries.
-        schedule_pending_otp_recovery(context)
         poll_cycle_candidate_cache: Dict[str, Any] = {}
         poll_cycle_feed_tasks: Dict[str, asyncio.Task] = {}
 
@@ -14901,11 +14886,11 @@ async def background_sms_checker(
                 log_sms_skip_once(
                     session_log_key, "feed", "firebase_response_not_a_message_object")
                 return
-            logger.info(
-                "OTP node snapshot received: user=%s device=%s url=%s rows=%s "
-                "only_user_id=%r",
-                user_id, str(num_key)[:64], str(url)[:180], len(msgs),
-                only_user_id)
+            # Cache the verified latest quota warning on the active session.
+            # The one-second dashboard ticker consumes this snapshot instead
+            # of making its own Firebase request and stalling the live timer.
+            active_obj["daily_sms_limit_message_ms"] = (
+                latest_verified_sms_limit_timestamp_ms(msgs))
             if is_blocked_phone_number(active_obj.get("sim")):
                 log_sms_skip_once(
                     session_log_key, "session", "phone_number_blocked_by_admin")
@@ -14913,39 +14898,11 @@ async def background_sms_checker(
             cache_key = f"{user_id}_{num_key}"
             pending_sms = next_pending_session_message(
                 msgs, cache_key, prepared_cache=poll_cycle_candidate_cache)
-            # The candidate pass also finds the newest verified quota warning,
-            # avoiding a second traversal of the full feed for this session.
-            prepared_snapshot = poll_cycle_candidate_cache.get(cache_key)
-            active_obj["daily_sms_limit_message_ms"] = (
-                prepared_snapshot[2] if prepared_snapshot is not None else None)
             if pending_sms:
                 latest_key, latest_val = pending_sms
                 latest_token = f"{latest_key}:{otp_message_fingerprint(latest_val)}"
                 if latest_token not in otp_processed_message_keys.get(cache_key, set()):
                         text_body = firebase_message_text(latest_val)
-                        if is_sms_keyword_ignored(text_body):
-                            # An explicitly configured ignore keyword is a hard
-                            # deny: no DM, no OTP charge, and no repeated poll
-                            # retry. This check must precede first-message
-                            # billing so ignored traffic cannot consume points.
-                            otp_processed_message_keys.setdefault(cache_key, set()).add(
-                                latest_token)
-                            last_seen_msg_id[cache_key] = latest_token
-                            log_sms_skip_once(
-                                cache_key, latest_key,
-                                "ignored_sms_keyword", latest_val)
-                            logger.info(
-                                "SMS ignored by configured keyword: user=%s "
-                                "device=%s firebase_key=%s body=%r reason="
-                                "ignored_sms_keyword",
-                                user_id, str(num_key)[:64],
-                                str(latest_key)[:160], text_body[:240])
-                            return
-
-                        # Do not charge before classifying/delivering an OTP.
-                        # The OTP event is charged below only after Telegram
-                        # confirms its DM. The non-OTP first-row rule remains
-                        # handled in the explicit no-OTP branch below.
                         sender = firebase_message_sender(latest_val)
                         custom_app_name = user_custom_app_session.get(user_id)
 
@@ -14956,28 +14913,32 @@ async def background_sms_checker(
                         matched = False
                         keyword_match_without_otp = False
 
-                        if custom_app_name:
+                        if custom_app_name == YONO_SERVICE_SESSION:
+                            if matches_any_custom_app_keyword(text_body):
+                                otp_processed_message_keys.setdefault(cache_key, set()).add(
+                                    latest_token)
+                                last_seen_msg_id[cache_key] = latest_token
+                                log_sms_skip_once(
+                                    cache_key, latest_key,
+                                    "yono_service_excluded_custom_app_keyword")
+                                return
+                            extracted_otp = extract_otp_from_message(text_body)
+                            if extracted_otp:
+                                matched = True
+                                service_name = YONO_SERVICE_NAME
+                        elif custom_app_name:
                             app_info = custom_apps_data.get(custom_app_name)
                             if isinstance(app_info, dict):
                                 app_entries = app_info.get("rules", [])
-                                app_otp_length = app_info.get("otp_length")
                             elif isinstance(app_info, list):
                                 app_entries = app_info
-                                app_otp_length = None
                             else:
                                 app_entries = []
-                                app_otp_length = None
-
-                            # The app-level length constrains code extraction,
-                            # but must not authorize a notification on its own.
-                            if app_otp_length is not None:
-                                extracted_otp = extract_otp_with_exact_digit_count(
-                                    text_body, app_otp_length)
 
                             for entry in app_entries:
                                 rule_otp = match_custom_app_rule_otp(
                                     entry, sender, text_body)
-                                if rule_otp and not extracted_otp:
+                                if rule_otp:
                                     extracted_otp = rule_otp
                                     matched = True
                                     break
@@ -14993,43 +14954,39 @@ async def background_sms_checker(
                                     keyword_match_without_otp = True
                                     matched = True
 
-                            if not matched:
-                                # App sessions are rule-gated. Do not let the
-                                # generic parser turn an unrelated SMS/code
-                                # into an App OTP when no configured rule hit.
-                                logger.warning(
-                                    "Custom App SMS ignored: no configured rule matched; "
-                                    "user=%s app=%s device=%s firebase_key=%s body=%r",
-                                    user_id, str(custom_app_name)[:80],
-                                    str(num_key)[:64],
-                                    str(latest_key)[:160], text_body[:240])
-                                otp_processed_message_keys.setdefault(
-                                    cache_key, set()).add(latest_token)
+                            if matched:
+                                service_name = custom_app_name
+                            else:
+                                # A custom-app session is rule-scoped: an OTP
+                                # that does not match its configured keyword,
+                                # sender, or format must never be delivered by
+                                # the generic OTP parser.
+                                otp_processed_message_keys.setdefault(cache_key, set()).add(
+                                    latest_token)
                                 last_seen_msg_id[cache_key] = latest_token
                                 log_sms_skip_once(
                                     cache_key, latest_key,
-                                    "custom_app_rule_no_match", latest_val)
+                                    f"custom_app_rule_no_match:{custom_app_name}")
                                 return
-                            service_name = custom_app_name
                         else:
                             extracted_otp = extract_otp_from_message(text_body)
 
-                        # If an app-specific rule did not extract the code,
-                        # reuse the local generic parser once. This prevents
-                        # App OTP notifications from showing a blank code and
-                        # avoids the previous duplicate parser call. No
-                        # network/database work is added to the hot path.
-                        if not extracted_otp:
-                            generic_extracted_otp = extract_otp_from_message(text_body)
-                            if generic_extracted_otp:
-                                extracted_otp = generic_extracted_otp
-                                logger.info(
-                                    "OTP extracted by generic fallback parser: "
-                                    "user=%s device=%s firebase_key=%s otp_length=%s",
-                                    user_id, str(num_key)[:64],
-                                    str(latest_key)[:160], len(extracted_otp))
+                        # The admin ignored-SMS list is an explicit hard deny:
+                        # matching messages get no DM, no alert, and no OTP
+                        # points charge even when the body also contains a code.
+                        if is_sms_keyword_ignored(text_body):
+                            otp_processed_message_keys.setdefault(cache_key, set()).add(
+                                latest_token)
+                            last_seen_msg_id[cache_key] = latest_token
+                            log_sms_skip_once(
+                                cache_key, latest_key,
+                                "matched_admin_ignored_sms_keyword")
+                            return
 
-                        if extracted_otp:
+                        otp_detected = bool(
+                            extracted_otp or message_has_otp_code(text_body))
+
+                        if message_has_otp_code(text_body):
                             active_obj["last_otp_ms"] = (
                                 _parse_sms_timestamp_ms(
                                     latest_val.get("dateTime") or latest_val.get("date")
@@ -15042,39 +14999,48 @@ async def background_sms_checker(
                                 or active_obj.get("last_seen", "N/A")
                             )
 
-                        if not extracted_otp and not keyword_match_without_otp:
-                            # This OTP-only session ignores generic SMS rows.
-                            # They must not consume the first-OTP charge; the
-                            # charge happens only after a matching OTP/App
-                            # notification is confirmed delivered below.
+                        if not extracted_otp:
+                            if keyword_match_without_otp and custom_app_name:
+                                # Keyword-only App OTP notifications are plain
+                                # SMS delivery: no OTP charge and, importantly,
+                                # no new number claim/allocation.
+                                notified = await deliver_session_sms_notification(
+                                    context, user_id, active_obj, latest_key,
+                                    latest_val, service_name=service_name,
+                                    dm_only=True, premium=True)
+                                if not notified:
+                                    logger.warning(
+                                        "App keyword notification pending for user %s/device %s/message %s; cursor held for retry",
+                                        user_id, str(num_key)[:32], str(latest_key)[:32])
+                                    return
+                                otp_processed_message_keys.setdefault(cache_key, set()).add(
+                                    latest_token)
+                                last_seen_msg_id[cache_key] = latest_token
+                                logger.info(
+                                    "Custom App keyword SMS notified without OTP/claim for user %s/device %s/message %s",
+                                    user_id, str(num_key)[:32], str(latest_key)[:32])
+                                return
+
+                            # Only messages containing an OTP are user-visible
+                            # notifications outside the keyword-only App OTP
+                            # exception above. Advance the cursor for ordinary SMS.
                             otp_processed_message_keys.setdefault(cache_key, set()).add(
                                 latest_token)
                             last_seen_msg_id[cache_key] = latest_token
-                            log_sms_skip_once(
-                                cache_key, latest_key,
-                                "non_otp_sms_no_4_to_10_digit_code", latest_val)
                             logger.info(
-                                "SMS skipped because OTP-only delivery is enabled: "
-                                "user=%s device=%s firebase_key=%s body=%r reason="
-                                "no_4_to_10_digit_code",
-                                user_id, str(num_key)[:64],
-                                str(latest_key)[:160], text_body[:240])
+                                "Non-OTP SMS skipped for user %s/device %s/message %s",
+                                user_id, str(num_key)[:32], str(latest_key)[:32])
                             return
-
-                        claim_session_key = (
-                            f"{user_id}:{str(url).rstrip('/')}:{num_key}:"
-                            f"{otp_session_started_ms.get(cache_key, current_time)}")
-                        session_charge_event_key = (
-                            f"otp-first-in-session:{claim_session_key}")
 
                         # First OTP delivery is allowed only when the session has
                         # funds (or an explicit free/time entitlement). Once the
                         # first OTP is charged, later OTPs in the same session
                         # remain deliverable even if the balance reaches zero.
+                        session_otp_cost = get_service_otp_cost(custom_app_name)
                         if (cache_key not in session_otp_deducted_keys
                                 and not is_free_mode_active()
                                 and not has_referral_time_access(user_id)
-                                and get_user_balance(user_id) < get_user_otp_cost(user_id)):
+                                and get_user_balance(user_id) < session_otp_cost):
                             if user_id not in zero_balance_notified_users:
                                 zero_balance_notified_users.add(user_id)
                                 try:
@@ -15086,131 +15052,77 @@ async def background_sms_checker(
                                     logger.warning(
                                         "Could not send access lock for user %s (%s)",
                                         user_id, type(lock_exc).__name__)
-                            notified = await deliver_session_sms_notification(
-                                context, user_id, active_obj, latest_key,
-                                latest_val, service_name=service_name,
-                                dm_only=True, premium=True)
-                            if not notified:
-                                log_sms_skip_once(
-                                    cache_key, latest_key,
-                                    "dm_delivery_failed_insufficient_balance_fallback",
-                                    latest_val)
-                                return
-                            if not await charge_first_session_otp_after_delivery(
-                                    context, user_id, cache_key,
-                                    session_charge_event_key, active_obj,
-                                    latest_key):
-                                return
-                            otp_processed_message_keys.setdefault(cache_key, set()).add(
-                                latest_token)
+                            otp_processed_message_keys.setdefault(cache_key, set()).add(latest_token)
                             last_seen_msg_id[cache_key] = latest_token
-                            logger.info(
-                                "Fallback SMS delivered and session charge settled: "
-                                "user=%s device=%s firebase_key=%s",
-                                user_id, str(num_key)[:64], str(latest_key)[:160])
+                            log_sms_skip_once(
+                                cache_key, latest_key, "insufficient_balance_access_locked")
                             return
 
                         otp_deduct_key = f"{user_id}_{num_key}"
                         claim_event_key = (
                             f"{user_id}:{num_key}:{latest_key}:"
                             f"{otp_message_fingerprint(latest_val)}")
-                        global_claim_allowed, new_global_claim = (
-                            await claim_global_otp_number(
-                                user_id, str(active_obj.get("sim", "")),
-                                claim_session_key, claim_event_key))
-                        if not global_claim_allowed:
-                            # A global lock prevents duplicate allocation and
-                            # billing; it must never hide an SMS already
-                            # arriving on this user's active node session.
-                            notified = await deliver_session_sms_notification(
-                                context, user_id, active_obj, latest_key,
-                                latest_val, service_name=service_name,
-                                dm_only=True, premium=True)
-                            if not notified:
-                                log_sms_skip_once(
-                                    cache_key, latest_key,
-                                    "dm_delivery_failed_global_lock_fallback",
-                                    latest_val)
-                                return
-                            if not await charge_first_session_otp_after_delivery(
-                                    context, user_id, cache_key,
-                                    session_charge_event_key, active_obj,
-                                    latest_key):
-                                return
-                            otp_processed_message_keys.setdefault(cache_key, set()).add(
-                                latest_token)
-                            last_seen_msg_id[cache_key] = latest_token
-                            logger.warning(
-                                "OTP delivered despite existing global claim; "
-                                "session charge settled: user=%s device=%s "
-                                "firebase_key=%s",
-                                user_id, str(num_key)[:64], str(latest_key)[:160])
-                            return
-                        try:
-                            claim_allowed, new_number_claim = await claim_user_otp_number(
-                                user_id, str(active_obj.get("sim", "")), claim_event_key,
-                                str(latest_val.get("dateTime") or latest_val.get("date") or time.time()),
-                                claim_session_key, cache_key)
-                        except Exception:
-                            if new_global_claim:
-                                await release_global_otp_number_claim(
-                                    user_id, str(active_obj.get("sim", "")),
-                                    claim_session_key, claim_event_key)
-                            raise
+                        claim_session_key = (
+                            f"{user_id}:{str(url).rstrip('/')}:{num_key}:"
+                            f"{otp_session_started_ms.get(cache_key, current_time)}")
+                        claim_allowed, new_number_claim = await claim_user_otp_number(
+                            user_id, str(active_obj.get("sim", "")), claim_event_key,
+                            str(latest_val.get("dateTime") or latest_val.get("date") or time.time()),
+                            claim_session_key, cache_key)
                         if not claim_allowed:
                             # Number reuse must not cause a new SMS to disappear.
                             # Keep duplicate-number billing suppressed, but still
                             # deliver the actual incoming SMS to this active session.
                             notified = await deliver_session_sms_notification(
                                 context, user_id, active_obj, latest_key,
-                                latest_val, service_name=service_name)
+                                latest_val, service_name=service_name,
+                                premium=True)
                             if not notified:
                                 logger.error(
                                     "SMS not notified after duplicate-number claim: user=%s device=%s message=%s reason=previous_session_claim_and_fallback_DM_failed",
                                     user_id, str(num_key)[:32], str(latest_key)[:32])
                                 return
-                            if not await charge_first_session_otp_after_delivery(
-                                    context, user_id, cache_key,
-                                    session_charge_event_key, active_obj,
-                                    latest_key):
-                                return
                             otp_processed_message_keys.setdefault(cache_key, set()).add(latest_token)
                             last_seen_msg_id[cache_key] = latest_token
                             logger.warning(
-                                "OTP SMS delivered as generic SMS; session charge "
-                                "settled: user=%s device=%s message=%s "
-                                "reason=number_claimed_in_prior_session",
+                                "OTP SMS delivered as generic SMS without duplicate charge: user=%s device=%s message=%s reason=number_claimed_in_prior_session",
                                 user_id, str(num_key)[:32], str(latest_key)[:32])
                             return
 
-                        # OTPs and explicitly keyword-matched App messages share
-                        # the durable first-charge key for this active session.
-                        balance_after_otp = get_user_balance(user_id)
+                        # All OTPs in this session share one durable idempotency
+                        # key. The actual charge happens only after the premium
+                        # OTP notification is confirmed below.
+                        session_charge_event_key = (
+                            f"otp-first-in-session:{claim_session_key}")
+                        balance_before_otp = get_user_balance(user_id)
+                        balance_after_otp = max(
+                            0, balance_before_otp - session_otp_cost)
 
                         time_str = latest_val.get("dateTime") or latest_val.get("date")
                         if not time_str:
                             time_str = datetime.now(
                                 timezone(timedelta(hours=5, minutes=30))
                             ).strftime("%Y-%m-%d %H:%M:%S")
+                        premium_emoji = get_rand_emoji()
                         raw_sim = active_obj.get("sim", "N/A")
 
                         priv_sim = exact_source_clean_number(raw_sim) or raw_sim
                         safe_priv_sim = html.escape(str(priv_sim), quote=False)
+                        safe_group_sim = html.escape(str(mask_number(raw_sim)), quote=False)
                         safe_sender = html.escape(sender, quote=False)
                         safe_time = html.escape(str(time_str), quote=False)
                         safe_body = html.escape(str(text_body), quote=False)
                         safe_service_name = html.escape(str(service_name), quote=False)
                         balance_line = (
-                            f"<b>{fancy('Balance before charge:')}</b> "
+                            f"<b>{fancy('Balance after OTP:')}</b> "
                             f"<code>{balance_after_otp}</code>\n"
-                        )
-                        verification_code_line = (
-                            '<tg-emoji emoji-id="6262700906190475958">➡️</tg-emoji> '
-                            f"<b>𝐕ᴇʀɪғɪᴄᴀᴛɪᴏɴ 𝐂ᴏᴅᴇ:</b> <code>{extracted_otp}</code>\n\n"
-                            if extracted_otp else ""
                         )
 
                         service_line_priv = f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> <b>{fancy('Service:')}</b> <code>{safe_service_name}</code>\n" if custom_app_name else ""
+                        service_line_group = (
+                            f"<tg-emoji emoji-id=\"6262736541534131955\">👉</tg-emoji>"
+                            f"{fancy('Service:')}<code>{safe_service_name}</code>\n")
+
                         is_multiple_number = any(
                             str(item.get("key")) == str(num_key)
                             for item in user_multiple_numbers.get(user_id, [])
@@ -15232,7 +15144,8 @@ async def background_sms_checker(
                         alert_text_priv = (
                             f"{dm_position_prefix}"
                             '<tg-emoji emoji-id="6260027284753750258">⬇️</tg-emoji> '
-                            '𝐍ᴇᴡ 𝐒𝐌𝐒 𝐑ᴇᴄᴇɪᴠᴇᴅ\n'
+                            '𝐍ᴇᴡ 𝐒𝐌𝐒 𝐑ᴇᴄᴇɪᴠᴇᴅ '
+                            '<tg-emoji emoji-id="6262497466474566405">✅</tg-emoji>\n'
                             ' ━━━━━━━━━━━━━━━━━━━━━━\n\n'
                             '<tg-emoji emoji-id="6262700906190475958">➡️</tg-emoji> '
                             f"<b>𝐍ᴜᴍʙᴇʀ:</b> <code>{safe_priv_sim}</code>\n"
@@ -15241,7 +15154,8 @@ async def background_sms_checker(
                             f"<b>𝐒ᴇɴᴅᴇʀ 𝐈𝐃:</b> <code>{safe_sender}</code>\n"
                             '<tg-emoji emoji-id="6262700906190475958">➡️</tg-emoji> '
                             f"<b>𝐃ᴀᴛᴇ &amp; 𝐓ɪᴍᴇ:</b> <code>{safe_time}</code>\n\n"
-                            f"{verification_code_line}"
+                            '<tg-emoji emoji-id="6262700906190475958">➡️</tg-emoji> '
+                            f"<b>𝐕ᴇʀɪғɪᴄᴀᴛɪᴏɴ 𝐂ᴏᴅᴇ:</b> <code>{extracted_otp}</code>\n\n"
                             '<tg-emoji emoji-id="5253742260054409879">✉️</tg-emoji> '
                             '<b>𝐌ᴇssᴀɢᴇ:</b>\n'
                             f"<code>{safe_body}</code>\n\n"
@@ -15251,18 +15165,50 @@ async def background_sms_checker(
                             '<tg-emoji emoji-id="6219558848760383033">⚡️</tg-emoji>━━━'
                         )
 
+                        group_sim = mask_number(raw_sim)
+                        user_name = user_full_names.get(user_id, "User")
+                        user_mention = f"<a href=\"tg://user?id={user_id}\">{html.escape(fancy(user_name), quote=True)}</a>"
+                        srv_used = user_active_server_name.get(user_id, "Server 1")
+
+                        alert_text_group = (
+                            '<tg-emoji emoji-id="6066777159710548393">🔔</tg-emoji> '
+                            f"<b>{fancy('New Sms Found')}</b> "
+                            '<tg-emoji emoji-id="6260500268027222082">🔔</tg-emoji>\n\n'
+                            f"<tg-emoji emoji-id=\"6262736541534131955\">👉</tg-emoji> "
+                            f"<b>{fancy('User:')}</b> {user_mention}\n"
+                            f"<tg-emoji emoji-id=\"6262736541534131955\">👉</tg-emoji> "
+                            f"<b>{fancy('ID:')}</b> <code>{user_id}</code>\n"
+                            f"{service_line_group}\n"
+                            f"<tg-emoji emoji-id=\"6242168853686653607\">✅</tg-emoji> "
+                            f"<b>{fancy('Server Name')}</b> {fancy(srv_used)}\n\n"
+                            f"<tg-emoji emoji-id=\"6262491371915973196\">🚨</tg-emoji> "
+                            f"<code>{safe_group_sim}</code>\n"
+                            f"<tg-emoji emoji-id=\"5253742260054409879\">✉️</tg-emoji> "
+                            f"<code>{safe_sender}</code>\n"
+                            f"<tg-emoji emoji-id=\"5440621591387980068\">🔜</tg-emoji> "
+                            f"<code>{safe_time}</code>\n\n"
+                            f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> "
+                            f"<b>{fancy('OTP:')}</b> <code>{extracted_otp}</code>\n\n"
+                            f"<tg-emoji emoji-id=\"5040036030414062506\">😀</tg-emoji> "
+                            f"<code>{safe_body}</code>"
+                        )
+
+                        btn_markup = InlineKeyboardMarkup([
+                            [InlineKeyboardButton(btn_fancy(title_case("Get Otp")), url=f"https://t.me/{BOT_USERNAME}?start=getotp")]
+                        ])
+
                         delivery_key = (
                             f"{user_id}:{num_key}:{latest_key}:"
                             f"{otp_message_fingerprint(latest_val)}")
                         logger.info(
-                            "%s matched; starting DM delivery for user %s/device %s/message %s",
-                            "OTP" if extracted_otp else "App keyword",
+                            "OTP detected; starting DM/alert delivery for user %s/device %s/message %s",
                             user_id, str(num_key)[:32], str(latest_key)[:32])
                         if is_blocked_phone_number(active_obj.get("sim")):
                             return
                         delivered = await deliver_otp_notifications(
-                            context.bot, user_id, alert_text_priv, delivery_key,
-                            str(active_obj.get("_session_token", "") or ""))
+                            context.bot, user_id, ALERT_GROUP_USERNAME,
+                            alert_text_priv, alert_text_group, btn_markup,
+                            delivery_key)
                         if not delivered:
                             if new_number_claim:
                                 try:
@@ -15272,59 +15218,76 @@ async def background_sms_checker(
                                     logger.warning(
                                         "Could not release undelivered OTP number claim for user %s (%s)",
                                         user_id, type(release_exc).__name__)
-                            if new_global_claim:
-                                try:
-                                    await release_global_otp_number_claim(
-                                        user_id, str(active_obj.get("sim", "")),
-                                        claim_session_key, claim_event_key)
-                                except Exception as release_exc:
-                                    logger.warning(
-                                        "Could not release undelivered global number lock for user %s (%s)",
-                                        user_id, type(release_exc).__name__)
                             logger.warning(
                                 "OTP delivery pending for user %s/device %s/message %s; cursor held for retry",
                                 user_id, str(num_key)[:32], str(latest_key)[:32])
                             return
 
                         # Notification is the first user-visible commitment.
-                        # The shared helper is used by every successful DM path.
-                        # If Mongo billing is temporarily unsettled, keep the
-                        # cursor here; the durable delivery outbox prevents a
-                        # duplicate Telegram send while the debit is retried.
-                        if not await charge_first_session_otp_after_delivery(
-                                context, user_id, cache_key,
-                                session_charge_event_key, active_obj,
-                                latest_key):
-                            return
+                        # Charge only after both destinations have confirmed the
+                        # OTP message, using the same durable idempotency key.
+                        try:
+                            if cache_key in session_otp_deducted_keys:
+                                live_charge_succeeded = False
+                                charged_balance = get_user_balance(user_id)
+                                charge_status = "already_charged"
+                            else:
+                                charge_lock = otp_balance_charge_locks.get(user_id)
+                                if charge_lock is None:
+                                    charge_lock = otp_balance_charge_locks[user_id] = asyncio.Lock()
+                                async with charge_lock:
+                                    live_charge_succeeded, charged_balance, charge_status = (
+                                        await deduct_otp_event_once_async(
+                                            user_id, session_charge_event_key,
+                                            cost_override=session_otp_cost))
+                            if charge_status in {
+                                    "charged", "already_charged",
+                                    "exempt_free_mode", "exempt_time_access"}:
+                                session_otp_deducted_keys.add(cache_key)
+                                balance_after_otp = charged_balance
+                                if live_charge_succeeded:
+                                    create_background_task(
+                                        context,
+                                        mark_automatic_otp_number_charge(
+                                            user_id, str(exact_source_clean_number(
+                                                active_obj.get("sim", "")) or active_obj.get("sim", ""))),
+                                        name="mark-otp-charge",
+                                    )
+                            else:
+                                logger.error(
+                                    "OTP delivered but post-delivery charge pending for user %s: charge_status=%s",
+                                    user_id, charge_status)
+                        except Exception as debit_exc:
+                            logger.exception(
+                                "OTP delivered but post-delivery charge failed for user %s (%s)",
+                                user_id, type(debit_exc).__name__)
 
                         schedule_user_dashboard_refresh(context, user_id)
 
-                        if extracted_otp:
-                            history_time = datetime.now(
-                                timezone(timedelta(hours=5, minutes=30))
-                            ).strftime("%Y-%m-%d %H:%M:%S")
-                            # Delivery, billing, and cursor advancement are already
-                            # complete. History is audit/UI data and must not hold
-                            # the global poll lock or delay the next OTP cycle.
-                            create_background_task(
-                                context,
-                                append_user_number_history(
-                                    user_id, str(priv_sim), history_time,
-                                    str(service_name), str(extracted_otp)),
-                                name="persist-otp-history",
-                            )
+                        history_time = datetime.now(
+                            timezone(timedelta(hours=5, minutes=30))
+                        ).strftime("%Y-%m-%d %H:%M:%S")
+                        # Delivery, billing, and cursor advancement are already
+                        # complete. History is audit/UI data and must not hold
+                        # the global poll lock or delay the next OTP cycle.
+                        create_background_task(
+                            context,
+                            append_user_number_history(
+                                user_id, str(priv_sim), history_time,
+                                str(service_name), str(extracted_otp)),
+                            name="persist-otp-history",
+                        )
                         otp_processed_message_keys.setdefault(cache_key, set()).add(
                                 f"{latest_key}:{otp_message_fingerprint(latest_val)}")
                         last_seen_msg_id[cache_key] = latest_token
-                        if extracted_otp:
-                            user_otps_count[user_id] = user_otps_count.get(user_id, 0) + 1
-                            create_background_task(
-                                context,
-                                db_save_doc(
-                                    col_otps_count, "otps_count", {
-                                        str(k): v for k, v in user_otps_count.items()}),
-                                name="persist-otp-counts",
-                            )
+                        user_otps_count[user_id] = user_otps_count.get(user_id, 0) + 1
+                        create_background_task(
+                            context,
+                            db_save_doc(
+                                col_otps_count, "otps_count", {
+                                    str(k): v for k, v in user_otps_count.items()}),
+                            name="persist-otp-counts",
+                        )
                         if (get_user_balance(user_id) <= 0
                                 and not is_free_mode_active()
                                 and not has_referral_time_access(user_id)
@@ -15338,8 +15301,7 @@ async def background_sms_checker(
                             except Exception:
                                 pass
                         logger.info(
-                            "%s notification delivered by DM for user %s/device %s/message %s",
-                            "OTP" if extracted_otp else "App keyword SMS",
+                            "OTP notifications processed for user %s/device %s/message %s: DM=True alert=True",
                             user_id, str(num_key)[:32], str(latest_key)[:32])
 
         active_sessions = [
@@ -15361,8 +15323,7 @@ async def background_sms_checker(
             # burst on one feed hold the global poll lock for seconds and
             # delays every other user's first OTP.
             for _ in range(OTP_POLL_MAX_DRAIN_PER_SESSION):
-                if (u_id not in user_active_number
-                        and not user_multiple_numbers.get(u_id)):
+                if u_id not in user_active_number:
                     return
                 previous_cursor = last_seen_msg_id.get(cache_key)
                 await check_user_sms(u_id, obj)
@@ -15401,70 +15362,10 @@ async def background_sms_checker(
                 "%Y-%m-%d %H:%M:%S", time.localtime())
 
 
-async def render_no_active_session(query: Any) -> None:
-    await safe_query_answer(query)
-    await safe_edit_message_html(
-        query,
-        f"<b>{fancy(title_case('You Have No Active Session'))}</b>",
-        InlineKeyboardMarkup([[
-            InlineKeyboardButton(btn_fancy(title_case("Main Menu")), callback_data="main_menu")
-        ]]),
-        parse_mode="HTML",
-    )
-
-
-async def show_active_multiple_session_dashboard(query: Any, user_id: int) -> None:
-    """Re-render an existing multiple-number session without allocating new numbers."""
-    numbers = user_multiple_numbers.get(user_id) or []
-    srv_name = user_active_server_name.get(user_id, "Server 1")
-    if not numbers or not has_active_user_session(user_id):
-        await cancel_user_active_session(
-            type("obj", (object,), {"bot": getattr(query, "_bot", None) or getattr(query, "bot", None)})(),
-            user_id, clear_messages=False)
-        await render_no_active_session(query)
-        return
-    user_current_screen[user_id] = "dashboard"
-    number_lines = []
-    for index, active in enumerate(numbers, 1):
-        sim = exact_source_clean_number(active.get("sim")) or active.get("sim", "N/A")
-        ordinal = "st" if index == 1 else "nd" if index == 2 else "rd" if index == 3 else "th"
-        number_lines.append(
-            f'<tg-emoji emoji-id="6260359487589192449">➡️</tg-emoji> '
-            f'<b>{fancy(f"{index}{ordinal}")}:</b> <code>{html.escape(str(sim), quote=False)}</code>')
-    text = (
-        "┏━━━━━━━━━━━━━━━━━━━━┓\n"
-        "┃ <tg-emoji emoji-id=\"6262736541534131955\">👉</tg-emoji> <b>ʏᴏᴜʀ ɴᴜᴍʙᴇʀ</b> "
-        "┃ <tg-emoji emoji-id=\"6262616441363632631\">✅</tg-emoji>\n"
-        "┗━━━━━━━━━━━━━━━━━━━━┛\n\n" + "\n".join(number_lines) + "\n\n"
-        f'<tg-emoji emoji-id="6260359487589192449">➡️</tg-emoji> <b>sᴇʀᴠᴇʀ:</b> <code>{html.escape(str(srv_name), quote=False)}</code>\n'
-        "━━━━━━━━━━━━━━━━━━━━━━ \n"
-        f'<tg-emoji emoji-id="5386367538735104399">⌛</tg-emoji> <b>ᴛɪᴍᴇ ʀᴇᴍᴀɪɴɪɴɢ:</b> {get_remaining_session_time(user_id)}\n'
-        f'<tg-emoji emoji-id="6262491371915973196">🚨</tg-emoji> <b>ʏᴏᴜʀ ʙᴀʟᴀɴᴄᴇ:</b> {get_user_balance(user_id)} '
-        "━━━━━━━━━━━━━━━━━━━━━━"
-    )
-    back_cb = "apps_otp_menu" if user_custom_app_session.get(user_id) else f"select_srv_{srv_name}"
-    keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton(
-            btn_fancy(title_case(multiple_number_button_label(user_id, "Next"))),
-            callback_data="multiple_next")],
-        [InlineKeyboardButton(btn_fancy(title_case("Back")), callback_data=back_cb)],
-        [InlineKeyboardButton(btn_fancy(title_case("Main Menu")), callback_data="main_menu")],
-        [InlineKeyboardButton(btn_fancy(title_case("Cancel Session")), callback_data="cancel_active_session")],
-    ])
-    await safe_edit_message_html(query, text, keyboard, parse_mode="HTML")
-    if getattr(query, "message", None) is not None:
-        user_active_dashboard_msg[user_id] = query.message.message_id
-
-
 async def show_multiple_numbers_dashboard(query: Any, user_id: int,
                                           srv_name: str,
                                           allow_existing_session: bool = False) -> None:
     """Start a bounded multi-number session whose devices are all OTP-polled."""
-    if not can_use_multiple_number_mode(user_id):
-        await safe_query_answer(
-            query, "Multiple number mode sirf owner/admin ke liye available hai.",
-            show_alert=True)
-        return
     if not can_use_paid_service(user_id):
         lock_text, lock_markup = build_access_locked_prompt()
         await safe_edit_message_html(query, lock_text, lock_markup)
@@ -15484,39 +15385,45 @@ async def show_multiple_numbers_dashboard(query: Any, user_id: int,
         await safe_query_answer(query, "Number use verify nahi ho saka. Dobara try karein.", show_alert=True)
         return
     if not server_pool:
-        await safe_query_answer(query, "Is server par abhi koi active number nahi hai.", show_alert=True)
+        await safe_query_answer(query, "Aapko OTP mil chuke numbers repeat nahi honge; is server par ab koi unused number nahi hai.", show_alert=True)
         return
-    multiple_number_limit = multiple_number_limit_for_user(user_id)
+    bot_inst = getattr(query, "_bot", None) or getattr(query, "bot", None)
+    await clear_user_previous_messages(
+        context=type("obj", (object,), {"bot": bot_inst})(), user_id=user_id)
+    user_active_number.pop(user_id, None)
+    user_multiple_numbers.pop(user_id, None)
+    user_session_expiry[user_id] = time.time() + 900
+    user_active_server_name[user_id] = srv_name
+    user_selection_mode[user_id] = "multiple"
+    user_current_screen[user_id] = "dashboard"
+    user_seen_devices.setdefault(user_id, set())
+
+    multiple_number_limit = (
+        PREMIUM_MULTIPLE_NUMBER_MODE_LIMIT if is_premium(user_id)
+        else MULTIPLE_NUMBER_MODE_LIMIT
+    )
     unreserved_pool = await get_unreserved_session_devices(user_id, server_pool)
-    if not unreserved_pool:
+    unseen_items = [item for item in unreserved_pool
+                    if item.get("key") not in user_seen_devices[user_id]]
+    if len(unseen_items) < multiple_number_limit:
+        user_seen_devices[user_id].clear()
+        unseen_items = list(unreserved_pool)
+    if len(unseen_items) < multiple_number_limit:
         await safe_query_answer(
             query, session_allocation_message("number_in_use"), show_alert=True)
         return
-    selected_items = random.sample(
-        unreserved_pool, min(multiple_number_limit, len(unreserved_pool)))
+    selected_items = random.sample(unseen_items, multiple_number_limit)
     allocation_ok, allocation_reason = await reserve_session_devices(
         user_id, selected_items, allow_existing_session=allow_existing_session)
     if not allocation_ok:
         await safe_query_answer(
             query, session_allocation_message(allocation_reason), show_alert=True)
         return
-    if allow_existing_session:
-        previous_sms_token = active_user_session_sms_token(user_id)
-        if previous_sms_token:
-            schedule_user_session_sms_cleanup(
-                type("obj", (object,), {"bot": getattr(query, "_bot", None) or getattr(query, "bot", None)})(),
-                user_id, previous_sms_token)
-    user_active_number.pop(user_id, None)
-    user_multiple_numbers.pop(user_id, None)
-    user_session_expiry[user_id] = time.time() + MULTIPLE_SESSION_SECONDS
-    user_active_server_name[user_id] = srv_name
-    user_selection_mode[user_id] = "multiple"
-    user_current_screen[user_id] = "dashboard"
+    user_seen_devices[user_id].update(item.get("key") for item in selected_items)
     user_multiple_numbers[user_id] = []
     multiple_numbers = user_multiple_numbers[user_id]
 
     session_started_ms = time.time() * 1000
-    session_sms_token = str(uuid.uuid4())
     session = await get_http_session()
     for item in selected_items:
         active = {
@@ -15527,7 +15434,6 @@ async def show_multiple_numbers_dashboard(query: Any, user_id: int,
             "last_message_sender": item.get("last_message_sender", ""),
             "last_message_timestamp_ms": item.get("last_message_timestamp_ms"),
             "last_otp_ms": item.get("last_otp_ms"),
-            "_session_token": session_sms_token,
         }
         multiple_numbers.append(active)
         cache_key = f"{user_id}_{active['key']}"
@@ -15547,7 +15453,7 @@ async def show_multiple_numbers_dashboard(query: Any, user_id: int,
                 f"{quote(str(active['key']), safe='')}.json"
             )
             current_messages = await fetch_json_async(
-                session, messages_url, timeout=5.0, source="otp.multi_baseline")
+                session, messages_url, timeout=2.5, source="otp.multi_baseline")
             if isinstance(current_messages, (dict, list)):
                 record_otp_session_baseline(
                     current_messages, cache_key, session_started_ms)
@@ -15558,8 +15464,8 @@ async def show_multiple_numbers_dashboard(query: Any, user_id: int,
                 "Multiple-number OTP baseline failed for user %s/device %s (%s)",
                 user_id, str(active.get("key", ""))[:32], type(exc).__name__)
 
-    # Read all selected feeds together, preserving the common session-start
-    # cutoff while avoiding serial network timeouts.
+    # At most five independent reads run together, preserving the common
+    # session-start cutoff while avoiding five serial network timeouts.
     await asyncio.gather(
         *(initialize_multiple_number_baseline(active)
           for active in list(multiple_numbers)),
@@ -15571,8 +15477,9 @@ async def show_multiple_numbers_dashboard(query: Any, user_id: int,
         user_active_index[user_id] = (srv_name, server_pool.index(selected_items[0]))
 
     custom_app_name = user_custom_app_session.get(user_id)
+    service_display_name = YONO_SERVICE_NAME if custom_app_name == YONO_SERVICE_SESSION else custom_app_name
     service_line = (
-        f"\n📱 <b>Service:</b> <code>{html.escape(str(custom_app_name))}</code>"
+        f"\n📱 <b>Service:</b> <code>{html.escape(str(service_display_name))}</code>"
         if custom_app_name else "")
     number_lines = []
     for index, active in enumerate(multiple_numbers, 1):
@@ -15596,11 +15503,11 @@ async def show_multiple_numbers_dashboard(query: Any, user_id: int,
         f'<tg-emoji emoji-id="6262491371915973196">🚨</tg-emoji> <b>ʏᴏᴜʀ ʙᴀʟᴀɴᴄᴇ:</b> {current_bal} '
         "━━━━━━━━━━━━━━━━━━━━━━"
     )
-    back_cb = "apps_otp_menu" if custom_app_name else f"select_srv_{srv_name}"
+    back_cb = (
+        "server_menu" if custom_app_name == YONO_SERVICE_SESSION else
+        "apps_otp_menu" if custom_app_name else f"select_srv_{srv_name}")
     keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton(
-            btn_fancy(title_case(multiple_number_button_label(user_id, "Next"))),
-            callback_data="multiple_next")],
+        [InlineKeyboardButton(btn_fancy(title_case("Next 10 Numbers")), callback_data="multiple_next")],
         [InlineKeyboardButton(btn_fancy(title_case("Back")), callback_data=back_cb)],
         [InlineKeyboardButton(btn_fancy(title_case("Main Menu")), callback_data="main_menu")],
     ])
@@ -15614,11 +15521,10 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
                                 preserve_current: bool = False,
                                 selected_idx: Optional[int] = None,
                                 context: Any = None,
-                                allow_existing_session: bool = False,
-                                fast_response: bool = False) -> None:
+                                allow_existing_session: bool = False) -> None:
     session_request_started_ms = time.time() * 1000
     previous_active_for_selection = user_active_number.get(user_id, {})
-    if not can_use_paid_service(user_id) and not preserve_current:
+    if not can_use_paid_service(user_id):
         lock_text, lock_markup = build_access_locked_prompt()
         await safe_edit_message_html(query, lock_text, lock_markup)
         return
@@ -15652,13 +15558,10 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
 
     bot_inst = getattr(query, "_bot", None) or getattr(query, "bot", None)
     if not preserve_current:
-        current_message_id = getattr(getattr(query, "message", None), "message_id", None)
-        await clear_user_previous_messages(
-            context=type('obj', (object,), {'bot': bot_inst})(), user_id=user_id,
-            keep_message_id=current_message_id)
+        await clear_user_previous_messages(context=type('obj', (object,), {'bot': bot_inst})(), user_id=user_id)
     user_active_server_name[user_id] = srv_name
     if not preserve_current:
-        user_session_expiry[user_id] = time.time() + SINGLE_SESSION_SECONDS
+        user_session_expiry[user_id] = time.time() + 600
         user_initial_msg_count.pop(user_id, None)
     user_current_screen[user_id] = "dashboard"
     user_selection_mode[user_id] = "grid" if return_to_grid else "single"
@@ -15693,7 +15596,14 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
             await safe_query_answer(
                 query, session_allocation_message("number_in_use"), show_alert=True)
             return
-        item = random.choice(unreserved_pool)
+        unseen_items = [it for it in unreserved_pool if it["key"] not in user_seen_devices[user_id]]
+        if not unseen_items:
+            user_seen_devices[user_id].clear()
+            unseen_items = unreserved_pool
+        # Do not serve numbers in pool order. Keep each number seen once per
+        # user until the complete unseen pool is exhausted, then start a new
+        # randomized cycle.
+        item = random.choice(unseen_items)
     if not preserve_current:
         allocation_ok, allocation_reason = await reserve_session_devices(
             user_id, [item], allow_existing_session=allow_existing_session)
@@ -15701,11 +15611,7 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
             await safe_query_answer(
                 query, session_allocation_message(allocation_reason), show_alert=True)
             return
-        if allow_existing_session:
-            previous_sms_token = active_user_session_sms_token(user_id)
-            if previous_sms_token:
-                schedule_user_session_sms_cleanup(
-                    context, user_id, previous_sms_token)
+    user_seen_devices[user_id].add(item["key"])
     idx = server_pool.index(item)
     user_active_index[user_id] = (srv_name, idx)
     ist = timezone(timedelta(hours=5, minutes=30))
@@ -15725,10 +15631,6 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
         otp_session_started_ms.get(otp_cache_key, session_request_started_ms)
         if preserve_current else session_request_started_ms
     )
-    session_sms_token = (
-        str(user_active_number.get(user_id, {}).get("_session_token") or uuid.uuid4())
-        if preserve_current else str(uuid.uuid4())
-    )
     if not preserve_current:
         otp_session_started_ms[otp_cache_key] = session_started_ms
         otp_processed_message_keys[otp_cache_key] = set()
@@ -15747,8 +15649,7 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
             "last_message": item.get("last_message", ""),
             "last_message_sender": item.get("last_message_sender", ""),
             "last_message_timestamp_ms": item.get("last_message_timestamp_ms"),
-            "last_otp_ms": item.get("last_otp_ms"),
-            "_session_token": session_sms_token}
+            "last_otp_ms": item.get("last_otp_ms")}
     if new_otp_baseline:
         otp_session_initial_keys[otp_cache_key] = set()
         otp_session_initial_fingerprints[otp_cache_key] = {}
@@ -15757,73 +15658,51 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
         # if it arrives during this history request.
         last_seen_msg_id[otp_cache_key] = ""
     latest_history_loaded = False
-    # Every newly selected number must establish a complete baseline before its
-    # priority poll starts. This is deliberately mandatory even in the
-    # fast-response UI path: skipping it replays all existing OTP rows as new.
-    # Messages appended after this snapshot remain eligible because their
-    # Firebase keys are absent from the captured baseline.
-    if new_otp_baseline:
-        fast_response = False
-    if fast_response and not allow_existing_session:
-        if new_otp_baseline:
-            # Latency-sensitive selections skip the blocking history read.
-            # Do not defer baseline creation to the first poll: that snapshot
-            # may already contain the OTP that arrived just after selection,
-            # and treating it as baseline silently loses delivery. The
-            # candidate pass still applies the session-start/baseline rules.
-            otp_session_baseline_pending.discard(otp_cache_key)
-    else:
-        try:
-            session = await get_http_session()
-            history_url = (
-                f"{str(item['url']).rstrip('/')}/messages/"
-                f"{quote(str(item['key']), safe='')}.json"
+    try:
+        session = await get_http_session()
+        history_url = (
+            f"{str(item['url']).rstrip('/')}/messages/"
+            f"{quote(str(item['key']), safe='')}.json"
+        )
+        current_messages = await fetch_json_async(
+            session, history_url, timeout=4.0, retries=1,
+            source="otp.dashboard_baseline")
+        if history_has_sim_replacement_request(current_messages):
+            logger.info(
+                "Filtered cached dashboard node %s on %s: SIM/eSIM replacement request found",
+                str(item.get("key", ""))[:32], srv_name)
+            await remove_cached_device_from_pool(srv_name, item)
+            user_active_number.pop(user_id, None)
+            user_session_expiry.pop(user_id, None)
+            user_active_server_name.pop(user_id, None)
+            user_custom_app_session.pop(user_id, None)
+            try:
+                await safe_query_answer(query,
+                    "Yeh number SIM/eSIM replacement request wali SMS ki wajah se skip kar diya gaya hai. Doosra number lein.",
+                    show_alert=True)
+            except Exception:
+                pass
+            return
+        if isinstance(current_messages, (dict, list)) and len(current_messages) > 0:
+            latest_history_loaded = True
+            limit_message_ms = latest_verified_sms_limit_timestamp_ms(current_messages)
+            limit_exceeded_today = limit_message_ms is not None
+        if new_otp_baseline and isinstance(current_messages, (dict, list)):
+            record_otp_session_baseline(
+                current_messages, otp_cache_key, session_started_ms)
+            baseline_items = (
+                [(str(k), v) for k, v in current_messages.items() if isinstance(v, dict)]
+                if isinstance(current_messages, dict)
+                else [(str(i), v) for i, v in enumerate(current_messages) if isinstance(v, dict)]
             )
-            current_messages = await fetch_json_async(
-                session, history_url, timeout=6.0, retries=0,
-                source="otp.dashboard_baseline")
-            if history_has_sim_replacement_request(current_messages):
-                logger.info(
-                    "Filtered cached dashboard node %s on %s: SIM/eSIM replacement request found",
-                    str(item.get("key", ""))[:32], srv_name)
-                await remove_cached_device_from_pool(srv_name, item)
-                await clear_user_session_sms_messages(context, user_id)
-                user_active_number.pop(user_id, None)
-                user_session_expiry.pop(user_id, None)
-                user_active_server_name.pop(user_id, None)
-                user_custom_app_session.pop(user_id, None)
-                try:
-                    await safe_query_answer(query,
-                        "Yeh number SIM/eSIM replacement request wali SMS ki wajah se skip kar diya gaya hai. Doosra number lein.",
-                        show_alert=True)
-                except Exception:
-                    pass
-                return
-            if isinstance(current_messages, (dict, list)) and len(current_messages) > 0:
-                latest_history_loaded = True
-                limit_message_ms = latest_verified_sms_limit_timestamp_ms(current_messages)
-                limit_exceeded_today = limit_message_ms is not None
-            if new_otp_baseline and isinstance(current_messages, (dict, list)):
-                record_otp_session_baseline(
-                    current_messages, otp_cache_key, session_started_ms)
-                logger.info(
-                    "OTP number session baseline initialized: user=%s device=%s "
-                    "rows=%s switched_number=%s",
-                    user_id, str(item.get("key", ""))[:64],
-                    len(current_messages), allow_existing_session)
-                baseline_items = (
-                    [(str(k), v) for k, v in current_messages.items() if isinstance(v, dict)]
-                    if isinstance(current_messages, dict)
-                    else [(str(i), v) for i, v in enumerate(current_messages) if isinstance(v, dict)]
-                )
-                if baseline_items:
-                    last_seen_msg_id[otp_cache_key] = session_baseline_cursor(
-                        current_messages, session_started_ms)
-            elif new_otp_baseline:
-                otp_session_baseline_pending.add(otp_cache_key)
-        except Exception:
-            if new_otp_baseline:
-                otp_session_baseline_pending.add(otp_cache_key)
+            if baseline_items:
+                last_seen_msg_id[otp_cache_key] = session_baseline_cursor(
+                    current_messages, session_started_ms)
+        elif new_otp_baseline:
+            otp_session_baseline_pending.add(otp_cache_key)
+    except Exception:
+        if new_otp_baseline:
+            otp_session_baseline_pending.add(otp_cache_key)
     is_hidden_by_limit_warning = (
         limit_warning_is_suppressed(limit_message_ms)
         if latest_history_loaded else has_suppressed_verified_limit_message(item)
@@ -15846,22 +15725,22 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
         "last_otp_ms": item.get("last_otp_ms"),
         "daily_sms_limit_exceeded_today": limit_exceeded_today,
         "daily_sms_limit_date": today_ist if limit_exceeded_today else None,
-        "daily_sms_limit_message_ms": limit_message_ms,
-        "_session_token": session_sms_token}
+        "daily_sms_limit_message_ms": limit_message_ms}
 
     custom_app_name = user_custom_app_session.get(user_id)
-    if custom_app_name:
+    if custom_app_name == YONO_SERVICE_SESSION:
+        back_cb = "server_menu"
+    elif custom_app_name:
         back_cb = "apps_otp_menu"
     else:
         back_cb = f"grid_page_{srv_name}_{page_idx}" if return_to_grid else f"select_srv_{srv_name}"
 
-    if custom_app_name:
+    if custom_app_name and custom_app_name != YONO_SERVICE_SESSION:
         keyboard = [
             [InlineKeyboardButton(btn_fancy(title_case("Report Number — OTP Not Working")), callback_data="report_number")],
             [InlineKeyboardButton(btn_fancy(title_case("Back")), callback_data=back_cb)],
             [InlineKeyboardButton(btn_fancy(title_case("Next Number")), callback_data="next_dev")],
             [InlineKeyboardButton(btn_fancy(title_case("Main Menu")), callback_data="main_menu")],
-            [InlineKeyboardButton(btn_fancy(title_case("Cancel Session")), callback_data="cancel_active_session")],
         ]
     else:
         keyboard = [
@@ -15872,7 +15751,6 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
             [InlineKeyboardButton(btn_fancy(title_case("Report Number — OTP Not Working")), callback_data="report_number")],
             [InlineKeyboardButton(btn_fancy(title_case("Back")), callback_data=back_cb),
              InlineKeyboardButton(btn_fancy(title_case("Main Menu")), callback_data="main_menu")],
-            [InlineKeyboardButton(btn_fancy(title_case("Cancel Session")), callback_data="cancel_active_session")],
         ]
 
     sim_clean = exact_source_clean_number(item['sim']) or item['sim']
@@ -15884,7 +15762,9 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
     srv_display = srv_name
     limit_suffix = ""
 
-    service_line = f"<b>{fancy('Service:')}</b> <code>{custom_app_name}</code>\n" if custom_app_name else ""
+    service_display_name = YONO_SERVICE_NAME if custom_app_name == YONO_SERVICE_SESSION else custom_app_name
+    service_line = (f'<tg-emoji emoji-id="6260359487589192449">➡️</tg-emoji> <b>{fancy("Service:")}</b> <code>{service_display_name}</code>\n' if custom_app_name else "")
+    displayed_otp_cost = get_service_otp_cost(custom_app_name)
 
     text = (
         "┏━━━━━━━━━━━━━━━━━━━━┓\n"
@@ -15901,7 +15781,7 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
         f"<tg-emoji emoji-id=\"6260359487589192449\">➡️</tg-emoji> <b>{fancy('Battery:')}</b> <code>{battery_lvl}</code>\n"
         "━━━━━━━━━━━━━━━━━━━━━━ \n"
         f"<tg-emoji emoji-id=\"5386367538735104399\">⌛</tg-emoji> <b>{fancy('Time Remaining:')}</b> {rem_time}\n"
-        f"<tg-emoji emoji-id=\"6262491371915973196\">🚨</tg-emoji> <b>{fancy('Your Balance:')}</b> {current_bal} (First OTP/session: -{get_otp_cost()}) "
+        f"<tg-emoji emoji-id=\"6262491371915973196\">🚨</tg-emoji> <b>{fancy('Your Balance:')}</b> {current_bal} (First OTP/session: -{displayed_otp_cost}) "
         "━━━━━━━━━━━━━━━━━━━━━━"
     )
     await safe_edit_message_html(query, text, InlineKeyboardMarkup(keyboard))
@@ -16201,22 +16081,10 @@ async def _nobelots_verify_payment(info: Dict[str, Any], utr: str) -> Dict[str, 
     verified_transaction_id = str(data.get("transaction_id", "")).strip()
     if verified_transaction_id != provider_transaction_id:
         raise PaymentProviderError("TRANSACTION_ID_MISMATCH")
-    # The provider's transaction endpoint uses more status/reference aliases
-    # than the verify endpoint. Accept the same successful states handled by
-    # _nobelots_check_transaction, while still requiring exact QR, UTR and
-    # amount matches below before any balance is credited.
-    transaction_status = str(
-        data.get("status", data.get("payment_status", ""))
-    ).strip().casefold()
-    if transaction_status not in {
-            "verified", "paid", "completed", "success", "successful"}:
+    transaction_status = str(data.get("status", "")).strip().lower()
+    if transaction_status not in {"verified", "paid", "completed"}:
         raise PaymentProviderError("PAYMENT_NOT_VERIFIED")
-    verified_utr = re.sub(
-        r"\s+", "", str(
-            data.get("utr") or data.get("payment_reference") or
-            data.get("reference") or ""
-        )
-    ).upper()
+    verified_utr = re.sub(r"\s+", "", str(data.get("utr", data.get("payment_reference", "")))).upper()
     expected_utr = re.sub(r"\s+", "", utr).upper()
     if not verified_utr or verified_utr != expected_utr:
         raise PaymentProviderError("UTR_MISMATCH")
@@ -16747,23 +16615,10 @@ async def _recover_payments_from_date(start_day: Any) -> Dict[str, Any]:
             credit_at = paid_dt.timestamp()
             balance_path = f"$data.users.{user_str}.balance"
             access_path = f"$data.users.{user_str}.referral_access_until"
-            pause_path = f"$data.users.{user_str}.access_time_paused_at"
-            authorized_expr = {"$eq": [
-                {"$ifNull": [f"$data.users.{user_str}.access_bot_authorized", False]},
-                True,
-            ]}
-            pause_at_expr = {"$convert": {
-                "input": {"$ifNull": [pause_path, 0]},
-                "to": "double", "onError": 0, "onNull": 0,
-            }}
-            pause_anchor_expr = {"$cond": [
-                {"$gt": [pause_at_expr, 0]}, pause_at_expr, credit_at,
-            ]}
-            access_clock_expr = {"$cond": [authorized_expr, credit_at, pause_anchor_expr]}
             current_balance = {"$convert": {"input": {"$ifNull": [balance_path, 0]}, "to": "long", "onError": 0, "onNull": 0}}
             current_access = {"$convert": {"input": {"$ifNull": [access_path, 0]}, "to": "double", "onError": 0, "onNull": 0}}
             new_balance = {"$add": [current_balance, amount]} if topup_type == "points" else current_balance
-            new_access = {"$add": [{"$max": [current_access, access_clock_expr]}, time_minutes * 60]} if topup_type == "time" else {"$ifNull": [access_path, 0]}
+            new_access = {"$add": [{"$max": [current_access, credit_at]}, time_minutes * 60]} if topup_type == "time" else {"$ifNull": [access_path, 0]}
             entry = {"request_id": str(request_id), "user_id": user_id, "amount": amount,
                      "transaction_id": transaction_id, "provider_account": info.get("provider_account"),
                      "paid_at": credit_at, "leaderboard_at": _payment_timestamp_seconds(info.get("leaderboard_at")),
@@ -16776,7 +16631,6 @@ async def _recover_payments_from_date(start_day: Any) -> Dict[str, Any]:
                     {"_id": "referral_data", f"data.payment_ledger.{ledger_key}": {"$exists": False}},
                     [{"$set": {f"data.users.{user_str}.balance": new_balance,
                                f"data.users.{user_str}.referral_access_until": new_access,
-                               f"data.users.{user_str}.access_time_paused_at": {"$cond": [authorized_expr, 0, pause_anchor_expr]},
                                f"data.payment_ledger.{ledger_key}": entry}}])
                 if getattr(write, "matched_count", 0) <= 0:
                     result["already_credited"] += 1
@@ -17027,8 +16881,8 @@ def _payment_analytics_message(
         manual_count = len(manual_rows)
         autopay_amount = sum(int(row.get("amount", 0) or 0) for row in autopay_rows)
         autopay_count = len(autopay_rows)
-        autopay_amounts = {1: 0, 2: 0, 3: 0}
-        autopay_counts = {1: 0, 2: 0, 3: 0}
+        autopay_amounts = {1: 0, 2: 0, 3: 0, 4: 0}
+        autopay_counts = {1: 0, 2: 0, 3: 0, 4: 0}
         for row in autopay_rows:
             try:
                 account_id = _normalize_autopay_account(
@@ -17563,44 +17417,12 @@ async def _notify_owner_payment_credit_state(
         logger.warning("Owner payment %s marker was not saved for %s", state, request_id)
 
 
-async def refresh_payment_state_from_mongodb() -> bool:
-    """Refresh shared payment records so reports and reconciliation see other bot processes."""
-    global deposit_requests, referral_data
-    try:
-        latest_requests, latest_user_doc = await asyncio.gather(
-            db_load_doc(col_deposits, "deposit_requests", {}),
-            col_users.find_one({"_id": "referral_data"}, {"data.payment_ledger": 1}),
-        )
-        if isinstance(latest_requests, dict):
-            deposit_requests = latest_requests
-        latest_data = (latest_user_doc.get("data", {})
-                       if isinstance(latest_user_doc, dict) else {})
-        latest_ledger = latest_data.get("payment_ledger", {})
-        if isinstance(latest_ledger, dict):
-            if not isinstance(referral_data, dict):
-                referral_data = {"users": {}, "payment_ledger": {}}
-            referral_data.setdefault("payment_ledger", {}).update(latest_ledger)
-        # Repair deposit status markers whose atomic balance+ledger write already
-        # committed before a crash or transient deposit_requests write failure.
-        await reconcile_paid_deposits_from_ledger()
-        return True
-    except Exception as exc:
-        logger.warning("Payment state refresh failed; using cached report data (%s)",
-                       type(exc).__name__)
-        return False
-
-
-async def payment_reconciliation_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Periodically reconcile successful ledger credits to their request records."""
-    await refresh_payment_state_from_mongodb()
-
-
 async def reconcile_paid_deposits_from_ledger() -> None:
     """Recover a paid deposit marker when the balance+ledger write already committed."""
     ledger = referral_data.get("payment_ledger", {})
     if not isinstance(ledger, dict):
         return
-    changed_request_ids = []
+    changed = False
     for request_id, info in deposit_requests.items():
         if not isinstance(info, dict) or info.get("status") == "paid":
             continue
@@ -17615,10 +17437,8 @@ async def reconcile_paid_deposits_from_ledger() -> None:
             topup_type = info.get("topup_type", "points")
             time_minutes = get_deposit_time_minutes(info) if topup_type == "time" else 0
             expected_transaction_id = str(
-                info.get("verified_transaction_id")
-                or info.get("provider_transaction_id")
+                info.get("provider_transaction_id")
                 or info.get("transaction_id")
-                or info.get("recovery_utr")
                 or info.get("utr")
                 or ""
             )
@@ -17637,8 +17457,8 @@ async def reconcile_paid_deposits_from_ledger() -> None:
                 "payment_reference_hash": ledger_key,
                 "payment_provider": (
                     "manual_admin" if provider_account is None
-                    else "nobelots_api_3" if provider_account == 3
                     else "nobelots_api_4" if provider_account == 4
+                    else "nobelots_api_3" if provider_account == 3
                     else "nobelots_api_2" if provider_account == 2
                     else "nobelots_api"
                 ),
@@ -17652,15 +17472,10 @@ async def reconcile_paid_deposits_from_ledger() -> None:
                 "time_hours": time_minutes / 60,
                 "new_access_until": entry.get("new_access_until"),
             })
-            changed_request_ids.append(str(request_id))
+            changed = True
             break
-    for request_id in changed_request_ids:
-        info = deposit_requests.get(request_id)
-        if isinstance(info, dict) and not await _persist_deposit_request_patch(
-                request_id, info):
-            logger.error(
-                "Deposit ledger reconciliation completed in memory; status save will retry later for %s",
-                request_id)
+    if changed and not await db_save_doc(col_deposits, "deposit_requests", deposit_requests):
+        logger.error("Deposit ledger reconciliation completed in memory; status save will retry later")
 
 
 async def _finish_deposit(context: ContextTypes.DEFAULT_TYPE, request_id: str,
@@ -17726,17 +17541,6 @@ async def _finish_deposit(context: ContextTypes.DEFAULT_TYPE, request_id: str,
                     logger.error("Rejected duplicate payment reference for request %s", request_id)
                     return False
 
-        # Save the verified transaction identity before attempting the balance
-        # write. If MongoDB commits the ledger but this process loses the write
-        # acknowledgement/restarts, reconciliation can still match the entry.
-        info["verified_transaction_id"] = transaction_id
-        info["verified_payment_reference"] = payment_reference
-        info["verified_payment_at"] = time.time()
-        if not await _persist_deposit_request_patch(request_id, info):
-            logger.warning(
-                "Verified payment identity marker not persisted before credit for %s",
-                request_id)
-
         target_uid = int(info["user_id"])
         amount = int(info["amount"])
         topup_type = "time" if info.get("topup_type", "points") == "time" else "points"
@@ -17754,26 +17558,19 @@ async def _finish_deposit(context: ContextTypes.DEFAULT_TYPE, request_id: str,
             if not manual_mode else None
         )
         credit_paid_at = None
-        stored_doc = None
-        for read_attempt in range(3):
-            try:
-                await col_users.update_one(
-                    {"_id": "referral_data"},
-                    {"$setOnInsert": {"data": {"users": {}, "payment_ledger": {}}}},
-                    upsert=True,
-                )
-                stored_doc = await col_users.find_one(
-                    {"_id": "referral_data"},
-                    {"data.payment_ledger": 1, f"data.users.{user_str}": 1},
-                )
-                break
-            except Exception as exc:
-                logger.warning(
-                    "Could not read balance state for request %s (attempt %s/3, %s)",
-                    request_id, read_attempt + 1, type(exc).__name__)
-                if read_attempt < 2:
-                    await asyncio.sleep(0.2 * (2 ** read_attempt))
-        else:
+        try:
+            await col_users.update_one(
+                {"_id": "referral_data"},
+                {"$setOnInsert": {"data": {"users": {}, "payment_ledger": {}}}},
+                upsert=True,
+            )
+            stored_doc = await col_users.find_one(
+                {"_id": "referral_data"},
+                {"data.payment_ledger": 1, f"data.users.{user_str}": 1},
+            )
+        except Exception as exc:
+            logger.error("Could not read balance state for request %s (%s)",
+                         request_id, type(exc).__name__)
             return False
         stored_data = copy.deepcopy(
             stored_doc.get("data") if isinstance(stored_doc, dict) and
@@ -17819,19 +17616,6 @@ async def _finish_deposit(context: ContextTypes.DEFAULT_TYPE, request_id: str,
             credit_paid_at = time.time()
             balance_path = f"$data.users.{user_str}.balance"
             access_path = f"$data.users.{user_str}.referral_access_until"
-            pause_path = f"$data.users.{user_str}.access_time_paused_at"
-            authorized_expr = {"$eq": [
-                {"$ifNull": [f"$data.users.{user_str}.access_bot_authorized", False]},
-                True,
-            ]}
-            pause_at_expr = {"$convert": {
-                "input": {"$ifNull": [pause_path, 0]},
-                "to": "double", "onError": 0, "onNull": 0,
-            }}
-            pause_anchor_expr = {"$cond": [
-                {"$gt": [pause_at_expr, 0]}, pause_at_expr, credit_paid_at,
-            ]}
-            access_clock_expr = {"$cond": [authorized_expr, credit_paid_at, pause_anchor_expr]}
             current_balance_expr = {"$convert": {
                 "input": {"$ifNull": [balance_path, 0]},
                 "to": "long", "onError": 0, "onNull": 0,
@@ -17847,7 +17631,7 @@ async def _finish_deposit(context: ContextTypes.DEFAULT_TYPE, request_id: str,
             }}
             new_access_expr = {"$cond": [
                 {"$eq": [topup_type, "time"]},
-                {"$add": [{"$max": [current_access_expr, access_clock_expr]}, time_minutes * 60]},
+                {"$add": [{"$max": [current_access_expr, credit_paid_at]}, time_minutes * 60]},
                 {"$ifNull": [access_path, 0]},
             ]}
             ledger_entry = {
@@ -17865,39 +17649,51 @@ async def _finish_deposit(context: ContextTypes.DEFAULT_TYPE, request_id: str,
                 "new_balance": copy.deepcopy(new_balance_expr),
                 "new_access_until": copy.deepcopy(new_access_expr),
             }
-            # The ledger-key absence predicate makes every retry idempotent: if
-            # MongoDB committed but the client timed out, a retry cannot credit
-            # the balance twice. Read the ledger after each attempt to resolve
-            # ambiguous write acknowledgements before reporting failure.
-            latest_data = {}
-            existing_entry = None
-            for commit_attempt in range(3):
-                try:
-                    result = await col_users.update_one(
-                        {"_id": "referral_data",
-                         f"data.payment_ledger.{ledger_key}": {"$exists": False}},
-                        [{"$set": {
-                            f"data.users.{user_str}.balance": new_balance_expr,
-                            f"data.users.{user_str}.referral_access_until": new_access_expr,
-                            f"data.users.{user_str}.access_time_paused_at": {
-                                "$cond": [authorized_expr, 0, pause_anchor_expr]},
-                            f"data.payment_ledger.{ledger_key}": ledger_entry,
-                        }}],
-                    )
-                    write_confirmed = (
-                        getattr(result, "acknowledged", True) is not False
-                        and getattr(result, "matched_count", 0) > 0
-                    )
-                    if not write_confirmed:
-                        logger.warning(
-                            "Payment ledger write not acknowledged for %s (attempt %s/3); checking commit state",
-                            request_id, commit_attempt + 1)
-                except Exception as exc:
-                    write_confirmed = False
-                    logger.warning(
-                        "Balance/time+ledger write returned %s for request %s (attempt %s/3); checking commit state",
-                        type(exc).__name__, request_id, commit_attempt + 1)
+            try:
+                result = await col_users.update_one(
+                    {"_id": "referral_data", f"data.payment_ledger.{ledger_key}": {"$exists": False}},
+                    [{"$set": {
+                        f"data.users.{user_str}.balance": new_balance_expr,
+                        f"data.users.{user_str}.referral_access_until": new_access_expr,
+                        f"data.payment_ledger.{ledger_key}": ledger_entry,
+                    }}],
+                )
+                write_confirmed = (
+                    getattr(result, "acknowledged", True) is not False
+                    and getattr(result, "matched_count", 0) > 0
+                )
+            except Exception as exc:
+                write_confirmed = False
+                logger.warning("Balance/time+ledger write returned %s for request %s; checking commit state",
+                               type(exc).__name__, request_id)
 
+            if not write_confirmed:
+                try:
+                    latest_doc = await col_users.find_one(
+                        {"_id": "referral_data"},
+                        {"data.payment_ledger": 1, f"data.users.{user_str}": 1},
+                    )
+                    latest_data = latest_doc.get("data", {}) if isinstance(latest_doc, dict) else {}
+                    existing_entry = latest_data.get("payment_ledger", {}).get(ledger_key)
+                except Exception:
+                    existing_entry = None
+                    latest_data = {}
+                if not _ledger_entry_matches(
+                        existing_entry, request_id, target_uid, amount, transaction_id,
+                        topup_type, time_minutes, provider_account):
+                    logger.error("Balance/time+ledger commit not confirmed for request %s", request_id)
+                    return False
+                stored_data = latest_data
+                new_balance = int(existing_entry["new_balance"])
+                new_access_until = float(existing_entry.get("new_access_until", 0) or 0)
+                credit_paid_at = (
+                    _payment_timestamp_seconds(existing_entry.get("paid_at")) or credit_paid_at
+                )
+                provider_payment_at = (
+                    _payment_timestamp_seconds(existing_entry.get("leaderboard_at"))
+                    or provider_payment_at
+                )
+            else:
                 try:
                     latest_doc = await col_users.find_one(
                         {"_id": "referral_data"},
@@ -17906,32 +17702,24 @@ async def _finish_deposit(context: ContextTypes.DEFAULT_TYPE, request_id: str,
                     latest_data = latest_doc.get("data", {}) if isinstance(latest_doc, dict) else {}
                     existing_entry = latest_data.get("payment_ledger", {}).get(ledger_key)
                 except Exception as exc:
-                    latest_data = {}
-                    existing_entry = None
-                    logger.warning(
-                        "Payment ledger readback failed for %s (attempt %s/3, %s)",
-                        request_id, commit_attempt + 1, type(exc).__name__)
-
-                if _ledger_entry_matches(
+                    logger.error("Credit committed but reward readback failed for %s (%s)",
+                                 request_id, type(exc).__name__)
+                    return False
+                if not _ledger_entry_matches(
                         existing_entry, request_id, target_uid, amount, transaction_id,
                         topup_type, time_minutes, provider_account):
-                    break
-                if commit_attempt < 2:
-                    await asyncio.sleep(0.2 * (2 ** commit_attempt))
-            else:
-                logger.error("Balance/time+ledger commit not confirmed for request %s", request_id)
-                return False
-
-            stored_data = latest_data
-            new_balance = int(existing_entry["new_balance"])
-            new_access_until = float(existing_entry.get("new_access_until", 0) or 0)
-            credit_paid_at = (
-                _payment_timestamp_seconds(existing_entry.get("paid_at")) or credit_paid_at
-            )
-            provider_payment_at = (
-                _payment_timestamp_seconds(existing_entry.get("leaderboard_at"))
-                or provider_payment_at
-            )
+                    logger.error("Atomic payment+reward write not visible for request %s", request_id)
+                    return False
+                stored_data = latest_data
+                new_balance = int(existing_entry["new_balance"])
+                new_access_until = float(existing_entry.get("new_access_until", 0) or 0)
+                credit_paid_at = (
+                    _payment_timestamp_seconds(existing_entry.get("paid_at")) or credit_paid_at
+                )
+                provider_payment_at = (
+                    _payment_timestamp_seconds(existing_entry.get("leaderboard_at"))
+                    or provider_payment_at
+                )
 
         # This one-document write is the authoritative, idempotent balance commit.
         # The DB reads above use a projection; never replace the full in-memory
@@ -17948,8 +17736,8 @@ async def _finish_deposit(context: ContextTypes.DEFAULT_TYPE, request_id: str,
             "payment_reference_hash": ledger_key,
             "payment_provider": (
                 "manual_admin" if manual_mode else
-                ("nobelots_api_3" if provider_account == 3 else
-                 "nobelots_api_4" if provider_account == 4 else
+                ("nobelots_api_4" if provider_account == 4 else
+                 "nobelots_api_3" if provider_account == 3 else
                  "nobelots_api_2" if provider_account == 2 else "nobelots_api")
             ),
             "paid_at": paid_at,
@@ -18049,39 +17837,14 @@ async def recover_deposit_command(
         return
     if len(context.args) not in {1, 2}:
         await update.effective_message.reply_text(
-            f"{fancy('Usage:')} <code>/recoverdeposit &lt;RequestID&gt;</code>, "
-            f"<code>/recoverdeposit &lt;UTR&gt;</code> {fancy('ya')} "
+            f"{fancy('Usage:')} <code>/recoverdeposit &lt;UTR&gt;</code> {fancy('ya')} "
             f"<code>/recoverdeposit &lt;RequestID&gt; &lt;UTR&gt;</code>",
             parse_mode="HTML",
         )
         return
 
-    await refresh_payment_state_from_mongodb()
-    first_arg = context.args[0].strip().upper()
-    request_id = first_arg if len(context.args) == 2 else None
+    request_id = context.args[0].strip().upper() if len(context.args) == 2 else None
     utr = context.args[-1].strip().upper()
-    if len(context.args) == 1:
-        possible_request = deposit_requests.get(first_arg)
-        if (isinstance(possible_request, dict)
-                and int(possible_request.get("user_id", 0)) == int(user.id)):
-            request_id = first_arg
-            if possible_request.get("status") == "paid":
-                await update.effective_message.reply_text(
-                    f"✅ {fancy('Is request ka balance ledger mein already credited hai.')} "
-                    f"{fancy('Request:')} <code>{html.escape(first_arg)}</code>",
-                    parse_mode="HTML",
-                )
-                return
-            utr = str(possible_request.get("recovery_utr")
-                      or possible_request.get("utr") or "").strip().upper()
-            if not utr:
-                await update.effective_message.reply_text(
-                    f"{fancy('Is request ka UTR saved nahi hai. Recovery ke liye')} "
-                    f"<code>/recoverdeposit {html.escape(first_arg)} &lt;UTR&gt;</code> "
-                    f"{fancy('bhejein.')}",
-                    parse_mode="HTML",
-                )
-                return
     if not re.fullmatch(r"(?:\d{12}|\d{10}|FMPIB[A-Z0-9]{5,})", re.sub(r"\s+", "", utr)):
         await update.effective_message.reply_text(fancy("❌ UTR format sahi nahi lag raha."))
         return
@@ -18119,41 +17882,6 @@ async def recover_deposit_command(
         fancy("🔎 Saved QR session ke against provider se payment verify kar raha hoon...")
     )
     for candidate_id, info in candidates:
-        # The normal verification path persists this identity only after the
-        # provider has confirmed the UTR, QR transaction ID and amount. Reuse
-        # that durable proof before asking the provider to consume the same UTR
-        # again; the ledger write in _finish_deposit remains idempotent and
-        # authoritative.
-        verified_transaction_id = str(
-            info.get("verified_transaction_id", "")
-        ).strip()
-        verified_payment_reference = str(
-            info.get("verified_payment_reference", "")
-        ).strip()
-        if (info.get("mode") != "manual"
-                and verified_transaction_id
-                and verified_payment_reference):
-            saved_verified_payment = {
-                "verified": True,
-                "verification_source": "nobelots_api",
-                "transaction_id": verified_transaction_id,
-                "payment_reference": verified_payment_reference,
-                "amount": info.get("amount"),
-                "paid_at": info.get("verified_payment_at"),
-            }
-            if await _finish_deposit(context, candidate_id, saved_verified_payment):
-                await status_message.edit_text(
-                    f"✅ {fancy('Saved verified payment recovered and balance credited. Request:')} "
-                    f"<code>{candidate_id}</code>",
-                    parse_mode="HTML",
-                )
-            else:
-                await status_message.edit_text(
-                    f"⚠️ {fancy('Provider-verified payment proof was found, but MongoDB ledger credit is still not confirmed. No duplicate credit was issued. Request:')} "
-                    f"<code>{candidate_id}</code>",
-                    parse_mode="HTML",
-                )
-            return
         try:
             payment = await _nobelots_verify_payment(info, utr)
         except PaymentProviderError as exc:
@@ -18310,7 +18038,6 @@ async def deposit_countdown_job(context: ContextTypes.DEFAULT_TYPE) -> None:
 async def process_custom_deposit_amount(
     update: Update, context: ContextTypes.DEFAULT_TYPE, amount: int,
     manual: bool = False, provider_account: int = 1,
-    manual_upi_slot: int = 1,
 ) -> bool:
     user_id = int(update.effective_user.id)
     retry_state = "waiting_manual_custom_amount" if manual else "waiting_deposit_custom_amount"
@@ -18322,8 +18049,7 @@ async def process_custom_deposit_amount(
             fancy("⏳ Amount mil gaya. Payment QR bana raha hoon; please wait.")
         )
         if manual:
-            completed = await send_manual_deposit_prompt(
-                update, context, amount, manual_upi_slot=manual_upi_slot)
+            completed = await send_manual_deposit_prompt(update, context, amount)
         else:
             completed = await send_deposit_qr_prompt(
                 update, context, amount, provider_account=provider_account)
@@ -18359,7 +18085,7 @@ async def process_custom_deposit_amount(
 async def send_manual_deposit_prompt(
     update: Update, context: ContextTypes.DEFAULT_TYPE, amount: int,
     topup_type: str = "points", time_hours: Optional[float] = None,
-    time_minutes: Optional[int] = None, manual_upi_slot: int = 1,
+    time_minutes: Optional[int] = None,
 ) -> bool:
     amount = int(amount)
     topup_type = "time" if topup_type == "time" else "points"
@@ -18393,12 +18119,7 @@ async def send_manual_deposit_prompt(
         await update.effective_message.reply_text(
             active_deposit_message(active_request[0]), parse_mode="HTML")
         return False
-    manual_upi_slot = int(manual_upi_slot) if int(manual_upi_slot) in (1, 2) else 1
-    upi_id = get_manual_upi_id(manual_upi_slot)
-    if not upi_id:
-        await update.effective_message.reply_text(
-            fancy(f"❌ Manual UPI {manual_upi_slot} admin panel mein configure nahi hai."))
-        return False
+    upi_id = str(upi_settings.get("manual_upi_id", upi_settings.get("upi_id", "merchant@upi"))).strip()
     request_id = "M" + uuid.uuid4().hex[:11].upper()
     created_ms = int(time.time() * 1000)
     qr_uri = f"upi://pay?pa={quote(upi_id)}&pn={quote(upi_settings.get('name', 'Krishna Store'))}&am={amount}&cu=INR"
@@ -18413,7 +18134,7 @@ async def send_manual_deposit_prompt(
         f'{payment_premium_emoji("upi")} <b>𝐔𝐏𝐈 𝐃ᴇᴘᴏꜱɪᴛ</b>\n\n'
         f'{payment_premium_emoji("field")} <b>𝐑ᴇǫᴜᴇsᴛ 𝐈ᴅ:</b> <code>{request_id}</code>\n'
         f'{payment_premium_emoji("field")} <b>𝐀ᴍᴏᴜɴᴛ:</b> <b>₹{amount} ~ {html.escape(reward_caption)}</b>\n'
-        f'{payment_premium_emoji("field")} <b>𝐌ᴇᴛʜᴏᴅ:</b> Manual UPI {manual_upi_slot}\n'
+        f'{payment_premium_emoji("field")} <b>𝐌ᴇᴛʜᴏᴅ:</b> Manual\n'
         f'{payment_premium_emoji("field")} <b>𝐔𝐏𝐈:</b> <code>{html.escape(upi_id)}</code>\n'
         f'{payment_premium_emoji("field")} <b>𝐓ɪᴍᴇ 𝐋ᴇꜰᴛ:</b> <b>05:00</b>\n\n'
         f'{payment_premium_emoji("scan")} <b>𝐒ᴄᴀɴ 𝐓ʜᴇ 𝐐𝐑 𝐂ᴏᴅᴇ 𝐀ɴᴅ 𝐂ᴏᴍᴘʟᴇᴛᴇ 𝐘ᴏᴜʀ 𝐏ᴀʏᴍᴇɴᴛ.</b>\n'
@@ -18428,7 +18149,7 @@ async def send_manual_deposit_prompt(
         "expires_ms": created_ms + PAYMENT_SESSION_SECONDS * 1000,
         "topup_type": topup_type, "time_minutes": time_minutes, "time_hours": time_hours,
         "message_id": sent.message_id, "chat_id": int(update.effective_chat.id), "caption_template": caption,
-        "upi_id": upi_id, "manual_upi_slot": manual_upi_slot,
+        "upi_id": upi_id,
     }
     try:
         saved = await db_save_doc(col_deposits, "deposit_requests", deposit_requests)
@@ -18593,7 +18314,7 @@ async def send_deposit_qr_prompt(
 
 
 OWNER_SCAN_REVIEW_LABELS = {
-    "text_filter": "🧹 SMS Text-Filter Matches",
+    "ping_inconclusive": "📡 Ping Recheck Inconclusive",
     "under_min_messages": f"📉 Removed: Under {FIREBASE_MIN_DEVICE_MESSAGES} Messages",
     "active_24h": "⏱ Active in Last 24 Hours",
     "outside_24h": "🕒 Outside Last 24 Hours",
@@ -18852,8 +18573,161 @@ def configured_firebase_cleanup_roots() -> Dict[str, List[str]]:
     return roots
 
 
+async def start_owner_zero_online_scan(query: Any) -> None:
+    if not query or not getattr(query, "from_user", None) or query.from_user.id != OWNER_ID:
+        if query:
+            await safe_query_answer(query, "Owner only.", show_alert=True)
+        return
+    if manual_scan_pending or rescan_lock.locked():
+        await safe_edit_message_html(
+            query,
+            "⏳ Firebase discovery already chal rahi hai. Complete hone ke baad dobara try karein.",
+            InlineKeyboardMarkup([[InlineKeyboardButton(
+                btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")]]))
+        return
+
+    roots = configured_firebase_cleanup_roots()
+    if not roots:
+        await safe_edit_message_html(
+            query, "Koi valid Firebase database configured nahi hai.",
+            InlineKeyboardMarkup([[InlineKeyboardButton(
+                btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")]]))
+        return
+
+    await safe_query_answer(query)
+    await safe_edit_message_html(
+        query,
+        f"🔎 <b>{len(roots)} Firebase databases check ho rahe hain...</b>\n"
+        f"Max {FIREBASE_SCAN_MAX_CONCURRENCY} workers. Timeout/unknown data remove nahi hoga.",
+        None, parse_mode="HTML")
+    await rescan_lock.acquire()
+    try:
+        results = await scan_firebase_urls_for_zero_online(list(roots))
+    finally:
+        rescan_lock.release()
+    candidates = [url for url, result in results.items()
+                  if result.get("status") in {"zero_online", "empty"}]
+    tallies = {
+        state: sum(result.get("status") == state for result in results.values())
+        for state in ("zero_online", "has_online", "indeterminate", "unverified", "empty")
+    }
+    owner_zero_online_cleanup_pending.clear()
+    if candidates:
+        owner_zero_online_cleanup_pending.update({
+            "urls": candidates, "created_at": time.time(),
+            "server_map": roots,
+        })
+    lines = [
+        "🔎 <b>Firebase 0-Online Scan Preview</b>",
+        "━━━━━━━━━━━━━━━━━━━━━━",
+        f"Databases checked: <code>{len(results)}</code>",
+        f"✅ Verified 0 online (non-empty): <code>{tallies['zero_online']}</code>",
+        f"🟢 Online found: <code>{tallies['has_online']}</code>",
+        f"⚠️ Unknown/incomplete: <code>{tallies['indeterminate'] + tallies['unverified']}</code>",
+        f"📭 Empty snapshot (eligible for cleanup): <code>{tallies['empty']}</code>",
+    ]
+    if candidates:
+        lines.append("\n<b>Verified candidates (bot config only):</b>")
+        for url in candidates[:12]:
+            details = results[url]
+            lines.append(
+                f"• <code>{html.escape(url)}</code> — "
+                f"{details.get('devices', 0)} devices; 0 online")
+        if len(candidates) > 12:
+            lines.append(f"…plus {len(candidates) - 12} more.")
+        lines.append(
+            "\nConfirm par candidates ko ek baar phir check kiya jayega. "
+            "Sirf still-verified zero-online URLs config/cache se remove honge.")
+        keyboard = [[InlineKeyboardButton(
+            f"✅ Recheck & Remove {len(candidates)}",
+            callback_data="owner_zero_online_confirm")], [InlineKeyboardButton(
+            btn_fancy(title_case("Cancel")), callback_data="owner_zero_online_cancel")]]
+    else:
+        lines.append("\nKoi confirmed zero-online database nahi mila; kuch remove nahi kiya.")
+        keyboard = [[InlineKeyboardButton(
+            btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")]]
+    await safe_edit_message_html(
+        query, "\n".join(lines), InlineKeyboardMarkup(keyboard), parse_mode="HTML")
 
 
+async def confirm_owner_zero_online_removal(
+    query: Any, context: ContextTypes.DEFAULT_TYPE,
+) -> None:
+    if not query or not getattr(query, "from_user", None) or query.from_user.id != OWNER_ID:
+        if query:
+            await safe_query_answer(query, "Owner only.", show_alert=True)
+        return
+    pending = owner_zero_online_cleanup_pending.copy()
+    candidates = pending.get("urls", [])
+    created_at = pending.get("created_at", 0)
+    if not candidates or time.time() - float(created_at or 0) > 600:
+        owner_zero_online_cleanup_pending.clear()
+        await safe_edit_message_html(
+            query, "⏳ Cleanup preview expire ho gaya. Pehle fresh scan karein.",
+            InlineKeyboardMarkup([[InlineKeyboardButton(
+                "🔎 Scan Again", callback_data="owner_zero_online_scan")]]))
+        return
+    if manual_scan_pending or rescan_lock.locked():
+        await safe_edit_message_html(
+            query, "⏳ Firebase discovery scan running hai. Thodi der baad confirm dobara karein.",
+            InlineKeyboardMarkup([[InlineKeyboardButton(
+                "🔎 Scan Again", callback_data="owner_zero_online_scan")]]))
+        return
+
+    await safe_query_answer(query)
+    await safe_edit_message_html(
+        query,
+        "🔁 <b>Confirmation ke waqt candidates recheck ho rahe hain...</b>\n"
+        "Online/unknown nikla to remove nahi hoga.", None, parse_mode="HTML")
+    await rescan_lock.acquire()
+    removed_urls: List[str] = []
+    remove_result: Dict[str, Any] = {"status": "not_found", "removed_urls": [],
+                                     "removed_devices": 0}
+    recheck: Dict[str, Dict[str, Any]] = {}
+    try:
+        recheck = await scan_firebase_urls_for_zero_online(candidates)
+        still_zero = [url for url, result in recheck.items()
+                      if result.get("status") in {"zero_online", "empty"}]
+        remove_result = await remove_firebase_urls_while_scan_locked(still_zero)
+        if remove_result.get("status") == "removed":
+            removed_urls = list(remove_result.get("removed_urls", []))
+    finally:
+        rescan_lock.release()
+        owner_zero_online_cleanup_pending.clear()
+
+    now_online = sum(result.get("status") == "has_online" for result in recheck.values())
+    indeterminate = sum(result.get("status") not in {"zero_online", "has_online"}
+                        for result in recheck.values())
+    lines = [
+        "🧹 <b>Firebase cleanup result</b>",
+        f"Removed from bot config: <code>{len(removed_urls)}</code>",
+        f"Cached devices cleared: <code>{remove_result.get('removed_devices', 0)}</code>",
+        f"Now online (kept): <code>{now_online}</code>",
+        f"Unknown/empty or skipped: <code>{indeterminate}</code>",
+        "Only Firebase URL config and bot cache changed; remote RTDB data was not deleted.",
+    ]
+    if remove_result.get("status") == "save_failed":
+        lines.append("⚠️ Database save failed; config/cache rollback attempted, so no URLs are reported as removed.")
+    await safe_edit_message_html(
+        query, "\n".join(lines),
+        InlineKeyboardMarkup([[InlineKeyboardButton(
+            btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")]]),
+        parse_mode="HTML")
+
+    txt = "\n".join(removed_urls) + ("\n" if removed_urls else "# No Firebase URLs removed.\n")
+    document = BytesIO(txt.encode("utf-8"))
+    document.name = "removefirebase.txt"
+    try:
+        await context.bot.send_document(
+            chat_id=OWNER_ID, document=document, filename="removefirebase.txt",
+            caption=f"Verified zero-online Firebase URLs removed: {len(removed_urls)}",
+            connect_timeout=15.0, read_timeout=60.0, write_timeout=120.0,
+            pool_timeout=10.0)
+    except Exception as exc:
+        logger.warning("Could not send removefirebase.txt (%s)", type(exc).__name__)
+        await safe_query_answer(
+            query, "Removal done, but TXT delivery failed; check bot DM permissions.",
+            show_alert=True)
 
 
 def build_broadcast_controls(status: str) -> Optional[InlineKeyboardMarkup]:
@@ -19302,8 +19176,6 @@ async def button_handler(
 
     user_id = query.from_user.id
     chat = update.effective_chat
-    if (chat is None or chat.type == "private") and data != "main_menu":
-        await _refresh_one_user_balance_cache(user_id, refresh_access_state=True)
     if (payment_callback and chat is not None
             and chat.type != "private"):
         try:
@@ -19359,12 +19231,89 @@ async def button_handler(
             pass
         return
 
-    # Legacy verification and join-check buttons now open the menu directly.
-    if data in {
-        "start_after_verification", "start_after_failed_verification",
-        "check_join_status",
-    }:
+    # Enforce required channel/group membership for regular users while
+    # keeping the check bounded and giving an explicit retry action on timeout.
+    if data in {"start_after_verification", "start_after_failed_verification"}:
         await show_main_menu(query, context, user_id, user_first_name, is_callback=True, force_recheck=False)
+        return
+
+    force_recheck = data == "check_join_status"
+    membership_unverified = False
+    if is_admin(user_id):
+        is_fully_joined = True
+        membership_markup = InlineKeyboardMarkup([])
+    elif (not force_recheck
+          and full_membership_cache.get(user_id, 0.0) > time.time()):
+        # Normal navigation must not wait for repeated Telegram membership calls.
+        is_fully_joined = True
+        membership_markup = InlineKeyboardMarkup([])
+    else:
+        try:
+            membership_markup, is_fully_joined = await asyncio.wait_for(
+                get_dynamic_force_join_markup(
+                    context.bot, user_id, force_recheck=force_recheck),
+                timeout=FORCE_JOIN_BATCH_TIMEOUT_SECONDS + 1.0,
+            )
+            membership_unverified = is_fully_joined is None
+        except Exception as exc:
+            logger.warning("Membership callback check failed for user %s (%s)",
+                           user_id, type(exc).__name__)
+            membership_markup = InlineKeyboardMarkup([[
+                InlineKeyboardButton(
+                    btn_fancy(title_case("Check Join Status")),
+                    callback_data="check_join_status")]])
+            is_fully_joined = None
+            membership_unverified = True
+
+        if is_fully_joined is True:
+            full_membership_cache[user_id] = (
+                time.time() + MEMBERSHIP_CACHE_TTL_SECONDS)
+        else:
+            full_membership_cache.pop(user_id, None)
+
+    if data == "check_join_status":
+        if is_fully_joined:
+            # After joining, always show the device gate before exposing the bot menu.
+            if not is_user_verified(user_id) and not is_verification_failed(user_id):
+                verification_text, verification_markup = build_verification_prompt()
+                await safe_edit_message_html(query, verification_text, reply_markup=verification_markup)
+            else:
+                await show_main_menu(query, context, user_id, user_first_name, is_callback=True, force_recheck=False)
+            try:
+                await safe_query_answer(query, fancy(title_case("membership verified successfully!")), show_alert=True)
+            except Exception:
+                pass
+            return
+        else:
+            try:
+                if membership_unverified:
+                    alert_text = fancy(title_case(
+                        "membership verify nahi hua; kuch seconds baad check join status dobara dabayein."))
+                else:
+                    alert_text = fancy(title_case(
+                        "must join all channels & groups! kripya pehle sabhi join karein."))
+                await safe_query_answer(query, f"❌ {alert_text}", show_alert=True)
+            except Exception:
+                pass
+            return
+
+    if (is_fully_joined and not is_user_verified(user_id)
+            and not is_verification_failed(user_id)):
+        verification_text, verification_markup = build_verification_prompt()
+        await safe_edit_message_html(query, verification_text, reply_markup=verification_markup)
+        return
+
+    if not is_fully_joined:
+        try:
+            if membership_unverified:
+                alert_text = fancy(title_case(
+                    "membership verify nahi hua; kuch seconds baad dobara try karein."))
+            else:
+                alert_text = fancy(title_case(
+                    "must join all channels & groups! kripya pehle sabhi join karein."))
+            await safe_query_answer(query, f"❌ {alert_text}", show_alert=True)
+        except Exception:
+            pass
         return
 
     if data == "owner_scan_numbers":
@@ -19374,8 +19323,27 @@ async def button_handler(
         await render_owner_scan_review(query)
         return
 
+    if data == "owner_zero_online_scan":
+        if user_id != OWNER_ID:
+            await safe_query_answer(query, "Owner only.", show_alert=True)
+            return
+        await start_owner_zero_online_scan(query)
+        return
 
+    if data == "owner_zero_online_confirm":
+        if user_id != OWNER_ID:
+            await safe_query_answer(query, "Owner only.", show_alert=True)
+            return
+        await confirm_owner_zero_online_removal(query, context)
+        return
 
+    if data == "owner_zero_online_cancel":
+        if user_id != OWNER_ID:
+            await safe_query_answer(query, "Owner only.", show_alert=True)
+            return
+        owner_zero_online_cleanup_pending.clear()
+        await render_admin_panel_ui(query, user_id)
+        return
 
     if data.startswith("owner_scan_cat_"):
         if user_id != OWNER_ID:
@@ -19476,58 +19444,6 @@ async def button_handler(
             return
         data = "admin_zero_pool_rescan"
 
-    if data == "admin_replace_pool_rescan":
-        if not is_admin(user_id):
-            return
-        await safe_edit_message_html(
-            query,
-            "⚠️ <b>Replace &amp; Rescan confirmation</b>\n\n"
-            "This will set the current cached number pool to <b>zero</b>, then scan all configured Firebase databases again with <b>50 workers</b>. "
-            "Each device history scan reads up to <b>300 messages</b> and follows all existing filters/rules. "
-            "Temporary errors are retried; if retries are exhausted, the previous pool is restored.\n\n"
-            "Continue?",
-            InlineKeyboardMarkup([
-                [InlineKeyboardButton(
-                    btn_fancy(title_case("✅ Confirm Replace & Rescan")),
-                    callback_data="admin_replace_pool_rescan_confirm")],
-                [InlineKeyboardButton(
-                    btn_fancy(title_case("Cancel")), callback_data="admin_panel")],
-            ]),
-        )
-        return
-
-    if data == "admin_replace_pool_rescan_confirm":
-        if not is_admin(user_id):
-            return
-        if manual_scan_pending or fast_scan_active or rescan_lock.locked():
-            await safe_query_answer(
-                query, "Another Firebase scan is already running.", show_alert=True)
-            return
-        begin_access_time_pause("replace_scan")
-        scan_was_cancelled = await cancel_active_scan_for_fast_scan()
-        manual_scan_pending = True
-        zero_pool_rescan_active = True
-        restart_note = (
-            "The previous Firebase scan was cancelled and this replace scan is taking over."
-            if scan_was_cancelled else
-            "The replace scan is starting now."
-        )
-        await safe_edit_message_html(
-            query,
-            "♻️ <b>Replace &amp; rescan starting (50 workers).</b>\n\n"
-            f"{restart_note}\n"
-            "The cached number pool will be zeroed first. Every configured Firebase device will then be rescanned with the existing rules and up to 300 history messages.",
-            InlineKeyboardMarkup([[
-                InlineKeyboardButton(
-                    btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")
-            ]]),
-        )
-        asyncio.create_task(
-            run_replace_pool_rescan_and_report(
-                context.bot, query.message.chat_id, query.message.message_id)
-        )
-        return
-
     if data == "admin_zero_pool_rescan":
         if not is_admin(user_id):
             return
@@ -19542,9 +19458,9 @@ async def button_handler(
         )
         await safe_edit_message_html(
             query,
-            "➕ <b>Full Additive Firebase scan starting (50 workers).</b>\n\n"
+            "♻️ <b>Full Replacement Firebase scan starting (50 workers).</b>\n\n"
             f"{restart_note}\n"
-            "Existing device pool safe rahega. Sabhi configured Firebase devices scan honge; naye eligible numbers add honge aur matching numbers ka data refresh hoga.",
+            "Auto Scan jaisa complete inspection chalega; current pool safe rahega aur successful Firebase results ke saath eligible devices refresh/merge honge. Confirmed down devices health checker remove karega.",
             InlineKeyboardMarkup([[
                 InlineKeyboardButton(btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")
             ]]),
@@ -19586,93 +19502,10 @@ async def button_handler(
         )
         return
 
-    if data.startswith("set_app_otp_cost_"):
+    if data.startswith("set_type_format_") or data.startswith("set_type_sender_") or data.startswith("set_type_keyword_") or data.startswith("set_type_desc_"):
         if not is_admin(user_id):
             return
-        app_name = data.replace("set_app_otp_cost_", "", 1)
-        if not app_name:
-            await safe_query_answer(query, "App name missing", show_alert=True)
-            return
-        context.user_data["temp_custom_app_name"] = app_name
-        user_search_state[user_id] = "waiting_custom_app_otp_cost"
-        await safe_edit_message_html(
-            query,
-            f"💰 <b>App OTP price:</b> <code>{html.escape(app_name)}</code>\n\n"
-            f"Current price: <code>₹{get_custom_app_otp_cost(app_name)}</code> per session's first OTP.\n"
-            f"Naya price/points bhejein (0 se ₹{MAX_OTP_COST} tak); yahi amount har first OTP/session par balance se deduct hoga.\n"
-            "Default price ₹2 hai.",
-            InlineKeyboardMarkup([[InlineKeyboardButton(
-                btn_fancy(title_case("Cancel")),
-                callback_data="admin_manage_custom_apps")]]),
-            parse_mode="HTML")
-        return
-
-    if (data.startswith("set_type_format_") or data.startswith("set_type_sender_")
-            or data.startswith("set_type_keyword_")
-            or data.startswith("set_type_desc_")
-            or data.startswith("set_app_otp_digits_")
-            or data.startswith("remove_app_otp_digits_")):
-        if not is_admin(user_id):
-            return
-        if data.startswith("remove_app_otp_digits_"):
-            app_name = data.replace("remove_app_otp_digits_", "", 1)
-            previous_apps = copy.deepcopy(custom_apps_data)
-            app_info = custom_apps_data.get(app_name)
-            removed = isinstance(app_info, dict) and "otp_length" in app_info
-            if removed:
-                app_info.pop("otp_length", None)
-                async with json_lock:
-                    saved = await db_save_doc(
-                        col_custom_apps, "custom_apps", custom_apps_data)
-                    if not saved:
-                        custom_apps_data.clear()
-                        custom_apps_data.update(previous_apps)
-                if not saved:
-                    await safe_edit_message_html(
-                        query,
-                        "❌ OTP digit setting save nahi hui; purani setting unchanged hai.",
-                        InlineKeyboardMarkup([[InlineKeyboardButton(
-                            btn_fancy(title_case("Manage Custom Apps")),
-                            callback_data="admin_manage_custom_apps")]]),
-                    )
-                    return
-            await safe_edit_message_html(
-                query,
-                (f"✅ <b>{html.escape(str(app_name))}</b> ka fixed OTP digit rule "
-                 "remove ho gaya. Ab app generic 4–10 digit OTP parser use karega."
-                 if removed else
-                 f"ℹ️ <b>{html.escape(str(app_name))}</b> par koi fixed OTP digit rule set nahi tha."),
-                InlineKeyboardMarkup([[InlineKeyboardButton(
-                    btn_fancy(title_case("Manage Custom Apps")),
-                    callback_data="admin_manage_custom_apps")]]),
-                parse_mode="HTML")
-            return
-        if data.startswith("set_app_otp_digits_"):
-            app_name = data.replace("set_app_otp_digits_", "", 1)
-            context.user_data["temp_custom_app_name"] = app_name
-            user_search_state[user_id] = "waiting_custom_app_otp_length"
-            current_app = custom_apps_data.get(app_name, {})
-            current_length = (
-                current_app.get("otp_length")
-                if isinstance(current_app, dict) else None)
-            current_label = (
-                f"Current setting: <code>{current_length} digits</code>.\n\n"
-                if str(current_length).isdigit() else "")
-            await safe_edit_message_html(
-                query,
-                f"🔢 <b>OTP Digits:</b> <code>{html.escape(str(app_name))}</code>\n\n"
-                f"{current_label}Exact OTP code ki length bhejein (4–10 digits).\n"
-                f"Example: <code>6</code>. Matching-length code ya configured app keyword par SMS notify hoga.",
-                InlineKeyboardMarkup([
-                    [InlineKeyboardButton(
-                        btn_fancy(title_case("✖ Remove Fixed Digits")),
-                        callback_data=f"remove_app_otp_digits_{app_name}")],
-                    [InlineKeyboardButton(
-                        btn_fancy(title_case("Cancel")),
-                        callback_data="admin_manage_custom_apps")],
-                ]),
-                parse_mode="HTML")
-        elif data.startswith("set_type_desc_"):
+        if data.startswith("set_type_desc_"):
             app_name = data.replace("set_type_desc_", "")
             context.user_data["temp_custom_app_name"] = app_name
             user_search_state[user_id] = "waiting_custom_app_desc"
@@ -19725,9 +19558,7 @@ async def button_handler(
             [InlineKeyboardButton(btn_fancy(title_case("Format")), callback_data=f"set_type_format_{app_name}"),
              InlineKeyboardButton(btn_fancy(title_case("Sender Name")), callback_data=f"set_type_sender_{app_name}")],
             [InlineKeyboardButton(btn_fancy(title_case("Word Match")), callback_data=f"set_type_keyword_{app_name}"),
-             InlineKeyboardButton(btn_fancy(title_case("OTP Digits")), callback_data=f"set_app_otp_digits_{app_name}")],
-            [InlineKeyboardButton(btn_fancy(title_case("✖ Remove Fixed Digits")), callback_data=f"remove_app_otp_digits_{app_name}")],
-            [InlineKeyboardButton(btn_fancy(title_case("Description")), callback_data=f"set_type_desc_{app_name}")],
+             InlineKeyboardButton(btn_fancy(title_case("Description")), callback_data=f"set_type_desc_{app_name}")],
             [InlineKeyboardButton(btn_fancy(title_case("Manage Custom Apps")), callback_data="admin_manage_custom_apps")]
         ])
         await safe_edit_message_html(
@@ -19740,8 +19571,6 @@ async def button_handler(
         return
 
     elif data in {"apps_otp_menu", "yono_category_menu"}:
-        if await resume_active_session_dashboard(query, context, user_id):
-            return
         user_custom_app_session.pop(user_id, None)
         user_current_screen[user_id] = "other"
         await render_apps_otp_menu(query, context, user_id, page_idx=0)
@@ -19854,6 +19683,7 @@ async def button_handler(
             return
 
         user_custom_app_session[user_id] = app_name
+        app_price = get_custom_app_otp_cost(app_name)
         if not servers_data:
             await safe_edit_message_html(query, fancy("No servers configured."))
             return
@@ -19863,7 +19693,7 @@ async def button_handler(
             cnt = len(recent_otp_device_pool(srv_name))
             keyboard.append(
                 [InlineKeyboardButton(
-                    btn_fancy(f"{srv_name} [{app_name} | Nodes: {cnt}]"),
+                    btn_fancy(f"{srv_name} [{app_name} | ₹{app_price} | Nodes: {cnt}]"),
                     callback_data=f"app_srv_{app_name}_{srv_name}",
                     api_kwargs={"icon_custom_emoji_id": "6260359706632525394"},
                 )]
@@ -19876,14 +19706,12 @@ async def button_handler(
         app_desc = ""
         if isinstance(app_info, dict) and app_info.get("description"):
             app_desc = f"\n\n{app_info.get('description')}\n"
-        app_cost = get_custom_app_otp_cost(app_name)
 
         prompt_text = (
             '<tg-emoji emoji-id="6066881823768583619">☑️</tg-emoji> '
             f'<b>{fancy("Selected App:")} {html.escape(str(app_name))}</b>'
-            f"{app_desc}\n"
-            f'<b>{fancy("Price per first OTP in this session:")}</b> '
-            f'<code>₹{app_cost}</code>\n\n'
+            f' · <b>First OTP/session: ₹{app_price}</b>'
+            f"{app_desc}\n\n"
             '<tg-emoji emoji-id="5042186567783809934">🌐</tg-emoji> '
             f'<b>{fancy("Choose Your Preferred Server")}</b>\n\n'
             f'✦ {fancy("Select The Server From Which You Want To Get Your Number.")}\n\n'
@@ -19908,7 +19736,7 @@ async def button_handler(
             await show_device_dashboard(
                 query, user_id, srv_name,
                 random.randint(0, len(server_pool) - 1), return_to_grid=False,
-                context=context, fast_response=True)
+                context=context)
         elif mode == "grid":
             try:
                 server_pool = await get_user_available_device_pool(user_id, srv_name)
@@ -19918,7 +19746,7 @@ async def button_handler(
                 await safe_query_answer(query, "Number use verify nahi ho saka. Dobara try karein.", show_alert=True)
                 return
             if not server_pool:
-                await safe_query_answer(query, "Is server par abhi koi active number nahi hai.", show_alert=True)
+                await safe_query_answer(query, "Aapko OTP mil chuke numbers repeat nahi honge; is server par ab koi unused number nahi hai.", show_alert=True)
                 return
             items_per_page = 6
             total_pages = max(1, (len(server_pool) + items_per_page - 1) // items_per_page)
@@ -19972,24 +19800,14 @@ async def button_handler(
             return
 
         keyboard = [
-            [InlineKeyboardButton(
-                btn_fancy(title_case("Single Number")),
-                callback_data=f"app_mode_single_{app_name}_{srv_name}")],
-            [InlineKeyboardButton(
-                btn_fancy(title_case("Choose Number (Grid)")),
-                callback_data=f"app_mode_grid_{app_name}_{srv_name}")],
+            [InlineKeyboardButton(btn_fancy(title_case("Single Number")), callback_data=f"app_mode_single_{app_name}_{srv_name}")],
+            [InlineKeyboardButton(btn_fancy(title_case("Multiple Number (Grid)")), callback_data=f"app_mode_grid_{app_name}_{srv_name}")],
+            [InlineKeyboardButton(btn_fancy(title_case("Multiple Number (10)")), callback_data=f"app_mode_multiple_{app_name}_{srv_name}")],
+            [InlineKeyboardButton(btn_fancy(title_case("Back")), callback_data=f"select_app_{app_name}")],
         ]
-        if can_use_multiple_number_mode(user_id):
-            keyboard.append([InlineKeyboardButton(
-                btn_fancy(title_case(
-                    f"Multiple Number ({multiple_number_limit_for_user(user_id)})")),
-                callback_data=f"app_mode_multiple_{app_name}_{srv_name}")])
-        keyboard.append([InlineKeyboardButton(
-            btn_fancy(title_case("Back")), callback_data=f"select_app_{app_name}")])
         mode_prompt = (
             '<tg-emoji emoji-id="6066881823768583619">☑️</tg-emoji> '
-            f'<b>{fancy("Selected App:")} {html.escape(str(app_name))}</b> · '
-            f'<b>Price: ₹{get_custom_app_otp_cost(app_name)}</b>\n\n'
+            f'<b>{fancy("Selected App:")} {html.escape(str(app_name))}</b>\n\n'
             f'<tg-emoji emoji-id="6260359706632525394">🔔</tg-emoji> '
             f'<b>{html.escape(str(srv_name))}</b>\n\n'
             '<tg-emoji emoji-id="6260518508753326995">✅</tg-emoji> '
@@ -20018,6 +19836,26 @@ async def button_handler(
             await safe_query_answer(query, "Admin access required.", show_alert=True)
             return
         await render_admin_custom_apps_menu(query, user_id, page_idx=0)
+        return
+
+    elif data.startswith("admin_set_app_price_"):
+        if not is_admin(user_id):
+            await safe_query_answer(query, "Admin access required.", show_alert=True)
+            return
+        app_name = data.removeprefix("admin_set_app_price_")
+        if app_name not in custom_apps_data:
+            await safe_query_answer(query, "App not found.", show_alert=True)
+            return
+        context.user_data["temp_custom_app_name"] = app_name
+        user_search_state[user_id] = "waiting_custom_app_price"
+        await safe_edit_message_html(
+            query,
+            f"💰 <b>OTP Price for {html.escape(str(app_name))}</b>\n\n"
+            f"Current price: <code>₹{get_custom_app_otp_cost(app_name)}</code> per session's first OTP.\n"
+            f"New price points bhejein (0 ya usse zyada; default ₹{DEFAULT_OTP_COST}):",
+            InlineKeyboardMarkup([[InlineKeyboardButton(
+                btn_fancy(title_case("Cancel")), callback_data="admin_manage_custom_apps")]]),
+            parse_mode="HTML")
         return
 
     elif data == "admin_add_custom_app":
@@ -20136,16 +19974,8 @@ async def button_handler(
     if data.startswith("manual_utr_"):
         request_id = data.replace("manual_utr_", "", 1)
         info = deposit_requests.get(request_id)
-        if not info:
-            try:
-                latest = await db_load_doc(col_deposits, "deposit_requests", {})
-                if isinstance(latest, dict):
-                    deposit_requests.update(latest)
-                    info = deposit_requests.get(request_id)
-            except Exception:
-                pass
         if not info or info.get("mode") != "manual" or int(info.get("user_id", 0)) != int(user_id) or info.get("status") != "pending":
-            await safe_query_answer(query, fancy("Manual request nahi mila ya QR expire ho gaya."), show_alert=True)
+            await safe_query_answer(query, fancy("Manual request nahi mila."), show_alert=True)
             return
         if int(time.time() * 1000) >= int(info.get("expires_ms", 0)):
             info.update({"status": "expired", "expired_at": time.time()})
@@ -20277,17 +20107,9 @@ async def button_handler(
     if data.startswith("check_deposit_"):
         request_id = data.replace("check_deposit_", "", 1)
         info = deposit_requests.get(request_id)
-        if not info:
-            try:
-                latest = await db_load_doc(col_deposits, "deposit_requests", {})
-                if isinstance(latest, dict):
-                    deposit_requests.update(latest)
-                    info = deposit_requests.get(request_id)
-            except Exception:
-                pass
         if not info or int(info.get("user_id", 0)) != int(user_id):
             if query.message:
-                await query.message.reply_text(fancy("❌ Deposit session nahi mila. QR expire hua ho sakta hai; naya QR generate karein."))
+                await query.message.reply_text(fancy("❌ Deposit session nahi mila."))
             return
         if info.get("status") == "paid":
             if query.message:
@@ -20412,10 +20234,8 @@ async def button_handler(
             await safe_query_answer(query, "Offer unavailable; refresh Time Top-up.", show_alert=True)
             return
         if is_manual_time:
-            await safe_edit_message_html(
-                query, payment_upi_selection_prompt(),
-                build_manual_upi_keyboard("time", offer_amount, offer_minutes),
-                parse_mode="HTML")
+            await send_manual_deposit_prompt(
+                update, context, offer_amount, topup_type="time", time_minutes=offer_minutes)
         else:
             await safe_edit_message_html(
                 query,
@@ -20473,10 +20293,9 @@ async def button_handler(
         return
 
     elif data == "deposit_manual_time":
-        amount, minutes = get_time_topup_package_price(), get_time_topup_package_minutes()
-        await safe_edit_message_html(
-            query, payment_upi_selection_prompt(),
-            build_manual_upi_keyboard("time", amount, minutes), parse_mode="HTML")
+        await send_manual_deposit_prompt(
+            update, context, get_time_topup_package_price(),
+            topup_type="time", time_minutes=get_time_topup_package_minutes())
         return
 
     elif data == "deposit_auto":
@@ -20498,52 +20317,18 @@ async def button_handler(
     elif data == "deposit_manual":
         await safe_edit_message_html(
             query,
-            payment_upi_selection_prompt(), build_manual_upi_keyboard(),
-            parse_mode="HTML",
+            f'{payment_premium_emoji("amount")} <b>𝐂ʜᴏᴏsᴇ 𝐘ᴏᴜʀ 𝐃ᴇᴘᴏꜱɪᴛ 𝐀ᴍᴏᴜɴᴛ</b>\n\n'
+            f'{payment_premium_emoji("below_amount")} <b>𝐒ᴇʟᴇᴄᴛ 𝐘ᴏᴜʀ 𝐏ʀᴇғᴇʀʀᴇᴅ 𝐀ᴍᴏᴜɴᴛ 𝐁ᴇʟᴏᴡ</b>',
+            build_deposit_amount_keyboard(manual=True),
         )
-        return
-    elif data.startswith("manual_upi_select_"):
-        try:
-            slot = int(data.rsplit("_", 1)[1])
-        except ValueError:
-            await safe_query_answer(query, "Manual UPI option invalid hai.", show_alert=True)
-            return
-        if slot not in (1, 2) or not get_manual_upi_id(slot):
-            await safe_query_answer(query, f"Manual UPI {slot} configure nahi hai.", show_alert=True)
-            return
-        context.user_data["manual_upi_slot"] = slot
-        await safe_edit_message_html(
-            query, payment_amount_selection_prompt(),
-            build_deposit_amount_keyboard(manual=True, manual_upi_slot=slot),
-            parse_mode="HTML")
-        return
-    elif data.startswith("manual_upi_time_"):
-        try:
-            _, _, _, slot_text, amount_text, minutes_text = data.split("_", 5)
-            slot, amount, minutes = int(slot_text), int(amount_text), int(minutes_text)
-        except (ValueError, IndexError):
-            await safe_query_answer(query, "Manual UPI time offer invalid hai.", show_alert=True)
-            return
-        if slot not in (1, 2) or not get_manual_upi_id(slot) or (amount, minutes) not in get_time_topup_offers():
-            await safe_query_answer(query, "Manual UPI ya time offer unavailable hai.", show_alert=True)
-            return
-        await send_manual_deposit_prompt(
-            update, context, amount, topup_type="time", time_minutes=minutes,
-            manual_upi_slot=slot)
         return
     elif data.startswith("manual_amt_"):
         amt_str = data.replace("manual_amt_", "")
-        manual_upi_slot = 1
-        if amt_str.startswith(("1_", "2_")):
-            manual_upi_slot_text, amt_str = amt_str.split("_", 1)
-            manual_upi_slot = int(manual_upi_slot_text)
-            context.user_data["manual_upi_slot"] = manual_upi_slot
         if amt_str == "other":
             user_search_state[user_id] = "waiting_manual_custom_amount"
             await safe_edit_message_html(query, f"➕ <b>{fancy('Enter Manual Deposit Amount')}</b>\n\n{fancy(f'Minimum ₹{get_minimum_deposit_amount():,} (maximum ₹{MAX_DEPOSIT_AMOUNT:,}):')}", InlineKeyboardMarkup([[InlineKeyboardButton(deposit_button_label("Back"), callback_data="deposit_manual")]]))
             return
-        await send_manual_deposit_prompt(
-            update, context, int(amt_str), manual_upi_slot=manual_upi_slot)
+        await send_manual_deposit_prompt(update, context, int(amt_str))
         return
     elif data.startswith("autodep_"):
         try:
@@ -20586,13 +20371,7 @@ async def button_handler(
         if not is_admin(user_id):
             return
         user_search_state[user_id] = "waiting_set_manual_upi"
-        await safe_edit_message_html(query, f"💳 <b>{fancy('Set Manual UPI 1')}</b>\n\nCurrent: <code>{html.escape(get_manual_upi_id(1) or 'Not set')}</code>\n\n{fancy('Nayi UPI ID type karke bhejein:')}", InlineKeyboardMarkup([[InlineKeyboardButton(btn_fancy("Admin Panel"), callback_data="admin_panel")]]), parse_mode="HTML")
-        return
-    elif data == "admin_set_manual_upi_2":
-        if not is_admin(user_id):
-            return
-        user_search_state[user_id] = "waiting_set_manual_upi_2"
-        await safe_edit_message_html(query, f"💳 <b>{fancy('Set Manual UPI 2')}</b>\n\nCurrent: <code>{html.escape(get_manual_upi_id(2) or 'Not set')}</code>\n\n{fancy('Nayi UPI ID type karke bhejein:')}", InlineKeyboardMarkup([[InlineKeyboardButton(btn_fancy("Admin Panel"), callback_data="admin_panel")]]), parse_mode="HTML")
+        await safe_edit_message_html(query, f"💳 <b>{fancy('Set Manual UPI ID')}</b>\n\nCurrent: <code>{html.escape(str(upi_settings.get('manual_upi_id', upi_settings.get('upi_id'))))}</code>\n\n{fancy('Nayi UPI ID type karke bhejein:')}", InlineKeyboardMarkup([[InlineKeyboardButton(btn_fancy("Admin Panel"), callback_data="admin_panel")]]), parse_mode="HTML")
         return
     elif data == "admin_set_upi":
         if not is_admin(user_id):
@@ -20663,9 +20442,9 @@ async def button_handler(
         return
 
     elif data in ["next_dev", "refresh", "multiple_next"] or data.startswith("grid_page_") or data.startswith("select_srv_"):
-        # Navigation must not close the active session. The session remains
-        # recoverable until its timer expires or the user taps Cancel Session.
-        pass
+        await clear_user_previous_messages(context, user_id)
+        user_active_number.pop(user_id, None)
+        user_multiple_numbers.pop(user_id, None)
 
     if data.startswith("resolve_ticket_"):
         if user_id != OWNER_ID:
@@ -20699,8 +20478,85 @@ async def button_handler(
                 pass
         return
 
+    elif data == "admin_manage_groups":
+        if not is_admin(user_id):
+            return
 
+        async def get_grp_info(index, grp):
+            is_adm = await check_bot_is_admin_in_channel(context.bot, grp)
+            admin_badge = "✅ [Admin]" if is_adm else "❌ [Not Admin]"
+            grp_name = grp.get('name', str(index + 1))
+            penalty_on = bool(grp.get("leave_penalty_enabled", False))
+            text_line = (f"• <b>{index + 1} - {grp_name}</b> {admin_badge}\n"
+                         f"  ID: <code>{grp['chat_id']}</code> | <code>{grp['username']}</code>\n"
+                         f"  Referral leave penalty: <b>{'ON' if penalty_on else 'OFF'}</b> "
+                         "(Automatic point clawbacks: OFF; time links may forfeit credited time)\n\n")
+            btn_row = [
+                InlineKeyboardButton(btn_fancy(title_case("Remove")), callback_data=f"remove_grp_{grp['chat_id']}"),
+                InlineKeyboardButton(btn_fancy(title_case(f"Penalty {'ON' if penalty_on else 'OFF'}")), callback_data=f"toggle_group_penalty_{grp['chat_id']}"),
+            ]
+            return text_line, btn_row
 
+        tasks = [get_grp_info(i, grp) for i, grp in enumerate(required_groups)]
+        group_results = await asyncio.gather(*tasks, return_exceptions=True) if tasks else []
+
+        grp_text = f"👥 <b>{fancy('Manage Required Groups')}</b>\nSaved Groups: {len(required_groups)}\n\n"
+        keyboard = []
+        for res in group_results:
+            if isinstance(res, tuple):
+                text_line, btn_row = res
+                grp_text += text_line
+                keyboard.append(btn_row)
+
+        keyboard.append([InlineKeyboardButton(btn_fancy(title_case("Add Group")), callback_data="admin_add_group")])
+        keyboard.append([InlineKeyboardButton(btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")])
+        await safe_edit_message_html(query, grp_text, InlineKeyboardMarkup(keyboard))
+
+    elif data == "admin_add_group":
+        if not is_admin(user_id):
+            return
+        user_search_state[user_id] = "waiting_group_name"
+        keyboard = [[InlineKeyboardButton(btn_fancy(title_case("Cancel")), callback_data="admin_manage_groups")]]
+        await safe_edit_message_html(query, f"👥 <b>{fancy('Step 1/3: Kripya naye group ka naam (Name) bhejein:')}</b>", InlineKeyboardMarkup(keyboard))
+
+    elif data.startswith("remove_grp_"):
+        if not is_admin(user_id):
+            return
+        target_chat_id = data.replace("remove_grp_", "")
+        required_groups[:] = [g for g in required_groups if str(g["chat_id"]) != str(target_chat_id)]
+        async with json_lock:
+            await db_save_doc(col_groups, "required_groups", required_groups)
+        await safe_query_answer(query, "Group successfully removed!", show_alert=True)
+
+        async def get_grp_info(index, grp):
+            is_adm = await check_bot_is_admin_in_channel(context.bot, grp)
+            admin_badge = "✅ [Admin]" if is_adm else "❌ [Not Admin]"
+            grp_name = grp.get('name', str(index + 1))
+            penalty_on = bool(grp.get("leave_penalty_enabled", False))
+            text_line = (f"• <b>{index + 1} - {grp_name}</b> {admin_badge}\n"
+                         f"  ID: <code>{grp['chat_id']}</code> | <code>{grp['username']}</code>\n"
+                         f"  Referral leave penalty: <b>{'ON' if penalty_on else 'OFF'}</b> "
+                         "(Automatic point clawbacks: OFF; time links may forfeit credited time)\n\n")
+            btn_row = [
+                InlineKeyboardButton(btn_fancy(title_case("Remove")), callback_data=f"remove_grp_{grp['chat_id']}"),
+                InlineKeyboardButton(btn_fancy(title_case(f"Penalty {'ON' if penalty_on else 'OFF'}")), callback_data=f"toggle_group_penalty_{grp['chat_id']}"),
+            ]
+            return text_line, btn_row
+
+        tasks = [get_grp_info(i, grp) for i, grp in enumerate(required_groups)]
+        group_results = await asyncio.gather(*tasks, return_exceptions=True) if tasks else []
+
+        grp_text = f"👥 <b>{fancy('Manage Required Groups')}</b>\nSaved Groups: {len(required_groups)}\n\n"
+        keyboard = []
+        for res in group_results:
+            if isinstance(res, tuple):
+                text_line, btn_row = res
+                grp_text += text_line
+                keyboard.append(btn_row)
+
+        keyboard.append([InlineKeyboardButton(btn_fancy(title_case("Add Group")), callback_data="admin_add_group")])
+        keyboard.append([InlineKeyboardButton(btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")])
+        await safe_edit_message_html(query, grp_text, InlineKeyboardMarkup(keyboard))
 
     elif data == "admin_pending_issues":
         if not is_admin(user_id):
@@ -20789,6 +20645,19 @@ async def button_handler(
         await safe_edit_message_html(query, "🔄 <b>Group settings updated.</b>", None, parse_mode="HTML")
         return
 
+    if data.startswith("remove_ch_"):
+        if not is_admin(user_id):
+            return
+        target_chat_id = data.replace("remove_ch_", "")
+        required_channels[:] = [ch for ch in required_channels if str(ch["chat_id"]) != str(target_chat_id)]
+        async with json_lock:
+            await db_save_doc(col_channels, "required_channels", required_channels)
+        try:
+            await safe_query_answer(query, "Channel successfully removed!", show_alert=True)
+            await show_manage_channels_ui(query, context.bot)
+        except Exception:
+            pass
+        return
 
     if data == "cs_support_prompt":
         if user_id != OWNER_ID:
@@ -20858,6 +20727,22 @@ async def button_handler(
             ]]))
 
     elif data == "claim_gift_prompt":
+        if not is_user_verified(user_id):
+            if is_verification_failed(user_id):
+                await safe_edit_message_html(
+                    query,
+                    '<tg-emoji emoji-id="6224185666704511761">❌</tg-emoji> '
+                    '<b>You Are Unable To Claim Gift Code</b>\n\n'
+                    '<tg-emoji emoji-id="5116151848855667552">🚫</tg-emoji> '
+                    '<b>Same Device Detected</b>',
+                    InlineKeyboardMarkup([[
+                        InlineKeyboardButton("𝐒ᴛᴀʀᴛ", api_kwargs={"icon_custom_emoji_id": "5798772759513276696"}, callback_data="start_after_failed_verification")
+                    ]]),
+                )
+            else:
+                pending_text, pending_markup = build_verification_prompt()
+                await safe_edit_message_html(query, pending_text, reply_markup=pending_markup)
+            return
         user_current_screen[user_id] = "other"
         user_search_state[user_id] = "waiting_claim_gift_code"
         keyboard = [[InlineKeyboardButton(btn_fancy(title_case("Main Menu")), callback_data="main_menu")]]
@@ -20871,7 +20756,10 @@ async def button_handler(
         )
         await safe_edit_message_html(query, gift_code_prompt, InlineKeyboardMarkup(keyboard))
 
-
+    elif data in {"leaderboard", "leaderboard_weekly", "leaderboard_monthly"}:
+        selected_period = "monthly" if data == "leaderboard_monthly" else "weekly"
+        await render_leaderboard_ui(query, user_id, selected_period)
+        return
     elif data == "show_stats":
         user_current_screen[user_id] = "other"
         total_users_count = len(referral_data.get("users", {}))
@@ -20887,7 +20775,7 @@ async def button_handler(
             f"<tg-emoji emoji-id=\"6309739546930058474\">➡️</tg-emoji> <b>{fancy('Live Numbers:')}</b> {total_live_numbers}\n"
             f"━━━━━━━━━━━━━━━━━━━━━━"
         )
-        keyboard = [[InlineKeyboardButton(btn_fancy(title_case("Main Menu")), callback_data="main_menu")]]
+        keyboard = [[InlineKeyboardButton(btn_fancy(title_case("Leaderboard")), callback_data="leaderboard")], [InlineKeyboardButton(btn_fancy(title_case("Main Menu")), callback_data="main_menu")]]
         await safe_edit_message_html(query, stats_msg, InlineKeyboardMarkup(keyboard))
 
     elif data == "number_history":
@@ -20966,6 +20854,20 @@ async def button_handler(
         await render_admin_block_users_ui(query)
         return
 
+    elif data == "admin_export_firebase_urls":
+        if not is_admin(user_id):
+            return
+        callback_chat = getattr(query.message, "chat", None)
+        if not callback_chat or getattr(callback_chat, "type", None) != "private":
+            await safe_query_answer(query, "Security ke liye export private chat mein hi bheja jayega.", show_alert=True)
+            return
+        await safe_query_answer(query, "Firebase URL files bheji ja rahi hain…")
+        export_result = await send_firebase_url_exports(context.bot, user_id)
+        await context.bot.send_message(
+            chat_id=user_id,
+            text=firebase_url_export_summary(export_result),
+        )
+        return
 
     elif data == "admin_live_host_status":
         if not is_admin(user_id):
@@ -21002,9 +20904,56 @@ async def button_handler(
             await safe_query_answer(query, "Source file send nahi ho saki.", show_alert=True)
         return
 
-
-
-
+    elif data == "admin_fix_leaderboard_date":
+        if not is_admin(user_id):
+            return
+        callback_chat = getattr(query.message, "chat", None)
+        if not callback_chat or getattr(callback_chat, "type", None) != "private":
+            await safe_query_answer(
+                query, "Payment date correction sirf private admin chat mein karein.", show_alert=True
+            )
+            return
+        context.user_data.pop("leaderboard_date_request_id", None)
+        user_search_state[user_id] = "waiting_leaderboard_payment_reference"
+        prompt = (
+            "<b>Correct Manual Payment Date</b>\n\n"
+            "Paid manual deposit ka exact <b>request ID</b> ya <b>UTR/reference</b> bhejein.\n"
+            "Agla step bank/UPI receipt se verified transfer date maangega.\n"
+            "Sirf leaderboard period update hoga; balance/time credit nahi badlega."
+        )
+        markup = InlineKeyboardMarkup([[
+            InlineKeyboardButton(btn_fancy(title_case("Cancel")), callback_data="admin_cancel_leaderboard_date_fix")
+        ]])
+        await safe_edit_message_html(query, prompt, markup, parse_mode="HTML")
+        return
+    elif data == "admin_cancel_leaderboard_date_fix":
+        if not is_admin(user_id):
+            return
+        user_search_state[user_id] = None
+        context.user_data.pop("leaderboard_date_request_id", None)
+        await render_admin_panel_ui(query, user_id)
+        return
+    elif data == "admin_leaderboard_rewards":
+        if not is_admin(user_id):
+            return
+        weekly = _leaderboard_rewards("weekly")
+        monthly = _leaderboard_rewards("monthly")
+        rewards_text = ("🏆 <b>Leaderboard Rewards</b>\n\n"
+                        f"Weekly: ₹{weekly[0]:,} / ₹{weekly[1]:,} / ₹{weekly[2]:,}\n"
+                        f"Monthly: ₹{monthly[0]:,} / ₹{monthly[1]:,} / ₹{monthly[2]:,}\n\n"
+                        "Send exactly three amounts separated by commas, e.g. <code>500,300,200</code>.")
+        keyboard = [[InlineKeyboardButton(btn_fancy("Set Weekly Rewards"), callback_data="admin_set_weekly_rewards")],
+                    [InlineKeyboardButton(btn_fancy("Set Monthly Rewards"), callback_data="admin_set_monthly_rewards")],
+                    [InlineKeyboardButton(btn_fancy("Back To Admin Panel"), callback_data="admin_panel")]]
+        await safe_edit_message_html(query, rewards_text, InlineKeyboardMarkup(keyboard), parse_mode="HTML")
+        return
+    elif data in {"admin_set_weekly_rewards", "admin_set_monthly_rewards"}:
+        if not is_admin(user_id):
+            return
+        period = "weekly" if data.endswith("weekly_rewards") else "monthly"
+        user_search_state[user_id] = f"waiting_set_{period}_leaderboard_rewards"
+        await safe_edit_message_html(query, f"🎁 <b>Set {period.title()} Leaderboard Rewards</b>\n\nThree INR amounts bhejein, comma-separated: <code>500,300,200</code>", InlineKeyboardMarkup([[InlineKeyboardButton(btn_fancy("Back"), callback_data="admin_leaderboard_rewards")]]), parse_mode="HTML")
+        return
     elif data.startswith("admin_payment_previous_date:"):
         if not is_admin(user_id):
             return
@@ -21020,7 +20969,6 @@ async def button_handler(
         except (TypeError, ValueError):
             await safe_query_answer(query, "Date selection sahi nahi hai.", show_alert=True)
             return
-        await refresh_payment_state_from_mongodb()
         stats = _payment_analytics_snapshot()
         await safe_edit_message_html(
             query,
@@ -21045,7 +20993,6 @@ async def button_handler(
         except (TypeError, ValueError):
             await safe_query_answer(query, "Date selection sahi nahi hai.", show_alert=True)
             return
-        await refresh_payment_state_from_mongodb()
         stats = _payment_analytics_snapshot()
         selected_day = stats["today"] - timedelta(days=days_back)
         await safe_edit_message_html(
@@ -21088,7 +21035,23 @@ async def button_handler(
         await safe_edit_message_html(
             query, history_text, history_markup, parse_mode="HTML")
         return
-
+    elif data == "admin_recover_payments":
+        if not is_admin(user_id):
+            return
+        callback_chat = getattr(query.message, "chat", None)
+        if not callback_chat or getattr(callback_chat, "type", None) != "private":
+            await safe_query_answer(query, "Recovery sirf private admin chat mein use karein.", show_alert=True)
+            return
+        user_search_state[user_id] = "waiting_admin_payment_recovery_date"
+        await safe_edit_message_html(
+            query,
+            "♻️ <b>Recover Payments</b>\n\n"
+            "Start date bhejein; us date se aaj tak ke paid deposits check honge.\n"
+            "Points aur time dono restore honge, aur already credited payment dobara add nahi hogi.\n\n"
+            "Format: <code>YYYY-MM-DD</code> ya <code>DD-MM-YYYY</code>",
+            InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="admin_panel")]]),
+            parse_mode="HTML")
+        return
     elif data == "admin_payment_date_prompt":
         if not is_admin(user_id):
             return
@@ -21115,7 +21078,6 @@ async def button_handler(
             return
         if user_search_state.get(user_id) == "waiting_payment_analytics_date":
             user_search_state[user_id] = None
-        await refresh_payment_state_from_mongodb()
         stats = _payment_analytics_snapshot()
         analytics_text = _payment_analytics_message(stats)
         analytics_keyboard = _payment_analytics_keyboard()
@@ -21126,7 +21088,6 @@ async def button_handler(
         if not is_admin(user_id):
             return
         try:
-            await refresh_payment_state_from_mongodb()
             report = _make_payment_analytics_pdf(_payment_analytics_snapshot())
             await context.bot.send_document(
                 chat_id=user_id,
@@ -21555,6 +21516,25 @@ async def button_handler(
         await render_admin_panel_ui(query, user_id)
         return
 
+    elif data == "admin_toggle_repeat_spam_filter":
+        if not is_admin(user_id):
+            return
+        bot_settings["repeated_non_otp_spam_filter_enabled"] = not bool(
+            bot_settings.get("repeated_non_otp_spam_filter_enabled", True))
+        async with json_lock:
+            saved = await db_save_doc(col_settings, "bot_settings", bot_settings)
+        if not saved:
+            bot_settings["repeated_non_otp_spam_filter_enabled"] = not bot_settings[
+                "repeated_non_otp_spam_filter_enabled"]
+            await safe_query_answer(
+                query, "Filter setting save nahi hui; dobara try karein.", show_alert=True)
+            return
+        status = ("ON — 5 matching non-OTP SMS within 24h"
+                  if bot_settings["repeated_non_otp_spam_filter_enabled"]
+                  else "OFF")
+        await safe_query_answer(query, f"Repeat-spam filter is now {status}.", show_alert=True)
+        await render_admin_panel_ui(query, user_id)
+        return
 
     elif data == "admin_toggle_free_mode":
         if not is_admin(user_id):
@@ -21573,8 +21553,129 @@ async def button_handler(
         await render_admin_panel_ui(query, user_id)
         return
 
+    elif data == "admin_manage_verification_exempt":
+        if not is_admin(user_id):
+            return
+        await render_admin_verification_exempt_ui(query)
+        return
 
+    elif data == "admin_add_verification_exempt":
+        if not is_admin(user_id):
+            return
+        user_search_state[user_id] = "waiting_verification_exempt_user_id"
+        await safe_edit_message_html(
+            query,
+            "🛡️ <b>Verification Exempt User</b>\n\nTelegram User ID bhejein. "
+            "Is user ko device verification nahi dikhaya jayega aur force-join ke baad direct main menu milega.",
+            InlineKeyboardMarkup([[InlineKeyboardButton(
+                btn_fancy(title_case("Cancel")), callback_data="admin_manage_verification_exempt")]]),
+            parse_mode="HTML")
+        return
 
+    elif data.startswith("admin_remove_verification_exempt_"):
+        if not is_admin(user_id):
+            return
+        raw_target = data.removeprefix("admin_remove_verification_exempt_")
+        if not raw_target.isdigit():
+            return
+        previous_ids = list(bot_settings.get("verification_exempt_user_ids", []))
+        bot_settings["verification_exempt_user_ids"] = [
+            str(uid) for uid in previous_ids if str(uid) != raw_target
+        ]
+        async with json_lock:
+            saved = await db_save_doc(col_settings, "bot_settings", bot_settings)
+        if not saved:
+            bot_settings["verification_exempt_user_ids"] = previous_ids
+            await safe_query_answer(query, "Save fail hua; exemption remove nahi hui.", show_alert=True)
+            return
+        await safe_query_answer(query, f"User {raw_target} verification list se remove ho gaya.", show_alert=True)
+        await render_admin_verification_exempt_ui(query)
+        return
+
+    elif data == "admin_toggle_old_users_skip":
+        if not is_admin(user_id):
+            return
+        previous_enabled = bool(bot_settings.get("old_users_skip_enabled", False))
+        previous_ids = list(bot_settings.get("old_users_skip_user_ids", []))
+        if previous_enabled:
+            bot_settings["old_users_skip_enabled"] = False
+            bot_settings["old_users_skip_user_ids"] = []
+        else:
+            existing_users = referral_data.get("users", {})
+            bot_settings["old_users_skip_enabled"] = True
+            bot_settings["old_users_skip_user_ids"] = [
+                str(existing_id) for existing_id in existing_users
+            ] if isinstance(existing_users, dict) else []
+        async with json_lock:
+            saved = await db_save_doc(col_settings, "bot_settings", bot_settings)
+        if not saved:
+            bot_settings["old_users_skip_enabled"] = previous_enabled
+            bot_settings["old_users_skip_user_ids"] = previous_ids
+            await safe_query_answer(
+                query, "Old Users Skip setting save nahi hui; dobara try karein.",
+                show_alert=True)
+            return
+        status = (
+            "ON — current users skip; new users must join"
+            if bot_settings["old_users_skip_enabled"]
+            else "OFF — everyone follows force-join"
+        )
+        await safe_query_answer(query, f"Old Users Skip is now {status}.", show_alert=True)
+        await render_admin_panel_ui(query, user_id)
+        return
+
+    elif data == "admin_reset_bonus_balances":
+        if not is_admin(user_id):
+            return
+        keyboard = [
+            [InlineKeyboardButton("✅ Confirm Bonus Reset", callback_data="admin_confirm_reset_bonus_balances")],
+            [InlineKeyboardButton("❌ Cancel", callback_data="admin_panel")],
+        ]
+        await safe_edit_message_html(
+            query,
+            "⚠️ <b>Confirm Gift Code + Referral balance reset</b>\n\n"
+            "Isse users ke unspent <b>Gift Code</b> aur <b>Referral</b> points hatenge. "
+            "Successful deposit se mila points balance preserve rahega. Payment ledger ko touch nahi kiya jayega.\n\n"
+            "Yeh action repeat karne par pehle reset kiya hua bonus dobara deduct nahi hoga.",
+            InlineKeyboardMarkup(keyboard), parse_mode="HTML")
+        return
+
+    elif data == "admin_confirm_reset_bonus_balances":
+        if not is_admin(user_id):
+            return
+        # A full-user reset can take longer than Telegram's callback-answer
+        # window. Acknowledge first, then do the database work and send the
+        # final result as a normal admin message.
+        await safe_query_answer(query, "Bonus reset process start ho gaya…")
+        try:
+            await safe_edit_message_html(
+                query,
+                "⏳ <b>Gift + Referral bonus reset chal raha hai…</b>\n\n"
+                "Deposits preserve rahenge. Complete hone par result yahin bheja jayega.",
+                None, parse_mode="HTML")
+        except Exception:
+            pass
+        try:
+            result = await reset_bonus_balances_preserve_deposits(user_id)
+            await context.bot.send_message(
+                chat_id=user_id,
+                text=(
+                    "✅ <b>Bonus balance reset complete</b>\n\n"
+                    f"Affected users: <b>{result['affected_users']}</b>\n"
+                    f"Gift + Referral points removed: <b>{result['removed_total']}</b>\n"
+                    f"Balance preserved after reset: <b>{result['preserved_total']}</b>\n\n"
+                    "Successful deposit balance preserve raha. Payment ledger ko touch nahi kiya gaya."),
+                parse_mode="HTML")
+        except Exception as exc:
+            logger.exception("Bonus balance reset failed")
+            try:
+                await context.bot.send_message(
+                    chat_id=user_id,
+                    text="❌ Bonus reset fail ho gaya; payment ledger safe rakha gaya.")
+            except Exception:
+                pass
+        await render_admin_panel_ui(query, user_id)
+        return
 
     elif data == "admin_reset_all_balances":
         if not is_admin(user_id):
@@ -22141,6 +22242,15 @@ async def button_handler(
             keyboard.append([InlineKeyboardButton(btn_fancy(title_case("Create New Server")), callback_data="admin_create_server")])
             keyboard.append([InlineKeyboardButton(btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")])
             await safe_edit_message_html(query, srv_text, InlineKeyboardMarkup(keyboard))
+    elif data == "admin_set_bonus_time":
+        if not is_admin(user_id):
+            return
+        user_search_state[user_id] = "waiting_set_bonus_time_hours"
+        keyboard = [[InlineKeyboardButton(btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")]]
+        await safe_edit_message_html(
+            query,
+            fancy("Har successful referral ka free Access Time bhejein: `1h` ya `30m`. Plain number hours maana jayega; max 8760h."),
+            InlineKeyboardMarkup(keyboard))
 
     elif data == "admin_set_time_package":
         if not is_admin(user_id):
@@ -22188,33 +22298,6 @@ async def button_handler(
             "jo sabhi users ko broadcast karni hai:",
             InlineKeyboardMarkup(keyboard))
 
-    elif data == "admin_grant_access":
-        if not is_admin(user_id):
-            return
-        callback_chat = getattr(query.message, "chat", None)
-        if not callback_chat or getattr(callback_chat, "type", None) != "private":
-            await safe_query_answer(
-                query, "Grant Access sirf private admin chat mein use karein.", show_alert=True
-            )
-            return
-        user_search_state[user_id] = "waiting_admin_grant_access_user"
-        context.user_data.pop("admin_grant_access_target", None)
-        await safe_edit_message_html(
-            query,
-            "<b>Grant Access Without Payment</b>\n\n"
-            "Jis user ko Access Bot purchase ke bina second bot use karwana hai, "
-            "uski Telegram User ID bhejein.",
-            InlineKeyboardMarkup([[InlineKeyboardButton(
-                btn_fancy(title_case("Cancel")), callback_data="admin_cancel_grant_access")]]),
-            parse_mode="HTML")
-        return
-    elif data == "admin_cancel_grant_access":
-        if not is_admin(user_id):
-            return
-        user_search_state[user_id] = None
-        context.user_data.pop("admin_grant_access_target", None)
-        await render_admin_panel_ui(query, user_id)
-        return
     elif data in {"admin_add_access_time", "admin_reduce_access_time"}:
         if not is_admin(user_id):
             return
@@ -22266,6 +22349,23 @@ async def button_handler(
             "📊 <b>User Balance Tracking</b>\n\nJis user ko track karna hai uski Telegram User ID bhejein:",
             InlineKeyboardMarkup(keyboard), parse_mode="HTML")
 
+    elif data == "admin_otp_period_reconcile":
+        if not is_admin(user_id):
+            return
+        user_search_state[user_id] = "waiting_admin_otp_period_start"
+        keyboard = [[InlineKeyboardButton(
+            btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")]]
+        await safe_edit_message_html(
+            query,
+            "🧾 <b>OTP Period Reconciliation</b>\n\n"
+            "Jis time se check shuru karna hai woh IST mein bhejein:\n"
+            "<code>YYYY-MM-DD HH:MM</code>\n\n"
+            "Us time se ab tak delivered unique OTP numbers milenge. Har number par "
+            f"<b>{get_otp_cost()} points</b> deduct honge. Jo number live system ne "
+            "pehle charge kiya hai ya pehle reconciliation mein aa chuka hai, usko dobara charge nahi kiya jayega.\n\n"
+            "Example: <code>2026-11-23 00:00</code>",
+            InlineKeyboardMarkup(keyboard), parse_mode="HTML")
+        return
 
     elif data == "transfer_balance_prompt":
         user_current_screen[user_id] = "other"
@@ -22289,9 +22389,61 @@ async def button_handler(
         keyboard = [[InlineKeyboardButton(btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")]]
         await safe_edit_message_html(query, fancy("Kripya us user ki Telegram User ID (number) bhejein jiska balance deduct karna hai:"), InlineKeyboardMarkup(keyboard))
 
+    elif data == "admin_channels":
+        if not is_admin(user_id):
+            return
+        await show_manage_channels_ui(query, context.bot)
 
+    elif data == "admin_add_channel":
+        if not is_admin(user_id):
+            return
+        user_search_state[user_id] = "waiting_add_channel_forward"
+        await safe_edit_message_html(
+            query,
+            "📥 <b>Channel Add karne ke liye us channel se koi bhi ek message is bot ko forward karein!</b>\n\n"
+            "<i>(Bot turant Real Name, Chat ID aur Invite Link khud-b-khud nikal lega.)</i>",
+            InlineKeyboardMarkup([[InlineKeyboardButton(btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")]]),
+            parse_mode="HTML"
+        )
 
+    elif data.startswith("edit_ch_name_"):
+        if not is_admin(user_id):
+            return
+        try:
+            target_chat_id = data.replace("edit_ch_name_", "")
+            user_search_state[user_id] = f"waiting_edit_ch_name_{target_chat_id}"
+            keyboard = [[InlineKeyboardButton(btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")]]
+            await safe_edit_message_html(query, fancy("Kripya is channel ka naya Naam (Text) bhejein:"), InlineKeyboardMarkup(keyboard))
+        except Exception:
+            pass
 
+    elif data.startswith("edit_ch_url_"):
+        if not is_admin(user_id):
+            return
+        try:
+            target_chat_id = data.replace("edit_ch_url_", "")
+            user_search_state[user_id] = f"waiting_edit_ch_url_{target_chat_id}"
+            keyboard = [[InlineKeyboardButton(btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")]]
+            await safe_edit_message_html(query, fancy("Kripya is channel ka naya Invite Link / URL bhejein:"), InlineKeyboardMarkup(keyboard))
+        except Exception:
+            pass
+
+    elif data == "admin_set_bonus":
+        if not is_admin(user_id):
+            return
+        user_search_state[user_id] = "waiting_set_bonus_points"
+        keyboard = [[InlineKeyboardButton(btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")]]
+        await safe_edit_message_html(query, fancy("Kripya refer karne par milne wala naya balance (number) enter karein:"), InlineKeyboardMarkup(keyboard))
+
+    elif data == "admin_set_referral_daily_limit":
+        if not is_admin(user_id):
+            return
+        user_search_state[user_id] = "waiting_set_referral_daily_limit"
+        keyboard = [[InlineKeyboardButton(btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")]]
+        await safe_edit_message_html(
+            query,
+            fancy("Har referrer ki IST calendar day limit bhejein. 0 = unlimited; sirf positive whole number ya 0:"),
+            InlineKeyboardMarkup(keyboard))
 
     elif data == "admin_manage_admins":
         if not is_admin(user_id):
@@ -22339,6 +22491,12 @@ async def button_handler(
 
     elif data == "search_prompt":
         user_current_screen[user_id] = "other"
+        current_bal = get_user_balance(user_id)
+        if not can_use_paid_service(user_id):
+            lock_text, lock_markup = build_access_locked_prompt()
+            await safe_edit_message_html(query, lock_text, lock_markup)
+            return
+
         user_search_state[user_id] = "waiting_query"
         keyboard = [[InlineKeyboardButton(btn_fancy(title_case("Main Menu")), callback_data="main_menu")]]
         search_cost = get_search_cost()
@@ -22429,22 +22587,12 @@ async def button_handler(
         await safe_query_answer(query, "Online number search ho raha hai...")
         await search_and_connect_device(update, context, number)
 
+    elif data == "refer_menu":
+        user_current_screen[user_id] = "other"
+        refer_msg, refer_markup = build_referral_choice_prompt(user_id)
+        await safe_edit_message_html(query, refer_msg, refer_markup)
 
-    elif data == "active_session":
-        if not await resume_active_session_dashboard(query, context, user_id):
-            await render_no_active_session(query)
-        return
-
-    elif data == "cancel_active_session":
-        bot_inst = getattr(query, "_bot", None) or getattr(query, "bot", None)
-        await cancel_user_active_session(
-            type("obj", (object,), {"bot": bot_inst})(), user_id, clear_messages=False)
-        await show_main_menu(query, context, user_id, user_full_names.get(user_id, "User"), is_callback=True)
-        return
-
-    elif data == "server_menu":
-        if await resume_active_session_dashboard(query, context, user_id):
-            return
+    elif data in {"server_menu", "yono_service_menu"}:
         current_bal = get_user_balance(user_id)
         if not can_use_paid_service(user_id):
             lock_text, lock_markup = build_access_locked_prompt()
@@ -22454,6 +22602,11 @@ async def button_handler(
         if not servers_data:
             await safe_edit_message_html(query, fancy("No servers configured."))
             return
+
+        if data == "yono_service_menu":
+            user_custom_app_session[user_id] = YONO_SERVICE_SESSION
+        elif user_custom_app_session.get(user_id) != YONO_SERVICE_SESSION:
+            user_custom_app_session.pop(user_id, None)
 
         keyboard = []
         for srv_name in servers_data.keys():
@@ -22465,11 +22618,13 @@ async def button_handler(
             )])
         keyboard.append([InlineKeyboardButton(btn_fancy(title_case("Main Menu")), callback_data="main_menu")])
 
-        user_custom_app_session.pop(user_id, None)
-
+        yono_hint = (
+            "<i>All OTPs appear here except messages matching keywords saved in any Custom App.</i>\n\n"
+            if user_custom_app_session.get(user_id) == YONO_SERVICE_SESSION else "")
         server_prompt = (
             '<tg-emoji emoji-id="5042186567783809934">🌐</tg-emoji> '
-            f'<b>{fancy("Select Your Preferred Server")}</b>\n\n'
+            f'<b>{fancy(YONO_SERVICE_NAME if user_custom_app_session.get(user_id) == YONO_SERVICE_SESSION else "Select Your Preferred Server")}</b>\n\n'
+            f"{yono_hint}"
             f'✦ {fancy("Choose The Server From Which You Want To Get Numbers.")}\n\n'
             f'⌁ {fancy("Select A Server To Continue")} ⌁'
         )
@@ -22493,15 +22648,10 @@ async def button_handler(
 
         keyboard = [
             [InlineKeyboardButton(btn_fancy(title_case("Single Number")), callback_data=f"mode_single_{srv_name}")],
-            [InlineKeyboardButton(btn_fancy(title_case("Choose Number (Grid)")), callback_data=f"grid_page_{srv_name}_0")],
+            [InlineKeyboardButton(btn_fancy(title_case("Multiple Number (Grid)")), callback_data=f"grid_page_{srv_name}_0")],
+            [InlineKeyboardButton(btn_fancy(title_case("Multiple Number (10)")), callback_data=f"mode_multiple_{srv_name}")],
+            [InlineKeyboardButton(btn_fancy(title_case("Back To Servers")), callback_data="server_menu")]
         ]
-        if can_use_multiple_number_mode(user_id):
-            keyboard.append([InlineKeyboardButton(
-                btn_fancy(title_case(
-                    f"Multiple Number ({multiple_number_limit_for_user(user_id)})")),
-                callback_data=f"mode_multiple_{srv_name}")])
-        keyboard.append([InlineKeyboardButton(
-            btn_fancy(title_case("Back To Servers")), callback_data="server_menu")])
         text_content = (
             f'<tg-emoji emoji-id="6260359706632525394">🔔</tg-emoji> '
             f'<b>{html.escape(str(srv_name))}</b>\n\n'
@@ -22514,11 +22664,6 @@ async def button_handler(
             query, text_content, InlineKeyboardMarkup(keyboard), parse_mode="HTML")
 
     elif data.startswith("mode_multiple_"):
-        if not can_use_multiple_number_mode(user_id):
-            await safe_query_answer(
-                query, "Multiple number mode sirf owner/admin ke liye available hai.",
-                show_alert=True)
-            return
         if not can_use_paid_service(user_id):
             lock_text, lock_markup = build_access_locked_prompt()
             await safe_edit_message_html(query, lock_text, lock_markup)
@@ -22542,14 +22687,14 @@ async def button_handler(
             return
         if not server_pool:
             try:
-                await safe_query_answer(query, "Is server par abhi koi active number nahi hai.", show_alert=True)
+                await safe_query_answer(query, "Aapko OTP mil chuke numbers repeat nahi honge; is server par ab koi unused number nahi hai.", show_alert=True)
             except Exception:
                 pass
             return
 
         await show_device_dashboard(
             query, user_id, srv_name, random.randint(0, len(server_pool) - 1),
-            return_to_grid=False, context=context, fast_response=True)
+            return_to_grid=False, context=context)
 
     elif data.startswith("grid_page_"):
         if not can_use_paid_service(user_id):
@@ -22570,7 +22715,7 @@ async def button_handler(
 
         if not server_pool:
             try:
-                await safe_query_answer(query, "Is server par abhi koi active number nahi hai.", show_alert=True)
+                await safe_query_answer(query, "Aapko OTP mil chuke numbers repeat nahi honge; is server par ab koi unused number nahi hai.", show_alert=True)
             except Exception:
                 pass
             return
@@ -22645,17 +22790,12 @@ async def button_handler(
         await show_device_dashboard(
             query, user_id, srv_name, global_idx,
             return_to_grid=True, page_idx=page_idx, selected_idx=global_idx,
-            context=context, fast_response=True)
+            context=context)
 
     elif data == "noop":
         return
 
     elif data == "multiple_next":
-        if not can_use_multiple_number_mode(user_id):
-            await safe_query_answer(
-                query, "Multiple number mode sirf owner/admin ke liye available hai.",
-                show_alert=True)
-            return
         if not can_use_paid_service(user_id):
             lock_text, lock_markup = build_access_locked_prompt()
             await safe_edit_message_html(query, lock_text, lock_markup)
@@ -22683,8 +22823,7 @@ async def button_handler(
                 await show_device_dashboard(
                     query, user_id, srv_name, 0,
                     return_to_grid=is_grid_mode, page_idx=g_page,
-                    context=context, allow_existing_session=True,
-                    fast_response=True)
+                    context=context, allow_existing_session=True)
                 return
 
     elif data == "refresh":
@@ -22822,9 +22961,65 @@ async def button_handler(
             logger.warning("Number report notification failed (%s)", type(exc).__name__)
             await safe_query_answer(query, "Report abhi send nahi hui; thodi der baad dobara try karein.", show_alert=True)
 
-
+    elif data in {"how_to_use", "how_to_use_en", "how_to_use_hi"}:
+        language = "hi" if data == "how_to_use_hi" else "en"
+        if language == "hi":
+            how_to_use_text = (
+                '<tg-emoji emoji-id="6264510702329797113">🔔</tg-emoji> '
+                "<b>𝐊ᴀɪsᴇ 𝐔sᴀɢᴇ 𝐊ᴀʀᴇɴ</b> ━━━━━━━━━━━━━━━━━━━━━━\n"
+                '<tg-emoji emoji-id="6264699552041801361">➡️</tg-emoji> Get Number पर टैप करें और अपनी पसंद का Server चुनें।\n'
+                '<tg-emoji emoji-id="6264699552041801361">➡️</tg-emoji> Single Number, Multiple Number (Grid) या Multiple Number (10) में से कोई एक विकल्प चुनें। Multiple mode में अधिकतम 10 numbers पर OTP notification मिलेगा।\n'
+                '<tg-emoji emoji-id="6264699552041801361">➡️</tg-emoji> Number Dashboard खोलें और OTP आने का इंतज़ार करें।\n'
+                '<tg-emoji emoji-id="6264699552041801361">➡️</tg-emoji> Search Number का उपयोग करके Number या Device ID से सर्च करें।\n'
+                '<tg-emoji emoji-id="6264699552041801361">➡️</tg-emoji> Deposit Money से अपने अकाउंट में बैलेंस जोड़ें और Stats में अपना बैलेंस चेक करें।\n'
+                '<tg-emoji emoji-id="6264699552041801361">➡️</tg-emoji> Transfer का उपयोग करके Telegram User ID या @username के ज़रिए बैलेंस भेजें।\n'
+                '<tg-emoji emoji-id="6264699552041801361">➡️</tg-emoji> Refer &amp; Earn से अपना Referral Link शेयर करें और रिवॉर्ड कमाएँ।\n'
+                "━━━━━━━━━━━━━━━━━━━━━━\n"
+                '<tg-emoji emoji-id="6266969287638913443">⭐️</tg-emoji> <b>𝐙ᴀʀᴜʀɪ 𝐓ɪᴘ</b>\n'
+                "जब भी Main Menu पर वापस जाना हो, बस Main Menu बटन पर टैप करें।\n"
+                "━━━━━━━━━━━━━━━━━━━━━━\n"
+                '<tg-emoji emoji-id="6267144651153609853">🚨</tg-emoji> '
+                "<b>𝐊ʀɪsʜɴᴀ 𝐎ᴛᴘ 𝐁ᴏᴛ</b>\n\n"
+                '<tg-emoji emoji-id="6264510702329797113">🔔</tg-emoji> '
+                '<tg-emoji emoji-id="6264699552041801361">➡️</tg-emoji> '
+                '<tg-emoji emoji-id="6266969287638913443">⭐️</tg-emoji> '
+                '<tg-emoji emoji-id="6267144651153609853">🚨</tg-emoji>'
+            )
+        else:
+            how_to_use_text = (
+                '<tg-emoji emoji-id="6167760778666452445">⚠️</tg-emoji> '
+                "<b>𝐇ᴏᴡ 𝐓ᴏ 𝐔sᴇ</b> ━━━━━━━━━━━━━━━━━━━━━━\n"
+                '<tg-emoji emoji-id="6170260720215662224">➡️</tg-emoji> 𝐓ᴀᴘ 𝐆ᴇᴛ 𝐍ᴜᴍʙᴇʀ ᴀɴᴅ ᴄʜᴏᴏsᴇ ʏᴏᴜʀ ᴘʀᴇғᴇʀʀᴇᴅ sᴇʀᴠᴇʀ.\n'
+                '<tg-emoji emoji-id="6170260720215662224">➡️</tg-emoji> sᴇʟᴇᴄᴛ 𝐒ɪɴɢʟᴇ 𝐍ᴜᴍʙᴇʀ, 𝐌ᴜʟᴛɪᴘʟᴇ 𝐍ᴜᴍʙᴇʀ (𝐆ʀɪᴅ) ᴏʀ 𝐌ᴜʟᴛɪᴘʟᴇ 𝐍ᴜᴍʙᴇʀ (𝟻); ᴜᴘ ᴛᴏ 𝟻 ɴᴜᴍʙᴇʀs ᴡɪʟʟ ɢᴇᴛ ᴏᴛᴘ ɴᴏᴛɪғɪᴄᴀᴛɪᴏɴs.\n'
+                '<tg-emoji emoji-id="6170260720215662224">➡️</tg-emoji> 𝐎ᴘᴇɴ ᴛʜᴇ ɴᴜᴍʙᴇʀ ᴅᴀsʜʙᴏᴀʀᴅ ᴀɴᴅ ᴡᴀɪᴛ ғᴏʀ ᴛʜᴇ 𝐎𝐓𝐏.\n'
+                '<tg-emoji emoji-id="6170260720215662224">➡️</tg-emoji> 𝐔sᴇ 𝐒ᴇᴀʀᴄʜ 𝐍ᴜᴍʙᴇʀ ᴛᴏ sᴇᴀʀᴄʜ ʙʏ ɴᴜᴍʙᴇʀ ᴏʀ ᴅᴇᴠɪᴄᴇ 𝐈𝐃.\n'
+                '<tg-emoji emoji-id="6170260720215662224">➡️</tg-emoji> 𝐔sᴇ 𝐃ᴇᴘᴏsɪᴛ 𝐌ᴏɴᴇʏ ᴛᴏ ᴀᴅᴅ ʙᴀʟᴀɴᴄᴇ ᴀɴᴅ ᴄʜᴇᴄᴋ ʏᴏᴜʀ ʙᴀʟᴀɴᴄᴇ ᴛʜʀᴏᴜɢʜ 𝐒ᴛᴀᴛs.\n'
+                '<tg-emoji emoji-id="6170260720215662224">➡️</tg-emoji> 𝐔sᴇ 𝐓ʀᴀɴsғᴇʀ ᴛᴏ sᴇɴᴅ ʙᴀʟᴀɴᴄᴇ ᴜsɪɴɢ ᴀ 𝐓ᴇʟᴇɢʀᴀᴍ 𝐔sᴇʀ 𝐈𝐃 ᴏʀ @ᴜsᴇʀɴᴀᴍᴇ.\n'
+                '<tg-emoji emoji-id="6170260720215662224">➡️</tg-emoji> 𝐔sᴇ 𝐑ᴇғᴇʀ &amp; 𝐄ᴀʀɴ ᴛᴏ sʜᴀʀᴇ ʏᴏᴜʀ ʀᴇғᴇʀʀᴀʟ ʟɪɴᴋ ᴀɴᴅ ᴇᴀʀɴ ʀᴇᴡᴀʀᴅs.\n'
+                "━━━━━━━━━━━━━━━━━━━━━━\n"
+                '<tg-emoji emoji-id="6168136755808575621">💥</tg-emoji> <b>𝐐ᴜɪᴄᴋ 𝐓ɪᴘ</b>\n'
+                "𝐓ᴀᴘ 𝐌ᴀɪɴ 𝐌ᴇɴᴜ ᴀɴʏᴛɪᴍᴇ ᴛᴏ ʀᴇᴛᴜʀɴ ᴛᴏ ᴛʜᴇ ᴍᴀɪɴ ᴍᴇɴᴜ.\n"
+                "━━━━━━━━━━━━━━━━━━━━━━\n"
+                '<tg-emoji emoji-id="6266973397922616654">🏆</tg-emoji> '
+                "<b>𝐊ʀɪsʜɴᴀ 𝐎ᴛᴘ 𝐁ᴏᴛ</b> "
+                '<tg-emoji emoji-id="6266973397922616654">🏆</tg-emoji>'
+            )
+        selected_english = "✅ 𝐄ɴɢʟɪsʜ" if language == "en" else "𝐄ɴɢʟɪsʜ"
+        selected_hindi = "✅ हिंदी" if language == "hi" else "हिंदी"
+        usage_keyboard = [
+            [InlineKeyboardButton(btn_fancy(selected_english), callback_data="how_to_use_en"),
+             InlineKeyboardButton(btn_fancy(selected_hindi), callback_data="how_to_use_hi")],
+            [InlineKeyboardButton(btn_fancy(title_case("Main Menu")), callback_data="main_menu")],
+        ]
+        user_current_screen[user_id] = "other"
+        await safe_edit_message_html(
+            query, how_to_use_text, InlineKeyboardMarkup(usage_keyboard), parse_mode="HTML")
     elif data == "main_menu":
-        await cancel_user_active_session(context, user_id, clear_messages=False)
+        user_active_number.pop(user_id, None)
+        user_multiple_numbers.pop(user_id, None)
+        user_active_server_name.pop(user_id, None)
+        user_session_expiry.pop(user_id, None)
+        user_custom_app_session.pop(user_id, None)
 
         user_search_state[user_id] = None
         context.user_data.pop("deposit_amt", None)
@@ -22842,17 +23037,15 @@ async def button_handler(
 async def startup_device_scan_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     """Refresh Firebase devices once after every successful bot startup."""
     global manual_scan_pending, cached_device_pool_initialized
-    global automatic_scan_next_run_at
-    automatic_scan_next_run_at = None
     try:
         if application_stopping:
             return
         await execute_full_cumulative_scan(
             context.bot,
             scan_concurrency=FIREBASE_STARTUP_SCAN_WORKER_LIMIT,
-            # The persisted cache already contains extracted identities;
-            # startup discovery reads history only for newly seen nodes.
-            skip_existing_devices=True,
+            # The first scan uses the same fifteen-worker normal-scan setting and
+            # health checks are paused by manual_scan_pending/rescan_lock.
+            # Do not let existing OTP sessions downgrade this startup pass.
             cap_workers_during_otp=False)
     except (asyncio.CancelledError, GeneratorExit):
         return
@@ -22907,23 +23100,14 @@ def build_automatic_firebase_cycle_report(
     successful = sum(
         1 for result in scan_results
         if isinstance(result, dict)
-        and result.get("outcome") == "success"
+        and result.get("outcome") in {"success", "empty"}
     )
-    removed_urls = scan_telemetry_status.get(
-        "removed_unsuccessful_firebase_urls", [])
-    removed_outcomes = Counter(
-        item.get("outcome", "unsuccessful")
-        for item in removed_urls if isinstance(item, dict))
     lines = [
         "Automatic Firebase full scan cycle complete",
         f"Cycle number: {cycle_number}",
         f"Firebase targets in full cycle: {len(cycle_targets)}",
         f"Databases completed: {len(scan_results)}",
-        f"Successful databases retained: {successful}",
-        f"Unsuccessful database URLs removed from bot: {len(removed_urls)}",
-        f"  Empty removed: {removed_outcomes.get('empty', 0)}",
-        f"  Failed/exception removed: {removed_outcomes.get('failed', 0) + removed_outcomes.get('exception', 0)}",
-        f"  Deactivated removed: {removed_outcomes.get('deactivated', 0)}",
+        f"Successful databases: {successful}",
         f"Devices added: {len(added)}",
         f"Devices removed: {len(removed)}",
         f"Current cached device pool: {len(after_devices)}",
@@ -22938,23 +23122,19 @@ def build_automatic_firebase_cycle_report(
     lines.extend(f"+ {url} | {key}" for url, key in sorted(added))
     lines.extend(["", "Removed device identities:"])
     lines.extend(f"- {url} | {key}" for url, key in sorted(removed))
-    lines.extend(["", "Removed unsuccessful database URLs:"])
-    lines.extend(
-        f"- {item.get('server', 'unknown')}: {item.get('url', 'unknown')} "
-        f"[{item.get('outcome', 'unsuccessful')}: {item.get('reason', 'unknown')}]"
-        for item in removed_urls if isinstance(item, dict))
     return "\n".join(lines) + "\n"
 
 
 def adaptive_automatic_scan_workers() -> int:
-    """Keep automatic Firebase scans at the configured bounded worker count."""
-    return max(1, int(FIREBASE_AUTO_SCAN_MAX_CONCURRENCY))
+    """Return the configured normal concurrency for automatic scans."""
+    configured = max(1, int(FIREBASE_AUTO_SCAN_MAX_CONCURRENCY))
+    return configured
 
 
 async def hourly_device_scan_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Discover new identities, then immediately queue the next pass."""
+    """Run a full live scan, then immediately queue the next pass."""
     global automatic_scan_cycle_number, automatic_scan_next_run_at
-    if not FIREBASE_AUTO_SCAN_ENABLED or application_stopping or is_service_paused():
+    if application_stopping or is_service_paused():
         return
     if broadcast_active:
         automatic_scan_next_run_at = None
@@ -22986,16 +23166,14 @@ async def hourly_device_scan_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         await execute_full_cumulative_scan(
             context.bot,
             scan_concurrency=scan_workers,
-            # Existing identities are ping-maintained by the health loop; only
-            # new identities need another message-history read.
-            skip_existing_devices=True,
+            # Re-read every device so number extraction and online state stay
+            # complete across every configured Firebase on every full cycle.
+            skip_existing_devices=False,
         )
         after_devices = cached_device_identity_snapshot()
         scan_telemetry_status["current_pass"] = (
-            "Automatic add-only scan complete; cached nodes ping-checked")
+            "Automatic full scan complete; existing numbers rechecked against filters")
         detected = scan_telemetry_status.get("deactivated_firebase_detected", [])
-        removed_unsuccessful = scan_telemetry_status.get(
-            "removed_unsuccessful_firebase_urls", [])
         added = after_devices - before_devices
         removed = before_devices - after_devices
         scan_telemetry_status["pass_progress"] = (
@@ -23003,7 +23181,7 @@ async def hourly_device_scan_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             "next full cycle queued continuously")
         # Avoid sending an owner document for every no-op live cycle. Notify
         # only when the pool or Firebase configuration actually changed.
-        if added or removed or detected or removed_unsuccessful:
+        if added or removed or detected:
             report = build_automatic_firebase_cycle_report(
                 cycle_number, targets, before_devices, after_devices, cycle_started)
             report_bytes = BytesIO(report.encode("utf-8"))
@@ -23013,8 +23191,7 @@ async def hourly_device_scan_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                     chat_id=OWNER_ID, document=report_bytes,
                     filename=report_bytes.name,
                     caption=(f"Firebase live scan cycle {cycle_number} complete: "
-                             f"{len(added)} devices added, {len(removed)} devices removed, "
-                             f"{len(removed_unsuccessful)} unsuccessful databases removed from bot."),
+                             f"{len(added)} added, {len(removed)} removed."),
                 )
             except Exception as notify_exc:
                 logger.warning(
@@ -23034,88 +23211,73 @@ async def hourly_device_scan_job(context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def continuous_firebase_scan_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Run one bounded discovery pass; the next pass is scheduled after cooldown."""
+    """Continuously discover Firebase devices without a fixed scan interval.
+
+    Four workers are used when the host has headroom. Active OTP sessions
+    reduce discovery to one worker so the scan remains live without competing
+    with OTP polling.
+    """
     global automatic_scan_cycle_number, automatic_scan_next_run_at
     automatic_scan_next_run_at = None
-    if not FIREBASE_AUTO_SCAN_ENABLED:
-        logger.info("Automatic Firebase scans are disabled; manual scans remain available")
-        return
-    if application_stopping:
-        return
-    if is_service_paused() or broadcast_active:
-        asyncio.get_running_loop().call_later(
-            0.5, schedule_next_automatic_scan, 30.0)
-        return
-    if manual_scan_pending or rescan_lock.locked():
-        asyncio.get_running_loop().call_later(
-            0.5, schedule_next_automatic_scan, 15.0)
-        return
-    targets = configured_firebase_scan_targets()
-    if not targets:
-        scan_telemetry_status["current_pass"] = "No Firebase targets configured"
-        scan_telemetry_status["pass_progress"] = "0/0 databases waiting"
-        asyncio.get_running_loop().call_later(
-            0.5, schedule_next_automatic_scan)
-        return
-
-    automatic_scan_cycle_number += 1
-    cycle_number = automatic_scan_cycle_number
-    cycle_started = time.monotonic()
-    scan_workers = min(
-        FIREBASE_AUTO_SCAN_MAX_CONCURRENCY,
-        max(1, adaptive_automatic_scan_workers()),
-    )
-    try:
-        await execute_full_cumulative_scan(
-            context.application.bot,
-            scan_concurrency=scan_workers,
-            # Cached identities are ping-maintained separately; history reads
-            # are reserved for new devices and explicit full/manual rescans.
-            skip_existing_devices=True,
+    while not application_stopping:
+        if is_service_paused():
+            await asyncio.sleep(0.5)
+            continue
+        if manual_scan_pending or rescan_lock.locked():
+            await asyncio.sleep(0.25)
+            continue
+        targets = configured_firebase_scan_targets()
+        if not targets:
+            scan_telemetry_status["current_pass"] = "No Firebase targets configured"
+            scan_telemetry_status["pass_progress"] = "0/0 databases waiting"
+            await asyncio.sleep(5.0)
+            continue
+        automatic_scan_cycle_number += 1
+        cycle_number = automatic_scan_cycle_number
+        cycle_started = time.monotonic()
+        scan_workers = min(
+            FIREBASE_AUTO_SCAN_MAX_CONCURRENCY,
+            max(1, adaptive_automatic_scan_workers()),
         )
-        scan_telemetry_status["current_pass"] = (
-            "Automatic add-only scan complete; cached nodes ping-checked")
-        scan_telemetry_status["pass_progress"] = (
-            f"Completed {len(targets)}/{len(targets)} databases; "
-            f"cycle {cycle_number} complete")
-        logger.info(
-            "Automatic Firebase scan cycle %s completed in %.1fs with %s workers",
-            cycle_number, time.monotonic() - cycle_started, scan_workers)
-    except asyncio.CancelledError:
-        # Fast Scan/Broadcast can cancel this job; wait until JobQueue removes
-        # the current one before creating its replacement.
-        if not application_stopping:
-            asyncio.get_running_loop().call_later(
-                0.5, schedule_next_automatic_scan, 0.5)
-        return
-    except Exception as exc:
-        logger.exception(
-            "Automatic Firebase scan cycle failed (%s)", type(exc).__name__)
-    # execute_full_cumulative_scan attempts to schedule from its finally block,
-    # but this callback is still registered then. Defer one scheduler check so
-    # it can create the next single-run job after the current callback exits.
-    if not application_stopping and not broadcast_active:
-        asyncio.get_running_loop().call_later(
-            0.5, schedule_next_automatic_scan)
+        try:
+            await execute_full_cumulative_scan(
+                context.application.bot,
+                scan_concurrency=scan_workers,
+            )
+            scan_telemetry_status["current_pass"] = (
+                "Continuous Firebase scan active; next pass starting")
+            scan_telemetry_status["pass_progress"] = (
+                f"Completed {len(targets)}/{len(targets)} databases; "
+                f"cycle {cycle_number} continuing")
+            logger.info(
+                "Continuous Firebase scan cycle %s completed in %.1fs with %s workers",
+                cycle_number, time.monotonic() - cycle_started, scan_workers)
+            # No fixed interval: yield once so Telegram/OTP tasks run before
+            # the next discovery pass begins.
+            await asyncio.sleep(0)
+        except asyncio.CancelledError:
+            # Fast Scan/Broadcast can intentionally cancel the current
+            # continuous job. Arm a fresh JobQueue pass after this callback
+            # exits, so the old job cannot block its own restart.
+            if not application_stopping:
+                try:
+                    asyncio.get_running_loop().call_later(
+                        0.5, schedule_next_automatic_scan, 0.5)
+                except RuntimeError:
+                    pass
+            return
+        except Exception as exc:
+            logger.exception(
+                "Continuous Firebase scan cycle failed (%s)", type(exc).__name__)
+            await asyncio.sleep(1.0)
 
 
 async def resume_interrupted_scan_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     """Resume one scan that was interrupted by a server/process restart."""
     global scan_recovery_pending, manual_scan_pending, scan_recovery_attempts
-    global scan_recovery_exhausted, automatic_scan_next_run_at
-    if not FIREBASE_AUTO_SCAN_ENABLED:
-        logger.info("Skipping interrupted Firebase scan recovery because auto-scan is disabled")
-        automatic_scan_next_run_at = None
+    global scan_recovery_exhausted
+    if not scan_recovery_pending or manual_scan_pending or rescan_lock.locked():
         return
-    if not scan_recovery_pending:
-        return
-    if manual_scan_pending or rescan_lock.locked():
-        logger.warning(
-            "Interrupted Firebase scan recovery deferred (manual_pending=%s, lock=%s)",
-            manual_scan_pending, rescan_lock.locked())
-        schedule_next_automatic_scan(delay_seconds=15.0)
-        return
-    automatic_scan_next_run_at = None
     scan_recovery_pending = False
     manual_scan_pending = True
     scan_recovery_attempts += 1
@@ -23129,10 +23291,7 @@ async def resume_interrupted_scan_job(context: ContextTypes.DEFAULT_TYPE) -> Non
         await execute_full_cumulative_scan(
             context.application.bot,
             scan_concurrency=min(FIREBASE_STARTUP_SCAN_WORKER_LIMIT,
-                                 FIREBASE_AUTO_SCAN_MAX_CONCURRENCY),
-            # Resume only unfinished discovery for new identities; cached
-            # message histories are never reread by recovery scans.
-            skip_existing_devices=True)
+                                 FIREBASE_AUTO_SCAN_MAX_CONCURRENCY))
     except (asyncio.CancelledError, GeneratorExit):
         return
     except Exception:
@@ -23149,6 +23308,7 @@ async def startup_maintenance_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         commands = [
             BotCommand("start", "Start the OTP bot & main menu"),
             BotCommand("firebasestatus", "View scan status and manual scan button (Admin)"),
+            BotCommand("exportfirebase", "Export Firebase URLs per server (Admin)"),
             BotCommand("bal", "Check your balance & refs"),
             BotCommand("ping", "Check bot latency and uptime"),
             BotCommand("status", "View system diagnostics (Admin)"),
@@ -23162,16 +23322,13 @@ async def startup_maintenance_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         ]
         try:
             await context.bot.set_my_commands(commands)
-            await context.bot.set_my_commands(
-                commands + [BotCommand("history", "Show latest 10 SMS for a number")],
-                scope=BotCommandScopeChat(chat_id=OWNER_ID),
-            )
         except Exception as exc:
             logger.error("Bot command registration failed (%s)", type(exc).__name__)
 
     results = await asyncio.gather(
         ensure_performance_indexes(),
         reconcile_paid_deposits_from_ledger(),
+        reconcile_referral_counts(),
         normalize_negative_user_balances(),
         register_commands(),
         return_exceptions=True,
@@ -23192,16 +23349,7 @@ async def startup_bootstrap_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     # Reconcile a broadcast that was running when the previous process was
     # replaced. Never auto-send after a restart; require an explicit admin
     # Resume/Stop/Discard action before Firebase discovery proceeds normally.
-    try:
-        await asyncio.wait_for(
-            reconcile_orphaned_broadcast_checkpoint(), timeout=5.0)
-    except asyncio.TimeoutError:
-        logger.warning(
-            "Broadcast checkpoint reconciliation timed out; continuing scan startup")
-    except Exception as exc:
-        logger.exception(
-            "Broadcast checkpoint reconciliation failed (%s); continuing scan startup",
-            type(exc).__name__)
+    await reconcile_orphaned_broadcast_checkpoint()
     job_queue.run_once(
         startup_maintenance_job,
         when=0.1,
@@ -23209,60 +23357,47 @@ async def startup_bootstrap_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         job_kwargs={"max_instances": 1, "coalesce": True,
                     "misfire_grace_time": 30},
     )
-    if FIREBASE_AUTO_SCAN_ENABLED:
-        if scan_recovery_pending:
-            automatic_scan_next_run_at = time.time() + 3.0
-            job_queue.run_once(
-                resume_interrupted_scan_job,
-                when=3.0,
-                name="resume_interrupted_firebase_scan",
-                job_kwargs={"max_instances": 1, "coalesce": True,
-                            "misfire_grace_time": 30},
-            )
-        else:
-            if scan_recovery_exhausted:
-                logger.info(
-                    "Previous scan recovery was exhausted; starting a fresh startup scan")
-            global manual_scan_pending
-            manual_scan_pending = True
-            automatic_scan_next_run_at = time.time() + 3.0
-            job_queue.run_once(
-                startup_device_scan_job,
-                when=3.0,
-                name="startup_firebase_scan",
-                job_kwargs={"max_instances": 1, "coalesce": True,
-                            "misfire_grace_time": 60},
-            )
-    job_queue.run_repeating(
-        payment_reconciliation_job,
-        interval=60.0,
-        first=5.0,
-        name="payment_ledger_reconciliation",
+    if scan_recovery_pending:
+        job_queue.run_once(
+            resume_interrupted_scan_job,
+            when=3.0,
+            name="resume_interrupted_firebase_scan",
+            job_kwargs={"max_instances": 1, "coalesce": True,
+                        "misfire_grace_time": 30},
+        )
+    else:
+        if scan_recovery_exhausted:
+            logger.info(
+                "Previous scan recovery was exhausted; starting a fresh startup scan")
+        global manual_scan_pending
+        manual_scan_pending = True
+        job_queue.run_once(
+            startup_device_scan_job,
+            when=3.0,
+            name="startup_firebase_scan",
+            job_kwargs={"max_instances": 1, "coalesce": True,
+                        "misfire_grace_time": 60},
+        )
+    job_queue.run_once(
+        continuous_firebase_scan_job,
+        when=5.0,
+        name="continuous_firebase_discovery",
         job_kwargs={"max_instances": 1, "coalesce": True,
-                    "misfire_grace_time": 30},
+                    "misfire_grace_time": 120},
     )
     job_queue.run_once(
         event_loop_lag_probe_scheduler_job,
         when=0.5,
         name="event_loop_lag_probe",
         job_kwargs={"max_instances": 1, "coalesce": True, "misfire_grace_time": 5})
-    job_queue.run_once(
+    job_queue.run_repeating(
         cached_node_health_scheduler_job,
-        when=10.0,
+        interval=10.0,
+        first=10.0,
         name="cached_node_health_loop",
         job_kwargs={"max_instances": 1, "coalesce": True, "misfire_grace_time": 30})
-def _log_startup_access_migration_result(task: asyncio.Task) -> None:
-    try:
-        task.result()
-    except asyncio.CancelledError:
-        return
-    except Exception as exc:
-        logger.error("Background access-time migration failed (%s)",
-                     type(exc).__name__)
-
-
 async def post_init(application: ApplicationBuilder) -> None:
-    global automatic_scan_job_queue, application_stopping
+    global automatic_scan_job_queue, application_stopping, verification_application
     job_queue = application.job_queue
     if job_queue is None:
         logger.critical(
@@ -23270,6 +23405,7 @@ async def post_init(application: ApplicationBuilder) -> None:
             "install requirements.txt including python-telegram-bot[job-queue]")
         raise RuntimeError(
             "JobQueue is required for SMS polling and live session timers")
+    verification_application = application
     application_stopping = False
     startup_started = time.monotonic()
     try:
@@ -23319,40 +23455,13 @@ async def post_init(application: ApplicationBuilder) -> None:
     # This avoids a redundant extra referral_data read on the startup path.
     load_started = time.monotonic()
     await load_all_from_mongodb()
-    # Re-arm timers for persisted QR sessions after restarts. Without this,
-    # payment QR captions remain frozen and expired requests look active.
-    now_ms = int(time.time() * 1000)
-    for request_id, info in list(deposit_requests.items()):
-        if (not isinstance(info, dict) or info.get("status") != "pending"):
-            continue
-        if int(info.get("expires_ms", 0)) <= now_ms:
-            info.update({"status": "expired", "expired_at": time.time()})
-            continue
-        job_name = f"deposit_countdown_{request_id}"
-        if not job_queue.get_jobs_by_name(job_name):
-            job_queue.run_repeating(
-                deposit_countdown_job, interval=10.0, first=1.0,
-                data=request_id, name=job_name,
-                job_kwargs={"max_instances": 1, "coalesce": True,
-                            "misfire_grace_time": 20},
-            )
     if (not isinstance(referral_data, dict)
             or not isinstance(referral_data.get("users"), dict)):
         raise RuntimeError(
             "MongoDB is reachable, but users.referral_data is missing or invalid; "
             "check the configured MongoDB database before starting the bot")
-    migration_now, migration_work = prepare_unpurchased_access_time_freezes()
-    global startup_access_migration_task
-    if migration_work:
-        startup_access_migration_task = asyncio.create_task(
-            persist_unpurchased_access_time_freezes(migration_work),
-            name="startup_access_time_migration")
-        startup_access_migration_task.add_done_callback(
-            _log_startup_access_migration_result)
-    logger.info("Startup readiness: loaded durable state for %s users in %.1fs; "
-                "queued %s access-clock repairs in background (anchor %.0f)",
-                len(referral_data["users"]), time.monotonic() - load_started,
-                len(migration_work), migration_now)
+    logger.info("Startup readiness: loaded durable state for %s users in %.1fs",
+                len(referral_data["users"]), time.monotonic() - load_started)
 
     # Legacy negative-balance cleanup is non-critical once the durable user
     # state is loaded and is therefore handled by startup maintenance after
@@ -23360,6 +23469,7 @@ async def post_init(application: ApplicationBuilder) -> None:
     logger.info("Startup readiness: deferred legacy balance normalization to background maintenance")
     logger.info("Startup readiness: post-init completed in %.1fs",
                 time.monotonic() - startup_started)
+    await start_verification_web_server()
 
     automatic_scan_job_queue = job_queue
     # Arm the two session-critical loops independently of bootstrap scans and
@@ -23390,7 +23500,8 @@ async def post_init(application: ApplicationBuilder) -> None:
 
 
 async def post_stop(application: ApplicationBuilder) -> None:
-    global application_stopping, automatic_scan_job_queue
+    global application_stopping, automatic_scan_job_queue, verification_application
+    verification_application = None
     global historical_reconciliation_task
     application_stopping = True
     automatic_scan_job_queue = None
@@ -23407,6 +23518,7 @@ async def post_stop(application: ApplicationBuilder) -> None:
         except asyncio.CancelledError:
             pass
     await close_http_session()
+    await stop_verification_web_server()
     # Keep the process-level MongoClient open: main() restarts PTB in the same
     # Python process after a transport/runtime failure. Closing this client here
     # makes the next run fail with "Cannot use MongoClient after close" while
@@ -23856,79 +23968,29 @@ async def block_firebase_command(update: Update, context: ContextTypes.DEFAULT_T
             f"Cached devices removed: {result.get('removed_devices', 0)}")
 
 
+async def export_firebase_urls_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    chat = update.effective_chat
+    message = update.effective_message
+    if not user or not is_admin(user.id) or not message:
+        return
+    if not chat or chat.type != "private":
+        await message.reply_text("Security ke liye /exportfirebase ko bot ke private chat mein use karein.")
+        return
+    export_result = await send_firebase_url_exports(context.bot, user.id)
+    await message.reply_text(firebase_url_export_summary(export_result))
 
 
 async def blocked_user_access_guard(
     update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
-    if not user or is_admin(user.id):
+    if not user or user.id not in blocked_user_ids or is_admin(user.id):
         return
     query = update.callback_query
-    if user.id in blocked_user_ids:
-        if query:
-            await safe_query_answer(
-                query, "Your access to this bot has been blocked.", show_alert=True)
-        raise ApplicationHandlerStop
-    if not await has_access_bot_purchase(user.id):
-        # Ignore unpaid users' commands, messages, and callbacks without a reply.
-        if query:
-            try:
-                await query.answer()
-            except Exception:
-                pass
-        raise ApplicationHandlerStop
-
-
-_access_bot_auth_cache: Dict[int, Tuple[bool, float]] = {}
-
-
-async def has_access_bot_purchase(user_id: int) -> bool:
-    """Check the shared MongoDB user marker or legacy Access Bot ledger entry."""
-    now = time.monotonic()
-    cached = _access_bot_auth_cache.get(int(user_id))
-    if cached and cached[0] and now - cached[1] < 300:
-        return True
-    user_key = str(int(user_id))
-    try:
-        doc = await col_users.find_one(
-            {"_id": "referral_data"},
-            {f"data.users.{user_key}.access_bot_authorized": 1,
-             f"data.users.{user_key}.access_bot_authorized_at": 1,
-             f"data.users.{user_key}.referral_access_until": 1,
-             f"data.users.{user_key}.access_time_paused_at": 1},
-        ) or {}
-        data = doc.get("data", {}) if isinstance(doc, dict) else {}
-        user_record = (data.get("users", {}) or {}).get(user_key, {})
-        allowed = bool(user_record.get("access_bot_authorized")) if isinstance(user_record, dict) else False
-        if not allowed:
-            ledger_doc = await col_users.find_one(
-                {"_id": "referral_data"}, {"data.payment_ledger": 1}
-            ) or {}
-            ledger_data = ledger_doc.get("data", {}) if isinstance(ledger_doc, dict) else {}
-            ledger = ledger_data.get("payment_ledger", {})
-            if isinstance(ledger, dict):
-                allowed = any(
-                    isinstance(entry, dict)
-                    and entry.get("access_purchase") is True
-                    and int(entry.get("user_id", 0) or 0) == int(user_id)
-                    for entry in ledger.values()
-                )
-        if allowed and isinstance(user_record, dict):
-            cached_user = _ensure_user_record(referral_data, int(user_id))
-            cached_user["access_bot_authorized"] = True
-            for field in ("access_bot_authorized_at", "referral_access_until",
-                          "access_time_paused_at"):
-                if field in user_record:
-                    cached_user[field] = user_record[field]
-        if allowed:
-            _access_bot_auth_cache[int(user_id)] = (True, now)
-        else:
-            _access_bot_auth_cache.pop(int(user_id), None)
-        return allowed
-    except Exception as exc:
-        logger.warning("Access purchase authorization check failed (%s)", type(exc).__name__)
-        _access_bot_auth_cache.pop(int(user_id), None)
-        return False
+    if query:
+        await safe_query_answer(
+            query, "Your access to this bot has been blocked.", show_alert=True)
+    raise ApplicationHandlerStop
 
 
 async def watchlist_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -23962,13 +24024,15 @@ def run_bot_once() -> None:
     app.add_handler(TypeHandler(Update, blocked_user_access_guard), group=-1)
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("firebasestatus", firebasestatus_command))
+    app.add_handler(CommandHandler("exportfirebase", export_firebase_urls_command))
+    app.add_handler(CommandHandler("blockfirebase", block_firebase_command))
     app.add_handler(CommandHandler("bal", balance_command))
     app.add_handler(CommandHandler("balance", balance_command))
     app.add_handler(CommandHandler("ping", ping_command))
     app.add_handler(CommandHandler("check", check_number_command))
+    app.add_handler(CommandHandler("history", owner_number_history_command))
     app.add_handler(CommandHandler("check_firebase", check_firebase_command))
     app.add_handler(CommandHandler("recoverdeposit", recover_deposit_command))
-    app.add_handler(CommandHandler("history", owner_number_history_command))
     app.add_handler(CommandHandler("lookup", admin_lookup_command))
     app.add_handler(CommandHandler("loockup", admin_lookup_command))
     app.add_handler(CommandHandler("status", status_command))
@@ -23976,6 +24040,7 @@ def run_bot_once() -> None:
     app.add_handler(CommandHandler("block", block_phone_number_command))
     app.add_handler(CommandHandler("unblock", unblock_phone_number_command))
     app.add_handler(CommandHandler("blocked", blocked_phone_numbers_command))
+    app.add_handler(MessageHandler(filters.StatusUpdate.WEB_APP_DATA, handle_verification_webapp_data))
 
     app.add_handler(CommandHandler("give", give_balance_command))
     app.add_handler(CommandHandler("take", take_balance_command))
@@ -23983,6 +24048,8 @@ def run_bot_once() -> None:
     app.add_handler(MessageHandler(filters.Regex(r'^\.take\b'), take_balance_command))
 
     app.add_handler(CallbackQueryHandler(button_handler))
+    app.add_handler(ChatJoinRequestHandler(chat_join_request_handler))
+    app.add_handler(ChatMemberHandler(track_channel_leave_handler, ChatMemberHandler.CHAT_MEMBER))
     # Multi-step button flows (Add Time, Add Balance, Firebase upload, etc.)
     # receive their next input through this handler. Its state guard keeps
     # ordinary idle chat silent.
