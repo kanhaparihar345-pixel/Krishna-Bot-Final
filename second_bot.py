@@ -7728,8 +7728,7 @@ async def show_main_menu(update_or_query: Any, context: ContextTypes.DEFAULT_TYP
     owner_tools = []
     keyboard = [
         [main_menu_button(btn_fancy(YONO_SERVICE_NAME), "6066743259533681175", callback_data="yono_service_menu")],
-        [main_menu_button(btn_fancy(title_case("Get Number")), "6066743259533681175", callback_data="server_menu"),
-         main_menu_button(btn_fancy(title_case("App Otp")), "5798875804368637832", callback_data="apps_otp_menu")],
+        [main_menu_button(btn_fancy(title_case("App Otp")), "5798875804368637832", callback_data="apps_otp_menu")],
         [main_menu_button("ɴᴏᴛɪꜰɪᴇʀ", "5039649904264217620", callback_data="notifier_menu"),
          main_menu_button(btn_fancy(title_case("Search")), "5039649904264217620", callback_data="search_prompt")],
         [main_menu_button(btn_fancy(title_case("Deposit Money")), "6129870117619634982", callback_data="deposit_menu")],
@@ -7758,7 +7757,7 @@ async def show_main_menu(update_or_query: Any, context: ContextTypes.DEFAULT_TYP
         f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> {welcome_msg}\n"
         f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> <b>{fancy('Balance:')}</b> {current_bal}\n"
         f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> <b>{fancy('Access Time -')}</b> {access_time_display}\n"
-        f"<tg-emoji emoji-id=\"6310023397023684241\">👉</tg-emoji> <b>{fancy('Tap Get Number Below')}</b>"
+        f"<tg-emoji emoji-id=\"6310023397023684241\">👉</tg-emoji> <b>{fancy('Tap A Service Below')}</b>"
     )
 
     if is_callback:
