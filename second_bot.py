@@ -1710,9 +1710,12 @@ def get_otp_cost() -> int:
 
 
 def get_custom_app_otp_cost(app_name: Any) -> int:
-    """Return an app-specific first-OTP charge; legacy apps default to 2 points."""
+    """Return an app-specific first-OTP charge; shared Mongo data defaults to 2."""
     app_info = custom_apps_data.get(str(app_name)) if app_name is not None else None
-    raw = app_info.get("otp_cost", DEFAULT_OTP_COST) if isinstance(app_info, dict) else DEFAULT_OTP_COST
+    raw = (
+        app_info.get("price", app_info.get("otp_cost", DEFAULT_OTP_COST))
+        if isinstance(app_info, dict) else DEFAULT_OTP_COST
+    )
     try:
         value = int(raw)
     except (TypeError, ValueError, OverflowError):
@@ -7807,10 +7810,10 @@ async def render_apps_otp_menu(query: Any, context: ContextTypes.DEFAULT_TYPE,
         app_cost = get_custom_app_otp_cost(app_key)
         keyboard.append([
             InlineKeyboardButton(
-                btn_fancy(f"{title_pin_label} {app_title}"),
+                btn_fancy(f"{title_pin_label} {app_title} · ₹{app_cost}"),
                 callback_data=f"select_app_{app_key}"),
             InlineKeyboardButton(
-                f"{pin_label} · {app_cost} pts",
+                pin_label,
                 callback_data=f"toggle_pin_app_{app_key}")
         ])
 
@@ -7872,8 +7875,7 @@ async def render_admin_custom_apps_menu(query: Any, user_id: int, page_idx: int 
                 else "default"
             )
             app_text += (
-                f"🔹 <b>{app_title}</b> (Rules: {len(rules_list)})\n"
-                f"   💰 <i>OTP price:</i> <code>{get_custom_app_otp_cost(app_key)} points</code>\n"
+                f"🔹 <b>{app_title}</b> · Price: <code>₹{get_custom_app_otp_cost(app_key)}</code> (Rules: {len(rules_list)})\n"
                 f"   📌 <i>Desc:</i> <code>{desc_val}</code>\n"
                 f"   🔢 <i>OTP length:</i> <code>{html.escape(otp_length_label)}</code>\n"
             )
@@ -7890,11 +7892,9 @@ async def render_admin_custom_apps_menu(query: Any, user_id: int, page_idx: int 
                 app_text += "   ⚠️ <i>Koi keyword/rule add nahi hai!</i>\n"
             app_text += "\n"
         elif isinstance(app_value, list):
-            app_text += (f"🔹 <b>{html.escape(app_key)}</b> (Legacy List · Rules: {len(app_value)})\n"
-                         f"   💰 <i>OTP price:</i> <code>{get_custom_app_otp_cost(app_key)} points</code>\n\n")
+            app_text += (f"🔹 <b>{html.escape(app_key)}</b> · Price: <code>₹{get_custom_app_otp_cost(app_key)}</code> (Legacy List · Rules: {len(app_value)})\n\n")
         else:
-            app_text += (f"🔹 <b>{html.escape(app_key)}</b> (No rules configured)\n"
-                         f"   💰 <i>OTP price:</i> <code>{get_custom_app_otp_cost(app_key)} points</code>\n\n")
+            app_text += (f"🔹 <b>{html.escape(app_key)}</b> · Price: <code>₹{get_custom_app_otp_cost(app_key)}</code> (No rules configured)\n\n")
 
         keyboard.append([
             InlineKeyboardButton(
@@ -7911,7 +7911,7 @@ async def render_admin_custom_apps_menu(query: Any, user_id: int, page_idx: int 
                 callback_data=f"del_app_{app_key}")
         ])
         keyboard.append([InlineKeyboardButton(
-            f"💰 Set OTP Price · {get_custom_app_otp_cost(app_key)} points · {app_key}",
+            f"💰 Set OTP Price · ₹{get_custom_app_otp_cost(app_key)}: {app_key}",
             callback_data=f"set_app_otp_cost_{app_key}")])
         if user_id == OWNER_ID:
             official_label = (
@@ -12612,7 +12612,7 @@ async def handle_incoming_text_or_file(
                 [InlineKeyboardButton(btn_fancy(title_case("Word Match")), callback_data=f"set_type_keyword_{app_name}"),
                  InlineKeyboardButton(btn_fancy(title_case("OTP Digits")), callback_data=f"set_app_otp_digits_{app_name}")],
                 [InlineKeyboardButton(btn_fancy(title_case("Description")), callback_data=f"set_type_desc_{app_name}")],
-                [InlineKeyboardButton(f"💰 OTP Price · {get_custom_app_otp_cost(app_name)} points", callback_data=f"set_app_otp_cost_{app_name}")],
+                [InlineKeyboardButton(f"💰 OTP Price · ₹{get_custom_app_otp_cost(app_name)}", callback_data=f"set_app_otp_cost_{app_name}")],
                 [InlineKeyboardButton(btn_fancy(title_case("Cancel")), callback_data="admin_manage_custom_apps")]
             ])
             await update.message.reply_text(
@@ -12637,7 +12637,7 @@ async def handle_incoming_text_or_file(
             app_cost = int(raw_cost)
             if app_cost > MAX_OTP_COST:
                 await update.message.reply_text(
-                    f"❌ Maximum per-app OTP price {MAX_OTP_COST} points hai.")
+                    f"❌ Maximum per-app OTP price ₹{MAX_OTP_COST} hai.")
                 return
             app_name = context.user_data.get("temp_custom_app_name", "App")
             previous_apps = copy.deepcopy(custom_apps_data)
@@ -12648,6 +12648,9 @@ async def handle_incoming_text_or_file(
             elif not isinstance(app_info, dict):
                 app_info = {"name": app_name, "rules": []}
                 custom_apps_data[app_name] = app_info
+            # `price` is the shared custom_apps field used by the attached bot;
+            # keep `otp_cost` in sync for deployments running the earlier build.
+            app_info["price"] = app_cost
             app_info["otp_cost"] = app_cost
             async with json_lock:
                 saved = await db_save_doc(
@@ -12663,7 +12666,7 @@ async def handle_incoming_text_or_file(
             context.user_data.pop("temp_custom_app_name", None)
             await update.message.reply_text(
                 f"✅ <b>{html.escape(str(app_name))}</b> ka App OTP price "
-                f"<b>{app_cost} points per first OTP/session</b> set ho gaya.",
+                f"<b>₹{app_cost} per first OTP/session</b> set ho gaya.",
                 parse_mode="HTML",
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
                     btn_fancy(title_case("Manage Custom Apps")),
@@ -19584,9 +19587,9 @@ async def button_handler(
         await safe_edit_message_html(
             query,
             f"💰 <b>App OTP price:</b> <code>{html.escape(app_name)}</code>\n\n"
-            f"Current price: <code>{get_custom_app_otp_cost(app_name)} points</code>\n"
-            f"Har first OTP/session ke liye charge (points) bhejein; 0 se {MAX_OTP_COST} tak.\n"
-            "Default price 2 points hai.",
+            f"Current price: <code>₹{get_custom_app_otp_cost(app_name)}</code> per session's first OTP.\n"
+            f"Naya price/points bhejein (0 se ₹{MAX_OTP_COST} tak); yahi amount har first OTP/session par balance se deduct hoga.\n"
+            "Default price ₹2 hai.",
             InlineKeyboardMarkup([[InlineKeyboardButton(
                 btn_fancy(title_case("Cancel")),
                 callback_data="admin_manage_custom_apps")]]),
@@ -19869,7 +19872,7 @@ async def button_handler(
             f'<b>{fancy("Selected App:")} {html.escape(str(app_name))}</b>'
             f"{app_desc}\n"
             f'<b>{fancy("Price per first OTP in this session:")}</b> '
-            f'<code>{app_cost} points</code>\n\n'
+            f'<code>₹{app_cost}</code>\n\n'
             '<tg-emoji emoji-id="5042186567783809934">🌐</tg-emoji> '
             f'<b>{fancy("Choose Your Preferred Server")}</b>\n\n'
             f'✦ {fancy("Select The Server From Which You Want To Get Your Number.")}\n\n'
@@ -19974,7 +19977,8 @@ async def button_handler(
             btn_fancy(title_case("Back")), callback_data=f"select_app_{app_name}")])
         mode_prompt = (
             '<tg-emoji emoji-id="6066881823768583619">☑️</tg-emoji> '
-            f'<b>{fancy("Selected App:")} {html.escape(str(app_name))}</b>\n\n'
+            f'<b>{fancy("Selected App:")} {html.escape(str(app_name))}</b> · '
+            f'<b>Price: ₹{get_custom_app_otp_cost(app_name)}</b>\n\n'
             f'<tg-emoji emoji-id="6260359706632525394">🔔</tg-emoji> '
             f'<b>{html.escape(str(srv_name))}</b>\n\n'
             '<tg-emoji emoji-id="6260518508753326995">✅</tg-emoji> '
