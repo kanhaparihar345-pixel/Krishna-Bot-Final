@@ -1697,6 +1697,7 @@ bot_settings: Dict[str, Any] = {
 DEFAULT_SEARCH_COST = 1
 MAX_SEARCH_COST = 1000
 DEFAULT_OTP_COST = 2
+DEFAULT_CUSTOM_APP_OTP_COSTS = {"yono_service_menu": 2}
 MAX_OTP_COST = 1_000_000
 
 
@@ -1710,16 +1711,19 @@ def get_otp_cost() -> int:
 
 
 def get_custom_app_otp_cost(app_name: Any) -> int:
-    """Return an app-specific first-OTP charge; shared Mongo data defaults to 2."""
-    app_info = custom_apps_data.get(str(app_name)) if app_name is not None else None
+    """Return an app-specific first-OTP charge; Yono defaults to 2 points."""
+    app_key = str(app_name) if app_name is not None else ""
+    default_cost = DEFAULT_CUSTOM_APP_OTP_COSTS.get(
+        app_key.casefold(), DEFAULT_OTP_COST)
+    app_info = custom_apps_data.get(app_key) if app_key else None
     raw = (
-        app_info.get("price", app_info.get("otp_cost", DEFAULT_OTP_COST))
-        if isinstance(app_info, dict) else DEFAULT_OTP_COST
+        app_info.get("price", app_info.get("otp_cost", default_cost))
+        if isinstance(app_info, dict) else default_cost
     )
     try:
         value = int(raw)
     except (TypeError, ValueError, OverflowError):
-        value = DEFAULT_OTP_COST
+        value = default_cost
     return min(MAX_OTP_COST, max(0, value))
 
 
