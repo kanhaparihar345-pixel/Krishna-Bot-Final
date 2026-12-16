@@ -227,6 +227,7 @@ col_locked_otp_numbers = db["locked_otp_numbers"]
 col_otp_notification_outbox = db["otp_notification_outbox"]
 
 BOT_USERNAME = os.getenv("BOT_USERNAME", "KrishnnnaaOtpBot")
+NUMBER_ALERT_CHANNEL_ID = -1004335927455
 OTP_RECONCILIATION_VERSION = "otp_number_charge_v1"
 
 # Keep discovery traffic in its own connector so scan requests do not consume
@@ -2101,7 +2102,7 @@ def _normalize_autopay_account(account: Any) -> int:
         account_id = int(account)
     except (TypeError, ValueError):
         raise ValueError("invalid AutoPay account")
-    if account_id not in {1, 2, 3, 4}:
+    if account_id not in {1, 2, 3}:
         raise ValueError("invalid AutoPay account")
     return account_id
 
@@ -2112,7 +2113,6 @@ def _autopay_api_key_env(account: Any) -> str:
         1: "NOBELOTS_API_KEY",
         2: "NOBELOTS_API_KEY_2",
         3: "NOBELOTS_API_KEY_3",
-        4: "NOBELOTS_API_KEY_4",
     }[account_id]
 
 
@@ -2236,7 +2236,7 @@ def build_autopay_account_keyboard(
     flow: str = "points", amount: int = 0, time_minutes: int = 0,
 ) -> InlineKeyboardMarkup:
     rows = []
-    for account_id in (1, 2, 3, 4):
+    for account_id in (1, 2, 3):
         if not autopay_account_available(account_id):
             continue
         button_text = deposit_button_label(f"UPI {account_id}")
@@ -2398,7 +2398,6 @@ async def load_all_from_mongodb():
     upi_settings.setdefault("autopay_upi_1", upi_settings.get("upi_id", ""))
     upi_settings.setdefault("autopay_upi_2", "")
     upi_settings.setdefault("autopay_upi_3", "")
-    upi_settings.setdefault("autopay_upi_4", "")
     saved_rewards = bot_settings.get("leaderboard_rewards")
     if not isinstance(saved_rewards, dict):
         saved_rewards = {}
@@ -8069,8 +8068,6 @@ async def render_admin_panel_ui(query: Any, user_id: int) -> None:
         f"(<code>{'key ready' if os.getenv('NOBELOTS_API_KEY_2', '').strip() else 'key missing'}</code>)\n"
         f"💳 <b>{fancy('AutoPay UPI 3:')}</b> <code>{html.escape(get_autopay_upi_id(3) or 'Not set')}</code> "
         f"(<code>{'key ready' if os.getenv('NOBELOTS_API_KEY_3', '').strip() else 'key missing'}</code>)\n"
-        f"💳 <b>{fancy('AutoPay UPI 4:')}</b> <code>{html.escape(get_autopay_upi_id(4) or 'Not set')}</code> "
-        f"(<code>{'key ready' if os.getenv('NOBELOTS_API_KEY_4', '').strip() else 'key missing'}</code>)\n"
         f"🧾 <b>{fancy('Manual UPI 1:')}</b> <code>{html.escape(get_manual_upi_id(1) or 'Not set')}</code>\n"
         f"🧾 <b>{fancy('Manual UPI 2:')}</b> <code>{html.escape(get_manual_upi_id(2) or 'Not set')}</code>\n"
         f"💰 <b>{fancy('Minimum Deposit:')}</b> <code>₹{minimum_deposit:,}</code>\n"
@@ -8094,7 +8091,6 @@ async def render_admin_panel_ui(query: Any, user_id: int) -> None:
         [InlineKeyboardButton(btn_fancy(title_case("Set AutoPay UPI 1")), callback_data="admin_set_upi")],
         [InlineKeyboardButton(btn_fancy(title_case("Set AutoPay UPI 2")), callback_data="admin_set_autopay_upi_2")],
         [InlineKeyboardButton(btn_fancy(title_case("Set AutoPay UPI 3")), callback_data="admin_set_autopay_upi_3")],
-        [InlineKeyboardButton(btn_fancy(title_case("Set AutoPay UPI 4")), callback_data="admin_set_autopay_upi_4")],
         [InlineKeyboardButton(btn_fancy(title_case("Set Manual UPI 1")), callback_data="admin_set_manual_upi")],
         [InlineKeyboardButton(btn_fancy(title_case("Set Manual UPI 2")), callback_data="admin_set_manual_upi_2")],
         [InlineKeyboardButton(btn_fancy(title_case("Custom Apps")), callback_data="admin_manage_custom_apps")],
@@ -10561,6 +10557,92 @@ def schedule_next_automatic_scan(delay_seconds: Optional[float] = None) -> None:
     automatic_scan_next_run_at = time.time() + delay
 
 
+def number_alert_pool_snapshot() -> Dict[str, set[str]]:
+    """Return server-wise device identities for channel scan notifications."""
+    snapshot: Dict[str, set[str]] = {}
+    for server_name, pool in cached_servers_pool.items():
+        if not isinstance(pool, list):
+            continue
+        snapshot[str(server_name)] = {
+            str(item.get("key") or item.get("sim"))
+            for item in pool
+            if isinstance(item, dict) and (item.get("key") or item.get("sim"))
+        }
+    return snapshot
+
+
+def number_alert_sections(
+    numbers_by_server: Dict[str, set[str]], new_only: bool = True,
+) -> List[str]:
+    total = sum(len(numbers) for numbers in numbers_by_server.values())
+    sections = [f"📊 <b>Total Server - {len(numbers_by_server)}</b>"]
+    for server_name in sorted(numbers_by_server, key=str.casefold):
+        sections.append(
+            f"🖥 <b>{html.escape(str(server_name))}</b> - "
+            f"<code>{len(numbers_by_server[server_name])} Number "
+            f"{'Added' if new_only else 'Available'}</code>"
+        )
+    sections.insert(1, f"📱 <b>Total Number {'Added' if new_only else 'Available'} - {total}</b>")
+    return sections
+
+
+async def send_number_alert_channel(
+    bot: Any, *, phase: str,
+    before: Optional[Dict[str, set[str]]] = None,
+    after: Optional[Dict[str, set[str]]] = None,
+    error: Optional[str] = None,
+) -> None:
+    """Send the same server-wise scan notification to the configured channel."""
+    if bot is None:
+        return
+    try:
+        if phase == "start":
+            title = "🔔 <b>New Number Notification</b>"
+            intro = "<i>Firebase number scan shuru ho gaya hai.</i>"
+            sections = [
+                f"📊 <b>Total Server - {len(before or {})}</b>",
+                "🔄 <i>Scan complete hone par server-wise new number count aayega.</i>",
+            ]
+        elif phase == "complete":
+            before = before or {}
+            after = after or {}
+            all_servers = set(before) | set(after)
+            new_by_server = {
+                server: set(after.get(server, set())) - set(before.get(server, set()))
+                for server in all_servers
+            }
+            title = "🔔 <b>New Number Notification</b>"
+            intro = "<i>Scan complete — server-wise newly added numbers:</i>"
+            sections = number_alert_sections(new_by_server)
+        else:
+            title = "⚠️ <b>Number Scan Failed</b>"
+            intro = f"<i>{html.escape(error or 'Unknown scan error')}</i>"
+            sections = []
+        text = (
+            f"{title}\n━━━━━━━━━━━━━━━━━━━━\n{intro}\n\n"
+            + "\n\n".join(sections)
+            + f"\n\n🕒 <code>{time.strftime('%d-%b-%Y %I:%M:%S %p')}</code>"
+        )
+        if len(text) <= 3900:
+            await bot.send_message(chat_id=NUMBER_ALERT_CHANNEL_ID, text=text, parse_mode="HTML")
+            return
+        chunks: List[str] = []
+        current = f"{title}\n━━━━━━━━━━━━━━━━━━━━\n{intro}\n\n"
+        for section in sections:
+            candidate = current + section + "\n\n"
+            if len(candidate) > 3900 and current.strip():
+                chunks.append(current.rstrip())
+                current = f"{title} <i>(continued)</i>\n\n{section}\n\n"
+            else:
+                current = candidate
+        if current.strip():
+            chunks.append(current.rstrip())
+        for chunk in chunks:
+            await bot.send_message(chat_id=NUMBER_ALERT_CHANNEL_ID, text=chunk, parse_mode="HTML")
+    except Exception as exc:
+        logger.warning("Number alert channel notification failed (%s)", type(exc).__name__)
+
+
 async def execute_full_cumulative_scan(
     bot_inst: Optional[Any] = None,
     scan_concurrency: Optional[int] = None,
@@ -10580,11 +10662,14 @@ async def execute_full_cumulative_scan(
     await rescan_lock.acquire()
     active_firebase_scan_task = asyncio.current_task()
     scan_started = time.monotonic()
+    alert_before = number_alert_pool_snapshot()
     scan_completed = False
     scan_cancelled = False
     try:
         if application_stopping:
             return
+        await send_number_alert_channel(
+            bot_inst, phase="start", before=alert_before)
         await persist_firebase_scan_state(active=True)
         try:
             await _execute_full_cumulative_scan_unlocked(
@@ -10597,6 +10682,8 @@ async def execute_full_cumulative_scan(
             scan_telemetry_status["is_scanning"] = False
             scan_telemetry_status["current_pass"] = f"Scan failed ({type(exc).__name__})"
             scan_telemetry_status["pass_progress"] = "Cached devices retained"
+            await send_number_alert_channel(
+                bot_inst, phase="error", error=str(exc))
             logger.exception("Firebase cumulative scan failed")
             raise
         if broadcast_active:
@@ -10607,6 +10694,9 @@ async def execute_full_cumulative_scan(
                 "Cached devices retained; scan will resume after broadcast")
         else:
             scan_completed = True
+            await send_number_alert_channel(
+                bot_inst, phase="complete", before=alert_before,
+                after=number_alert_pool_snapshot())
     except (asyncio.CancelledError, GeneratorExit):
         scan_cancelled = True
         raise
@@ -13142,13 +13232,12 @@ async def handle_incoming_text_or_file(
 
         elif state in {
             "waiting_set_upi_id", "waiting_set_autopay_upi_2",
-            "waiting_set_autopay_upi_3", "waiting_set_autopay_upi_4",
+            "waiting_set_autopay_upi_3",
         } and update.message.text:
             account_id = {
                 "waiting_set_upi_id": 1,
                 "waiting_set_autopay_upi_2": 2,
                 "waiting_set_autopay_upi_3": 3,
-                "waiting_set_autopay_upi_4": 4,
             }[state]
             new_upi = update.message.text.strip()
             if not re.fullmatch(r"[A-Za-z0-9.\-_]{2,256}@[A-Za-z0-9.\-_]{2,64}", new_upi):
@@ -17075,8 +17164,6 @@ def _payment_analytics_message(
         f"{autopay_counts[2]} payments</code>\n"
         f"　├ {fancy('UPI 3')}: <code>₹{autopay_amounts.get(3, 0):,} · "
         f"{autopay_counts.get(3, 0)} payments</code>\n"
-        f"　└ {fancy('UPI 4')}: <code>₹{autopay_amounts.get(4, 0):,} · "
-        f"{autopay_counts.get(4, 0)} payments</code>\n"
         "━━━━━━━━━━━━━━━━━━\n"
         f'{payment_premium_emoji("metric")} {fancy("Total Earnings")}: <b>₹{total_amount:,} · '
         f'{total_count} {fancy("Successful Transactions")}</b>\n\n'
@@ -17092,8 +17179,6 @@ def _payment_analytics_message(
         f"{stats['lifetime_autopay_counts'][2]} payments</code>\n"
         f"　├ {fancy('UPI 3')}: <code>₹{stats['lifetime_autopay_amounts'].get(3, 0):,} · "
         f"{stats['lifetime_autopay_counts'].get(3, 0)} payments</code>\n"
-        f"　└ {fancy('UPI 4')}: <code>₹{stats['lifetime_autopay_amounts'].get(4, 0):,} · "
-        f"{stats['lifetime_autopay_counts'].get(4, 0)} payments</code>\n"
         f'{payment_premium_emoji("metric")} {fancy("Verification Failures")}: <b>{stats["verification_failures"]}</b>\n'
         f'{payment_premium_emoji("metric")} {fancy("Failed / Expired Sessions")}: <b>{stats["failed_sessions"]}</b>\n'
         f"🚫 {fancy('Cancelled')}: <b>{stats['cancelled_sessions']}</b>\n"
@@ -17335,9 +17420,7 @@ def _make_payment_analytics_pdf(snapshot: Dict[str, Any]) -> BytesIO:
         f"UPI 2 INR {snapshot['today_autopay_amounts'][2]:,} "
         f"({snapshot['today_autopay_counts'][2]} payments) | "
         f"UPI 3 INR {snapshot['today_autopay_amounts'].get(3, 0):,} "
-        f"({snapshot['today_autopay_counts'].get(3, 0)} payments) | "
-        f"UPI 4 INR {snapshot['today_autopay_amounts'].get(4, 0):,} "
-        f"({snapshot['today_autopay_counts'].get(4, 0)} payments)",
+        f"({snapshot['today_autopay_counts'].get(3, 0)} payments)"
     )
 
     chart_x, chart_y, chart_w, chart_h = 54, height - 438, width - 100, 190
@@ -17383,9 +17466,7 @@ def _make_payment_analytics_pdf(snapshot: Dict[str, Any]) -> BytesIO:
         f"UPI 2 INR {snapshot['lifetime_autopay_amounts'][2]:,} "
         f"({snapshot['lifetime_autopay_counts'][2]} payments) | "
         f"UPI 3 INR {snapshot['lifetime_autopay_amounts'].get(3, 0):,} "
-        f"({snapshot['lifetime_autopay_counts'].get(3, 0)} payments) | "
-        f"UPI 4 INR {snapshot['lifetime_autopay_amounts'].get(4, 0):,} "
-        f"({snapshot['lifetime_autopay_counts'].get(4, 0)} payments)",
+        f"({snapshot['lifetime_autopay_counts'].get(3, 0)} payments)"
     )
     pdf.setFillColor(colors.HexColor("#53657B"))
     pdf.setFont("Helvetica-Oblique", 8)
@@ -20500,7 +20581,7 @@ async def button_handler(
         return
 
     elif data == "deposit_auto":
-        if not any(autopay_account_available(account) for account in (1, 2, 3, 4)):
+        if not any(autopay_account_available(account) for account in (1, 2, 3)):
             await safe_edit_message_html(
                 query,
                 fancy("AutoPay UPI/API accounts configure nahi hain. Admin se dono account settings check karwayein."),
@@ -20656,23 +20737,6 @@ async def button_handler(
             "💳 <b>Set AutoPay UPI 3</b>\n\n"
             f"Current: <code>{html.escape(get_autopay_upi_id(3) or 'Not set')}</code>\n"
             "This account uses server environment variable <code>NOBELOTS_API_KEY_3</code>.\n"
-            "Type the UPI ID registered to this provider account. The provider-generated QR is routed by its API key."
-        )
-        markup = InlineKeyboardMarkup([
-            [InlineKeyboardButton(btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")],
-            [InlineKeyboardButton(btn_fancy(title_case("Main Menu")), callback_data="main_menu")]
-        ])
-        await safe_edit_message_html(query, upi_ui_text, markup, parse_mode="HTML")
-        return
-
-    elif data == "admin_set_autopay_upi_4":
-        if not is_admin(user_id):
-            return
-        user_search_state[user_id] = "waiting_set_autopay_upi_4"
-        upi_ui_text = (
-            "💳 <b>Set AutoPay UPI 4</b>\n\n"
-            f"Current: <code>{html.escape(get_autopay_upi_id(4) or 'Not set')}</code>\n"
-            "This account uses server environment variable <code>NOBELOTS_API_KEY_4</code>.\n"
             "Type the UPI ID registered to this provider account. The provider-generated QR is routed by its API key."
         )
         markup = InlineKeyboardMarkup([
